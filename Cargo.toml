@@ -1,6 +1,6 @@
 [package]
 name = "diskbroom"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Find and clean what fills your servers' disks, from one small self-hosted web page"

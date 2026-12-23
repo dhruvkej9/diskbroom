@@ -16,7 +16,7 @@ Coding agents leave worktrees, transcripts, old versions, browsers and model fil
 
 - **One binary, about 1.5 MB.** No database, no runtime, nothing to install on the servers you manage.
 - **Any SSH login.** SSH config aliases, agents, keys, passwords, jump hosts and Tailscale SSH.
-- **Light.** The web page idles at about 5 MB of memory. A scan runs at the lowest CPU and disk priority.
+- **Light.** The service uses about 2 MB of memory. A scan runs at the lowest CPU and disk priority.
 - **Works on phones, tablets and desktops**, in light and dark.
 
 <sub>Screenshots show demo data.</sub>
@@ -105,6 +105,8 @@ Real scans, every file on the machine, cold cache on cloud disks:
 | arm64, 2 CPUs, 207 GB disk | 2,161,340 | 173 s | 39 s | about 10 MB |
 | x86_64, 2 CPUs, 61 GB disk | 1,066,546 | 82 s | not measured | about 6 MB |
 | x86_64, 4 CPUs, warm cache | 718,653 | 1.2 s | 1.8 s | 7.3 MB |
+
+The web service itself used 1.8 MB before and after 3,000 requests, which it answered in 0.25 s.
 
 Peak memory is that of diskbroom itself. To size old packages it asks `apt-get`, which takes about 75 MB for a moment.
 

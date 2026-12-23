@@ -234,8 +234,9 @@ pub async fn run(
 async fn upload(s: &Server, data: &Path, bin: &Path) -> Result<(), String> {
     let hash = hash_file(bin).ok_or("agent file is missing")?;
     let script = format!(
-        "umask 077; d=\"${{XDG_CACHE_HOME:-$HOME/.cache}}/diskbroom\"; mkdir -p \"$d\" && rm -f \"$d\"/* && \
-         cat > \"$d/.new\" && chmod 700 \"$d/.new\" && mv \"$d/.new\" \"$d/{hash}\""
+        "umask 077; d=\"${{XDG_CACHE_HOME:-$HOME/.cache}}/diskbroom\"; mkdir -p \"$d\"; n=\"$d/.new.$$\"; \
+         cat > \"$n\" && chmod 700 \"$n\" && mv \"$n\" \"$d/{hash}\" || {{ rm -f \"$n\"; exit 1; }}; \
+         for f in \"$d\"/*; do [ \"$f\" = \"$d/{hash}\" ] || rm -f \"$f\"; done"
     );
     let mut c = ssh(s, data, &script);
     c.stdin(std::fs::File::open(bin).map_err(|e| e.to_string())?).kill_on_drop(true);
