@@ -279,7 +279,7 @@ function sidebar() {
       return h('a', { className: `nav ${view.id === sv.id ? 'on' : ''}`, href: `#/${sv.id}`, 'aria-current': view.id === sv.id && 'page' },
         h('div', { className: 'row' }, h('b', { className: 'grow' }, sv.name), h('span', { className: 'dim small' }, sv.status.phase !== 'idle' ? '…' : d ? Math.round(pct(d)) + '%' : '')), d && meter(d));
     }),
-    h('button', { className: 'btn flat add', onclick: () => serverForm() }, icon('plus'), h('span', {}, 'Add server')),
+    h('button', { className: 'btn flat add', 'aria-label': 'Add server', onclick: () => serverForm() }, icon('plus'), h('span', {}, 'Add server')),
     h('div', { className: 'foot' },
       h('button', { className: 'btn flat icon', title: 'Light or dark', 'aria-label': 'Switch light or dark', onclick: () => { localStorage.theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; theme(); } }, icon('sun')),
       h('a', { className: 'dim small grow', href: 'https://github.com/dhruvkej9/diskbroom', target: '_blank', rel: 'noopener' }, 'v' + state.version)));
@@ -400,7 +400,7 @@ function groupRow(g, top) {
   return h('div', { className: 'group' },
     h('div', { className: 'ghead' },
       h('input', { type: 'checkbox', 'data-k': 'g' + g.id, 'aria-label': `Select ${g.title}`, disabled: !free.length, checked: free.length > 0 && on.length === free.length, indeterminate: on.length > 0 && on.length < free.length, onchange: e => { for (const i of free) pick(g, i, e.target.checked); render(); } }),
-      h(single ? 'div' : 'button', { className: 'name', onclick: !single && toggle }, h('span', { className: 'dot', title: CATS[g.cat], style: { background: `var(--${g.cat})` } }), g.title, !single && h('span', { className: 'dim small', style: { fontWeight: 450 } }, g.items.length)),
+      h(single ? 'div' : 'button', { className: 'name', onclick: !single && toggle }, h('span', { className: 'dot', title: CATS[g.cat], style: { background: `var(--${g.cat})` } }), h('span', {}, g.title), !single && h('span', { className: 'dim small num', style: { fontWeight: 450, flex: 'none' } }, g.items.length)),
       h('div', { className: 'size num' }, size(g.v)),
       !single && h('button', { className: 'open', 'data-k': 'o' + g.id, 'aria-expanded': String(open), 'aria-label': `Show items of ${g.title}`, onclick: toggle }, icon('chev')),
       h('div', { className: 'why' }, g.why, single && g.items[0].note && h('div', { className: 'small' }, g.items[0].note)),
