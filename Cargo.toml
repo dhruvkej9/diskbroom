@@ -1,0 +1,22 @@
+[package]
+name = "diskbroom"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Find and clean what fills your servers' disks, from one small self-hosted web page"
+repository = "https://github.com/dhruvkej9/diskbroom"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+tokio = { version = "1", default-features = false, features = ["rt", "net", "process", "io-util", "time", "signal", "macros"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

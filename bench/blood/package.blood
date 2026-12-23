@@ -1,0 +1,1 @@
+Package { name: "walk", ffi: Ffi {} }

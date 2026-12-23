@@ -1,0 +1,560 @@
+//! The web page and its JSON API. Holds only small summaries in memory; full scans stay on disk.
+
+use crate::remote::{self, Agents, Auth, Server};
+use axum::body::Body;
+use axum::extract::{Path as UrlPath, Request, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::io::{Error, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::task::AbortHandle;
+
+pub struct Config {
+    pub listen: String,
+    pub data: PathBuf,
+    pub login: bool,
+    pub hosts: Vec<String>,
+}
+
+#[derive(Default, Clone, Serialize)]
+struct Status {
+    /// idle, scan or clean
+    phase: &'static str,
+    note: String,
+    files: u64,
+    bytes: u64,
+    used: u64,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct Entry {
+    server: Server,
+    status: Status,
+    summary: Option<Value>,
+    job: Option<AbortHandle>,
+}
+
+struct Hub {
+    cfg: Config,
+    token: String,
+    agents: Agents,
+    list: Mutex<Vec<Entry>>,
+}
+type App = Arc<Hub>;
+
+struct Fail(StatusCode, String);
+impl IntoResponse for Fail {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+fn bad(msg: impl Into<String>) -> Fail {
+    Fail(StatusCode::BAD_REQUEST, msg.into())
+}
+impl From<Error> for Fail {
+    fn from(e: Error) -> Self {
+        Fail(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save: {e}"))
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn random_hex() -> Result<String, Error> {
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// Replaces a file in one step, readable by this user only.
+fn save(path: &Path, data: &[u8]) -> Result<(), Error> {
+    let tmp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    std::fs::rename(tmp, path)
+}
+
+pub fn token(data: &Path) -> Result<String, Error> {
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(data)?;
+    let path = data.join("token");
+    if let Ok(t) = std::fs::read_to_string(&path) {
+        return Ok(t.trim().into());
+    }
+    let t = random_hex()?;
+    save(&path, t.as_bytes())?;
+    Ok(t)
+}
+
+#[derive(Deserialize)]
+struct ScanFile {
+    host: String,
+    os: String,
+    root: bool,
+    time: u64,
+    ms: u64,
+    files: u64,
+    disks: Vec<DiskSum>,
+    groups: Vec<GroupSum>,
+}
+#[derive(Deserialize, Serialize)]
+struct DiskSum {
+    mount: String,
+    total: u64,
+    used: u64,
+    avail: u64,
+    inodes: u64,
+    inodes_used: u64,
+}
+#[derive(Deserialize)]
+struct GroupSum {
+    cat: String,
+    safe: bool,
+    items: Vec<ItemSum>,
+}
+#[derive(Deserialize)]
+struct ItemSum {
+    size: u64,
+    older: Option<[u64; 3]>,
+    blocked: Option<String>,
+}
+
+fn summarize(raw: &str) -> Option<Value> {
+    let s: ScanFile = serde_json::from_str(raw).ok()?;
+    let (mut safe, mut review) = (0, 0);
+    let mut cats: BTreeMap<&str, u64> = BTreeMap::new();
+    for g in &s.groups {
+        // Age-based groups count what is older than 30 days, the choice the page starts with.
+        let sum: u64 = g.items.iter().filter(|i| i.blocked.is_none()).map(|i| i.older.map_or(i.size, |o| o[1])).sum();
+        *(if g.safe { &mut safe } else { &mut review }) += sum;
+        *cats.entry(&g.cat).or_default() += sum;
+    }
+    Some(json!({
+        "host": s.host, "os": s.os, "root": s.root, "time": s.time, "ms": s.ms, "files": s.files,
+        "disks": s.disks, "safe": safe, "review": review, "cats": cats,
+    }))
+}
+
+impl Hub {
+    fn scan_path(&self, id: &str) -> PathBuf {
+        self.cfg.data.join("scans").join(format!("{id}.json"))
+    }
+    fn history_path(&self, id: &str) -> PathBuf {
+        self.cfg.data.join("scans").join(format!("{id}.history"))
+    }
+
+    fn save_servers(&self, list: &[Entry]) -> Result<(), Error> {
+        let servers: Vec<&Server> = list.iter().map(|e| &e.server).collect();
+        save(&self.cfg.data.join("servers.json"), &serde_json::to_vec_pretty(&servers)?)
+    }
+
+    fn with<T>(&self, id: &str, f: impl FnOnce(&mut Entry) -> T) -> Option<T> {
+        self.list.lock().unwrap().iter_mut().find(|e| e.server.id == id).map(f)
+    }
+
+    fn log(&self, id: &str, v: &Value) {
+        let f = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(self.history_path(id));
+        if let Err(e) = f.and_then(|mut f| writeln!(f, "{v}")) {
+            eprintln!("diskbroom: history not saved: {e}");
+        }
+    }
+
+    fn progress(&self, id: &str, line: &str) {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct P {
+            phase: String,
+            files: u64,
+            bytes: u64,
+            used: u64,
+        }
+        let p: P = serde_json::from_str(line).unwrap_or_default();
+        self.with(id, |e| {
+            e.status = Status { phase: e.status.phase, note: p.phase, files: p.files, bytes: p.bytes, used: p.used, error: None }
+        });
+    }
+
+    async fn scan(&self, s: &Server) -> Result<(), String> {
+        let mut result = String::new();
+        remote::run(s, &self.cfg.data, &self.agents, "scan", "", |l| {
+            if l.starts_with("{\"t\":\"progress\"") || l.contains("\"t\":\"progress\"") && l.len() < 400 {
+                self.progress(&s.id, &l)
+            } else {
+                result = l
+            }
+        })
+        .await?;
+        let summary = summarize(&result).ok_or("The server sent an incomplete scan.")?;
+        save(&self.scan_path(&s.id), result.as_bytes()).map_err(|e| format!("could not save the scan: {e}"))?;
+        let used: u64 = summary["disks"].as_array().into_iter().flatten().filter_map(|d| d["used"].as_u64()).sum();
+        let total: u64 = summary["disks"].as_array().into_iter().flatten().filter_map(|d| d["total"].as_u64()).sum();
+        let find = json!({"t": "scan", "time": now(), "used": used, "total": total, "files": summary["files"], "ms": summary["ms"]});
+        self.log(&s.id, &find);
+        self.with(&s.id, |e| e.summary = Some(summary));
+        Ok(())
+    }
+
+    async fn clean(&self, s: &Server, items: &Value) -> Result<(), String> {
+        let mut done = Vec::new();
+        let mut freed = 0;
+        let r = remote::run(s, &self.cfg.data, &self.agents, "clean", &json!({"items": items}).to_string(), |l| {
+            let v: Value = serde_json::from_str(&l).unwrap_or_default();
+            match v["t"].as_str() {
+                Some("item") => {
+                    freed += v["freed"].as_u64().unwrap_or(0);
+                    done.push(json!({"rule": v["rule"], "path": v["path"], "freed": v["freed"], "error": v["error"]}));
+                }
+                Some("progress") => self.progress(&s.id, &l),
+                _ => {}
+            }
+        })
+        .await;
+        // Written even after a lost connection, so the log always shows what is gone.
+        self.log(&s.id, &json!({"t": "clean", "time": now(), "freed": freed, "items": done, "error": r.as_ref().err()}));
+        r
+    }
+
+    fn start(self: &App, id: &str, items: Option<Value>) -> Result<(), Fail> {
+        let hub = self.clone();
+        let mut list = self.list.lock().unwrap();
+        let e = list.iter_mut().find(|e| e.server.id == id).ok_or(Fail(StatusCode::NOT_FOUND, "unknown server".into()))?;
+        if e.job.is_some() {
+            return Err(Fail(StatusCode::CONFLICT, "This server is already busy.".into()));
+        }
+        e.status = Status { phase: if items.is_some() { "clean" } else { "scan" }, note: "Connecting".into(), ..Default::default() };
+        let s = e.server.clone();
+        let task = tokio::spawn(async move {
+            let mut r = Ok(());
+            if let Some(items) = items {
+                r = hub.clean(&s, &items).await;
+                hub.with(&s.id, |e| e.status = Status { phase: "scan", note: "Connecting".into(), ..Default::default() });
+            }
+            let scan = hub.scan(&s).await;
+            r = r.and(scan);
+            hub.with(&s.id, |e| {
+                e.status = Status { phase: "idle", error: r.err(), ..Default::default() };
+                e.job = None;
+            });
+        });
+        e.job = Some(task.abort_handle());
+        Ok(())
+    }
+}
+
+fn cookie_value(token: &str) -> String {
+    Sha256::digest(format!("diskbroom cookie {token}")).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Compares hashes, so timing tells nothing about the secret.
+fn same(a: &str, b: &str) -> bool {
+    Sha256::digest(a) == Sha256::digest(b)
+}
+
+fn logged_in(hub: &Hub, h: &HeaderMap) -> bool {
+    let get = |n| h.get(n).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if get(header::AUTHORIZATION).strip_prefix("Bearer ").is_some_and(|t| same(t, &hub.token)) {
+        return true;
+    }
+    let want = cookie_value(&hub.token);
+    get(header::COOKIE).split(';').filter_map(|c| c.trim().strip_prefix("diskbroom=")).any(|c| same(c, &want))
+}
+
+fn host_name(h: &HeaderMap) -> &str {
+    let host = h.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    }
+}
+
+async fn guard(State(hub): State<App>, req: Request, next: Next) -> Response {
+    let h = req.headers();
+    // Without a login, a strange host name means another website points its DNS here to use this page.
+    if !hub.cfg.login {
+        let name = host_name(h);
+        if !["localhost", "127.0.0.1", "[::1]"].contains(&name) && !hub.cfg.hosts.iter().any(|x| x == name) {
+            return Fail(StatusCode::FORBIDDEN, "unknown host name, see --public-host".into()).into_response();
+        }
+    }
+    let api = req.uri().path().starts_with("/api/");
+    // Other websites cannot add this header, so they cannot trigger changes from a visitor's browser.
+    if api && req.method() != Method::GET && !h.contains_key("x-diskbroom") {
+        return Fail(StatusCode::FORBIDDEN, "missing X-Diskbroom header".into()).into_response();
+    }
+    if hub.cfg.login && api && req.uri().path() != "/api/login" && !logged_in(&hub, h) {
+        return Fail(StatusCode::UNAUTHORIZED, "login needed".into()).into_response();
+    }
+    let mut r = next.run(req).await;
+    let out = r.headers_mut();
+    for (k, v) in [
+        ("content-security-policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "no-referrer"),
+    ] {
+        out.insert(k, v.parse().unwrap());
+    }
+    if api {
+        out.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    }
+    r
+}
+
+async fn login(State(hub): State<App>, h: HeaderMap, Json(v): Json<Value>) -> Result<Response, Fail> {
+    if !same(v["token"].as_str().unwrap_or("").trim(), &hub.token) {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        return Err(Fail(StatusCode::UNAUTHORIZED, "That token is not right. Run `diskbroom token` on the host to see it.".into()));
+    }
+    let https = h.get("x-forwarded-proto").is_some_and(|p| p == "https");
+    let c = format!(
+        "diskbroom={}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict{}",
+        cookie_value(&hub.token),
+        if https { "; Secure" } else { "" }
+    );
+    Ok(([(header::SET_COOKIE, c)], Json(json!({}))).into_response())
+}
+
+async fn state(State(hub): State<App>) -> Json<Value> {
+    let list = hub.list.lock().unwrap();
+    let servers: Vec<Value> = list
+        .iter()
+        .map(|e| {
+            let s = &e.server;
+            json!({
+                "id": s.id, "name": s.name, "host": s.host, "user": s.user, "port": s.port, "auth": s.auth,
+                "has_secret": !s.secret.is_empty(), "has_sudo_password": !s.sudo_password.is_empty(),
+                "status": e.status, "summary": e.summary,
+            })
+        })
+        .collect();
+    Json(json!({"version": env!("CARGO_PKG_VERSION"), "login": hub.cfg.login, "servers": servers}))
+}
+
+/// Adds a server, or changes it when `id` is known. Empty secrets keep the stored ones.
+async fn put_server(State(hub): State<App>, Json(mut s): Json<Server>) -> Result<Json<Value>, Fail> {
+    s.name = s.name.trim().into();
+    s.host = s.host.trim().into();
+    s.user = s.user.trim().into();
+    s.validate().map_err(bad)?;
+    let mut list = hub.list.lock().unwrap();
+    let old = list.iter().position(|e| e.server.id == s.id && !s.id.is_empty());
+    if old.is_none() {
+        s.id = random_hex()?;
+    }
+    let key = std::mem::take(&mut s.key).replace("\r\n", "\n");
+    if s.auth == Auth::Key {
+        let path = remote::key_path(&hub.cfg.data, &s.id);
+        if !key.trim().is_empty() {
+            if !key.contains("PRIVATE KEY") {
+                return Err(bad("Paste the private key, the file without .pub."));
+            }
+            save(&path, format!("{}\n", key.trim()).as_bytes())?;
+        } else if !path.exists() {
+            return Err(bad("Paste the private key for this server."));
+        }
+    }
+    if let Some(i) = old {
+        let prev = &list[i].server;
+        // A stored password must not be sent to a different machine or account.
+        let same_login = (&prev.host, &prev.user, prev.port, &prev.auth) == (&s.host, &s.user, s.port, &s.auth);
+        if s.secret.is_empty() && same_login {
+            s.secret = prev.secret.clone();
+        }
+        if s.sudo_password.is_empty() && same_login {
+            s.sudo_password = prev.sudo_password.clone();
+        }
+    }
+    if s.auth == Auth::Password && s.secret.is_empty() {
+        return Err(bad("Enter the SSH password."));
+    }
+    let id = s.id.clone();
+    match old {
+        Some(i) => list[i].server = s,
+        None => list.push(Entry { server: s, status: Status { phase: "idle", ..Default::default() }, ..Default::default() }),
+    }
+    hub.save_servers(&list)?;
+    Ok(Json(json!({"id": id})))
+}
+
+async fn delete_server(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<Json<Value>, Fail> {
+    let mut list = hub.list.lock().unwrap();
+    let i = list.iter().position(|e| e.server.id == id).ok_or(Fail(StatusCode::NOT_FOUND, "unknown server".into()))?;
+    if let Some(j) = &list[i].job {
+        j.abort();
+    }
+    list.remove(i);
+    hub.save_servers(&list)?;
+    for p in [hub.scan_path(&id), hub.history_path(&id), remote::key_path(&hub.cfg.data, &id)] {
+        let _ = std::fs::remove_file(p);
+    }
+    Ok(Json(json!({})))
+}
+
+async fn scan(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<Json<Value>, Fail> {
+    hub.start(&id, None)?;
+    Ok(Json(json!({})))
+}
+
+async fn clean(State(hub): State<App>, UrlPath(id): UrlPath<String>, Json(v): Json<Value>) -> Result<Json<Value>, Fail> {
+    if v["items"].as_array().is_none_or(|a| a.is_empty()) {
+        return Err(bad("Nothing selected."));
+    }
+    hub.start(&id, Some(v["items"].clone()))?;
+    Ok(Json(json!({})))
+}
+
+async fn cancel(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<Json<Value>, Fail> {
+    hub.with(&id, |e| {
+        if e.status.phase == "clean" {
+            return Err(Fail(StatusCode::CONFLICT, "A cleanup finishes what it started.".into()));
+        }
+        if let Some(j) = e.job.take() {
+            j.abort();
+            e.status = Status { phase: "idle", ..Default::default() };
+        }
+        Ok(Json(json!({})))
+    })
+    .unwrap_or(Err(Fail(StatusCode::NOT_FOUND, "unknown server".into())))
+}
+
+async fn result(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<Response, Fail> {
+    let none = || Fail(StatusCode::NOT_FOUND, "not scanned yet".into());
+    hub.with(&id, |_| ()).ok_or_else(none)?;
+    let data = std::fs::read(hub.scan_path(&id)).map_err(|_| none())?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], Body::from(data)).into_response())
+}
+
+async fn history(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<Json<Vec<Value>>, Fail> {
+    hub.with(&id, |_| ()).ok_or_else(|| bad("unknown server"))?;
+    let text = std::fs::read_to_string(hub.history_path(&id)).unwrap_or_default();
+    let mut v: Vec<Value> = text.lines().rev().take(300).filter_map(|l| serde_json::from_str(l).ok()).collect();
+    v.reverse();
+    Ok(Json(v))
+}
+
+/// Machines this host already knows, to fill the "add server" form with one click.
+async fn discover() -> Json<Value> {
+    let mut found = Vec::new();
+    let run = tokio::process::Command::new("tailscale").args(["status", "--json"]).kill_on_drop(true).output();
+    if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(4), run).await {
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        for p in v["Peer"].as_object().into_iter().flat_map(|m| m.values()).filter(|p| p["OS"] == "linux") {
+            let dns = p["DNSName"].as_str().unwrap_or("").trim_end_matches('.');
+            let ip = p["TailscaleIPs"][0].as_str().unwrap_or("");
+            let host = if dns.is_empty() { ip } else { dns };
+            if !host.is_empty() {
+                found.push(json!({"from": "Tailscale", "name": p["HostName"], "host": host, "online": p["Online"]}));
+            }
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let cfg = std::fs::read_to_string(format!("{home}/.ssh/config")).unwrap_or_default();
+    for l in cfg.lines() {
+        let mut w = l.split_whitespace();
+        if w.next().is_some_and(|k| k.eq_ignore_ascii_case("host")) {
+            for h in w.filter(|h| !h.contains(['*', '?', '!']) && !h.contains("github") && !h.contains("gitlab")) {
+                found.push(json!({"from": "SSH config", "name": h, "host": h, "online": true}));
+            }
+        }
+    }
+    Json(json!(found))
+}
+
+fn asset(kind: &'static str, body: &'static str) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-cache")], body)
+}
+
+fn load(cfg: Config) -> Result<App, Error> {
+    let token = token(&cfg.data)?;
+    for d in ["scans", "keys", "agents"] {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(cfg.data.join(d))?;
+    }
+    let servers: Vec<Server> = match std::fs::read(cfg.data.join("servers.json")) {
+        Ok(b) => serde_json::from_slice(&b)?,
+        Err(_) => vec![Server { id: random_hex()?, name: crate::system::hostname(), auth: Auth::Local, ..Default::default() }],
+    };
+    let hub = Hub { agents: Agents::new(&cfg.data), cfg, token, list: Mutex::default() };
+    let list: Vec<Entry> = servers
+        .into_iter()
+        .map(|server| Entry {
+            summary: std::fs::read_to_string(hub.scan_path(&server.id)).ok().and_then(|t| summarize(&t)),
+            server,
+            status: Status { phase: "idle", ..Default::default() },
+            job: None,
+        })
+        .collect();
+    hub.save_servers(&list)?;
+    *hub.list.lock().unwrap() = list;
+    Ok(Arc::new(hub))
+}
+
+pub fn serve(cfg: Config) -> Result<(), Error> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
+        let addr = listener.local_addr()?;
+        if !cfg.login && !addr.ip().is_loopback() {
+            return Err(Error::other("--no-login only works on a loopback address such as 127.0.0.1"));
+        }
+        let hub = load(cfg)?;
+        println!("diskbroom {} on http://{addr}", env!("CARGO_PKG_VERSION"));
+        let app = Router::new()
+            .route("/", get(|| async { asset("text/html; charset=utf-8", include_str!("../ui/index.html")) }))
+            .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", include_str!("../ui/app.js")) }))
+            .route("/style.css", get(|| async { asset("text/css; charset=utf-8", include_str!("../ui/style.css")) }))
+            .route("/icon.svg", get(|| async { asset("image/svg+xml", include_str!("../ui/icon.svg")) }))
+            .route("/api/login", post(login))
+            .route("/api/state", get(state))
+            .route("/api/discover", get(discover))
+            .route("/api/servers", post(put_server))
+            .route("/api/servers/{id}", axum::routing::delete(delete_server))
+            .route("/api/servers/{id}/scan", get(result).post(scan))
+            .route("/api/servers/{id}/clean", post(clean))
+            .route("/api/servers/{id}/cancel", post(cancel))
+            .route("/api/servers/{id}/history", get(history))
+            .layer(middleware::from_fn_with_state(hub.clone(), guard))
+            .with_state(hub);
+        let stop = async {
+            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal handler");
+            tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
+        };
+        tokio::select! { r = axum::serve(listener, app) => r, _ = stop => Ok(()) }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_counts_only_what_can_be_cleaned() {
+        let raw = r#"{"t":"result","host":"h","os":"o","root":true,"time":1,"ms":2,"files":3,"trees":[{"n":"/"}],"disks":[],
+          "groups":[{"cat":"ai","safe":false,"items":[{"size":10,"older":[9,5,1]}]},
+                    {"cat":"dev","safe":true,"items":[{"size":7},{"size":100,"blocked":"in use"}]}]}"#;
+        let s = summarize(raw).unwrap();
+        assert_eq!((s["safe"].as_u64(), s["review"].as_u64()), (Some(7), Some(5)));
+        assert_eq!(s["cats"]["ai"], 5);
+        assert!(summarize("{").is_none());
+    }
+
+    #[test]
+    fn host_header_forms() {
+        let h = |v: &str| HeaderMap::from_iter([(header::HOST, v.parse().unwrap())]);
+        assert_eq!(host_name(&h("a.b:80")), "a.b");
+        assert_eq!(host_name(&h("[::1]:80")), "[::1]");
+        assert_eq!(host_name(&h("[::1]")), "[::1]");
+        assert_eq!(host_name(&h("a.b")), "a.b");
+    }
+}

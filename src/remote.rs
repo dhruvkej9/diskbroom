@@ -1,0 +1,289 @@
+//! Runs the agent on a server over the system's own `ssh`, so every key, alias, jump host and Tailscale login works.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+
+pub const ASKPASS_ENV: &str = "DISKBROOM_ASKPASS";
+const RELEASES: &str = "https://github.com/dhruvkej9/diskbroom/releases/download";
+const NEED_AGENT: i32 = 97;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Default, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Auth {
+    /// This machine, no ssh.
+    Local,
+    /// Whatever plain `ssh host` would do: config, agent, default keys, Tailscale SSH.
+    #[default]
+    Auto,
+    Key,
+    Password,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct Server {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub auth: Auth,
+    /// SSH password, or the passphrase of the key.
+    #[serde(default)]
+    pub secret: String,
+    /// Private key text. Written to its own file, never kept in the server list.
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub sudo_password: String,
+}
+
+impl Server {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let plain = |s: &str| !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-:@%\\".contains(c));
+        if self.name.trim().is_empty() || self.name.len() > 60 {
+            return Err("Give the server a name of up to 60 characters.");
+        }
+        if self.auth != Auth::Local && (self.host.is_empty() || !plain(&self.host)) {
+            return Err("The host may contain letters, digits, dots, dashes and colons.");
+        }
+        if !plain(&self.user) {
+            return Err("The user name has characters that ssh does not accept.");
+        }
+        if [&self.secret, &self.sudo_password].iter().any(|s| s.contains(['\n', '\r', '\0'])) {
+            return Err("Passwords cannot contain line breaks.");
+        }
+        Ok(())
+    }
+}
+
+fn hash_file(p: &Path) -> Option<String> {
+    let digest = Sha256::digest(std::fs::read(p).ok()?);
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The agent is this same program. The other CPU type comes from the matching GitHub release.
+pub struct Agents {
+    dir: PathBuf,
+}
+
+const ARCHES: [&str; 2] = ["x86_64", "aarch64"];
+
+impl Agents {
+    pub fn new(data: &Path) -> Self {
+        Agents { dir: data.join("agents") }
+    }
+
+    fn path(&self, arch: &str) -> PathBuf {
+        if arch == std::env::consts::ARCH {
+            return "/proc/self/exe".into();
+        }
+        self.dir.join(format!("diskbroom-{}-{arch}", env!("CARGO_PKG_VERSION")))
+    }
+
+    async fn fetch(&self, arch: &str) -> Result<PathBuf, String> {
+        let path = self.path(arch);
+        if path.exists() {
+            return Ok(path);
+        }
+        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        let base = format!("{RELEASES}/v{}", env!("CARGO_PKG_VERSION"));
+        let name = format!("diskbroom-linux-{arch}");
+        let tmp = self.dir.join(format!(".{arch}.part"));
+        let sums = Command::new("curl").args(["-fsSL", "--max-time", "60", &format!("{base}/SHA256SUMS")]).output().await;
+        let sums = sums.map_err(|e| format!("curl: {e}"))?;
+        let ok = Command::new("curl").args(["-fsSL", "--max-time", "300", "-o"]).arg(&tmp).arg(format!("{base}/{name}")).status().await;
+        if !sums.status.success() || !ok.is_ok_and(|s| s.success()) {
+            return Err(format!("Could not download the {arch} agent from {base}"));
+        }
+        let sums = String::from_utf8_lossy(&sums.stdout);
+        let want = sums.lines().find_map(|l| l.strip_suffix(name.as_str()).map(|h| h.trim().to_string()));
+        if want.is_none() || want != hash_file(&tmp) {
+            return Err(format!("The downloaded {arch} agent does not match its checksum"));
+        }
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+}
+
+/// `ssh` ready to run `script` through sh on the server, whatever its login shell is.
+fn ssh(s: &Server, data: &Path, script: &str) -> Command {
+    debug_assert!(!script.contains('\''));
+    let mut c = Command::new("ssh");
+    c.args(["-T", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=12"]);
+    c.args(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]);
+    if let Some(p) = s.port {
+        c.args(["-p", &p.to_string()]);
+    }
+    if !s.user.is_empty() {
+        c.args(["-l", &s.user]);
+    }
+    if s.auth == Auth::Key {
+        c.arg("-i").arg(key_path(data, &s.id)).args(["-o", "IdentitiesOnly=yes"]);
+    }
+    if s.auth == Auth::Password {
+        c.args(["-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive"]);
+    }
+    if s.secret.is_empty() || matches!(s.auth, Auth::Auto | Auth::Local) {
+        c.args(["-o", "BatchMode=yes"]);
+    } else {
+        c.args(["-o", "NumberOfPasswordPrompts=1"]);
+        c.env("SSH_ASKPASS", std::env::current_exe().unwrap_or_default());
+        c.env("SSH_ASKPASS_REQUIRE", "force").env("DISPLAY", ":0").env(ASKPASS_ENV, &s.secret);
+    }
+    c.arg("--").arg(&s.host).arg(format!("exec sh -c '{script}'"));
+    c
+}
+
+pub fn key_path(data: &Path, id: &str) -> PathBuf {
+    data.join("keys").join(id)
+}
+
+/// Uses sudo when it is there, because a normal user can neither see nor clean most of a disk.
+fn launch(s: &Server, action: &str) -> String {
+    let sudo = if s.sudo_password.is_empty() {
+        "if [ \"$(id -u)\" != 0 ] && sudo -n true 2>/dev/null; then exec sudo -n \"$a\" agent ACTION; fi; exec \"$a\" agent ACTION"
+    } else {
+        "exec sudo -S -k -p \"\" \"$a\" agent ACTION"
+    };
+    sudo.replace("ACTION", action)
+}
+
+fn script(s: &Server, agents: &Agents, action: &str) -> String {
+    let hash = |arch| hash_file(&agents.path(arch)).unwrap_or_else(|| "missing".into());
+    format!(
+        "case $(uname -m) in {} ) h={};; {} ) h={};; *) echo unsupported CPU: $(uname -m) >&2; exit 96;; esac; \
+         a=\"${{XDG_CACHE_HOME:-$HOME/.cache}}/diskbroom/$h\"; [ -x \"$a\" ] || {{ uname -m; exit {NEED_AGENT}; }}; {}",
+        ARCHES[0],
+        hash(ARCHES[0]),
+        ARCHES[1],
+        hash(ARCHES[1]),
+        launch(s, action)
+    )
+}
+
+/// Starts the agent, sends it `input` and hands every line it prints to `on_line`.
+pub async fn run(
+    s: &Server,
+    data: &Path,
+    agents: &Agents,
+    action: &str,
+    input: &str,
+    mut on_line: impl FnMut(String),
+) -> Result<(), String> {
+    for attempt in 0..2 {
+        let mut c = if s.auth == Auth::Local {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(launch(s, action)).env("a", exe);
+            c
+        } else {
+            ssh(s, data, &script(s, agents, action))
+        };
+        let mut child = c
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("could not start ssh: {e}"))?;
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let head = if s.sudo_password.is_empty() { String::new() } else { format!("{}\n", s.sudo_password) };
+        let text = format!("{head}{input}\n");
+        let mut first = String::new();
+        let mut err = String::new();
+        let (_, _, read) = tokio::join!(
+            async move {
+                let _ = stdin.write_all(text.as_bytes()).await;
+                // Dropping stdin here tells the agent that the request is complete.
+            },
+            async {
+                let mut buf = Vec::new();
+                let _ = (&mut stderr).take(64 << 10).read_to_end(&mut buf).await;
+                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+                err = String::from_utf8_lossy(&buf).into_owned();
+            },
+            async {
+                while let Some(l) = lines.next_line().await? {
+                    if l.starts_with('{') { on_line(l) } else { first = l }
+                }
+                Ok::<_, std::io::Error>(())
+            }
+        );
+        read.map_err(|e| e.to_string())?;
+        let code = child.wait().await.map_err(|e| e.to_string())?.code();
+        match code {
+            Some(0) => return Ok(()),
+            Some(NEED_AGENT) if attempt == 0 => upload(s, data, &agents.fetch(first.trim()).await?).await?,
+            _ => return Err(explain(&err, code)),
+        }
+    }
+    Err("The agent was copied but cannot run there. Is the home folder mounted noexec?".into())
+}
+
+async fn upload(s: &Server, data: &Path, bin: &Path) -> Result<(), String> {
+    let hash = hash_file(bin).ok_or("agent file is missing")?;
+    let script = format!(
+        "umask 077; d=\"${{XDG_CACHE_HOME:-$HOME/.cache}}/diskbroom\"; mkdir -p \"$d\" && rm -f \"$d\"/* && \
+         cat > \"$d/.new\" && chmod 700 \"$d/.new\" && mv \"$d/.new\" \"$d/{hash}\""
+    );
+    let mut c = ssh(s, data, &script);
+    c.stdin(std::fs::File::open(bin).map_err(|e| e.to_string())?).kill_on_drop(true);
+    let out = c.output().await.map_err(|e| e.to_string())?;
+    if out.status.success() { Ok(()) } else { Err(explain(&String::from_utf8_lossy(&out.stderr), out.status.code())) }
+}
+
+/// Turns ssh's words into something a person can act on. The original text stays at the end.
+fn explain(err: &str, code: Option<i32>) -> String {
+    let raw: Vec<&str> = err.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("Warning: Permanently added")).collect();
+    let raw = raw[raw.len().saturating_sub(3)..].join(" ");
+    let hint = [
+        ("REMOTE HOST IDENTIFICATION", "The server's host key changed. If you expected that, remove the old key with ssh-keygen -R."),
+        ("Host key verification failed", "The server's host key is not the known one. If you expected that, remove the old key with ssh-keygen -R."),
+        ("Permission denied", "The server did not accept this login."),
+        ("incorrect password", "sudo did not accept the password."),
+        ("Could not resolve", "This host name does not exist from here."),
+        ("timed out", "The server did not answer in time."),
+        ("Connection refused", "Nothing listens on that SSH port."),
+        ("No route to host", "The server cannot be reached."),
+    ];
+    let hint = hint.iter().find(|(k, _)| err.contains(k)).map(|x| x.1);
+    match (hint, raw.is_empty()) {
+        (Some(h), _) => format!("{h} ({raw})"),
+        (None, false) => raw,
+        (None, true) => format!("The connection ended early (exit code {}).", code.map_or("none".into(), |c| c.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosts_cannot_smuggle_ssh_options() {
+        let s = |host: &str, user: &str| Server { name: "x".into(), host: host.into(), user: user.into(), ..Default::default() };
+        assert!(s("web-1.tail.ts.net", "ubuntu").validate().is_ok());
+        for (h, u) in [("-oProxyCommand=id", ""), ("a b", ""), ("a;id", ""), ("", ""), ("ok", "-x"), ("ok", "a'b")] {
+            assert!(s(h, u).validate().is_err(), "{h} {u}");
+        }
+    }
+
+    #[test]
+    fn scripts_survive_single_quoting() {
+        let a = Agents::new(Path::new("/nonexistent"));
+        for sudo_password in ["", "x"] {
+            let s = Server { sudo_password: sudo_password.into(), ..Default::default() };
+            assert!(!script(&s, &a, "scan").contains('\''));
+        }
+    }
+}

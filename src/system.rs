@@ -1,0 +1,368 @@
+//! Everything read from the running system: disks, open files, package tools, git.
+
+use crate::rules::Rule;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const JOURNAL_KEEP: u64 = 200 << 20;
+const DISK_FS: &[&str] = &["ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "vfat", "exfat", "ntfs3", "overlay"];
+
+pub struct Mount {
+    pub path: PathBuf,
+    dev: String,
+    fs: String,
+    source: String,
+    whole: bool,
+}
+
+#[derive(Serialize)]
+pub struct Disk {
+    pub mount: PathBuf,
+    device: String,
+    fs: String,
+    pub total: u64,
+    pub used: u64,
+    avail: u64,
+    inodes: u64,
+    inodes_used: u64,
+}
+
+/// mountinfo writes space, tab, newline and backslash as octal.
+fn unescape(s: &str) -> String {
+    s.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+}
+
+pub fn mounts() -> Vec<Mount> {
+    let text = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    text.lines()
+        .filter_map(|l| {
+            let (a, b) = l.split_once(" - ")?;
+            let a: Vec<&str> = a.split(' ').collect();
+            let b: Vec<&str> = b.split(' ').collect();
+            Some(Mount {
+                path: unescape(a.get(4)?).into(),
+                dev: a.get(2)?.to_string(),
+                whole: *a.get(3)? == "/",
+                fs: b.first()?.to_string(),
+                source: b.get(1)?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Real disks only, each once even when it is bind-mounted in several places.
+pub fn disks(mounts: &[Mount]) -> Vec<Disk> {
+    let mut seen = HashSet::new();
+    let mut picked: Vec<&Mount> = mounts
+        .iter()
+        .filter(|m| DISK_FS.contains(&m.fs.as_str()) && (m.fs != "overlay" || m.path == Path::new("/")))
+        .filter(|m| m.whole || m.fs == "btrfs" || m.path == Path::new("/"))
+        .collect();
+    picked.sort_by_key(|m| m.path.components().count());
+    picked.retain(|m| m.fs == "btrfs" && m.path != Path::new("/") || seen.insert(&m.dev));
+    picked
+        .iter()
+        .filter_map(|m| {
+            let c = CString::new(m.path.as_os_str().as_bytes()).ok()?;
+            let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 || s.f_blocks == 0 {
+                return None;
+            }
+            let unit = s.f_frsize as u64;
+            Some(Disk {
+                mount: m.path.clone(),
+                device: m.source.clone(),
+                fs: m.fs.clone(),
+                total: s.f_blocks as u64 * unit,
+                used: (s.f_blocks - s.f_bfree) as u64 * unit,
+                avail: s.f_bavail as u64 * unit,
+                inodes: s.f_files as u64,
+                inodes_used: (s.f_files - s.f_ffree) as u64,
+            })
+        })
+        .collect()
+}
+
+pub fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().into()
+}
+
+pub fn os_name() -> String {
+    let text = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let name = text.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).unwrap_or("Linux");
+    format!("{} · {}", name.trim_matches('"'), std::env::consts::ARCH)
+}
+
+/// Paths that running programs hold, plus deleted files that still take space.
+#[derive(Default)]
+pub struct OpenFiles {
+    paths: BTreeMap<PathBuf, String>,
+    pub ghosts: Vec<Value>,
+}
+
+impl OpenFiles {
+    pub fn load() -> Self {
+        let mut o = OpenFiles::default();
+        let mut seen = HashSet::new();
+        let me = std::process::id().to_string();
+        for l in std::fs::read_to_string("/proc/swaps").unwrap_or_default().lines().skip(1) {
+            if let Some(p) = l.split_whitespace().next() {
+                o.paths.insert(p.into(), "swap".into());
+            }
+        }
+        for p in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let pid = p.file_name().to_string_lossy().into_owned();
+            if !pid.bytes().all(|b| b.is_ascii_digit()) || pid == me {
+                continue;
+            }
+            let dir = p.path();
+            let name = std::fs::read_to_string(dir.join("comm")).unwrap_or_default().trim().to_string();
+            for l in ["cwd", "exe"] {
+                if let Ok(t) = std::fs::read_link(dir.join(l)) {
+                    o.paths.entry(t).or_insert_with(|| name.clone());
+                }
+            }
+            // Loaded libraries show up here, not among the open files.
+            for line in std::fs::read_to_string(dir.join("maps")).unwrap_or_default().lines() {
+                if let Some(i) = line.find('/') {
+                    let path = Path::new(&line[i..]);
+                    if !o.paths.contains_key(path) {
+                        o.paths.insert(path.into(), name.clone());
+                    }
+                }
+            }
+            for f in std::fs::read_dir(dir.join("fd")).into_iter().flatten().flatten() {
+                let Ok(t) = std::fs::read_link(f.path()) else { continue };
+                let text = t.to_string_lossy();
+                if !text.starts_with('/') {
+                    continue;
+                }
+                if let Some(gone) = text.strip_suffix(" (deleted)") {
+                    let Ok(m) = std::fs::metadata(f.path()) else { continue };
+                    let size = m.blocks() * 512;
+                    let memory = ["/memfd:", "/dev/shm/", "/dev/zero", "/SYSV"].iter().any(|x| gone.starts_with(x));
+                    if m.is_file() && m.nlink() == 0 && !memory && size >= 10 << 20 && seen.insert((m.dev(), m.ino())) {
+                        o.ghosts.push(json!({"path": gone, "size": size, "pid": pid, "process": name}));
+                    }
+                } else {
+                    o.paths.entry(t).or_insert_with(|| name.clone());
+                }
+            }
+        }
+        o
+    }
+
+    /// Name of a program that uses `path` or something inside it.
+    pub fn user_of(&self, path: &Path) -> Option<&str> {
+        self.paths.range(path.to_path_buf()..).next().filter(|(p, _)| p.starts_with(path)).map(|(_, n)| n.as_str())
+    }
+
+    /// For build output the whole project counts: Node closes its source files right after loading them.
+    pub fn blocks(&self, rule: &Rule, path: &Path) -> Option<String> {
+        let scope = if rule.beside.is_empty() { path } else { path.parent()? };
+        self.user_of(scope).map(|n| format!("in use by {n}"))
+    }
+}
+
+/// Runs a tool with a time limit so that a hung daemon cannot stall a scan.
+fn tool(secs: u32, args: &[&str]) -> Option<String> {
+    let out = Command::new("timeout").arg(secs.to_string()).args(args).env("LC_ALL", "C").output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    // `apt-get --assume-no` always exits 1.
+    (out.status.success() || args.contains(&"--assume-no")).then_some(text)
+}
+
+/// Reads sizes such as `1.5GB`, `523 MB` or `12kB`.
+fn parse_size(s: &str) -> u64 {
+    let s = s.trim().replace(',', "");
+    let cut = s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len());
+    let n: f64 = s[..cut].parse().unwrap_or(0.0);
+    let unit = s[cut..].trim_start().chars().next().unwrap_or('B');
+    let mul = match unit.to_ascii_uppercase() {
+        'K' => 1e3,
+        'M' => 1e6,
+        'G' => 1e9,
+        'T' => 1e12,
+        _ => 1.0,
+    };
+    (n * mul) as u64
+}
+
+fn dir_size(p: &str) -> u64 {
+    let Ok(rd) = std::fs::read_dir(p) else { return 0 };
+    rd.flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            Some(if m.is_dir() { dir_size(e.path().to_str()?) } else { m.blocks() * 512 })
+        })
+        .sum()
+}
+
+fn docker_df(kind: &str) -> Option<(u64, String)> {
+    let text = tool(30, &["docker", "system", "df", "--format", "{{json .}}"])?;
+    let row: Value = text.lines().filter_map(|l| serde_json::from_str(l).ok()).find(|v: &Value| v["Type"] == kind)?;
+    let (total, active) = (row["TotalCount"].as_str()?, row["Active"].as_str()?);
+    // Docker also reports shared layers as reclaimable, even when every image is in use.
+    let free = if total == active { 0 } else { parse_size(row["Reclaimable"].as_str()?) };
+    Some((free, format!("{total} total, {active} in use")))
+}
+
+fn old_snaps() -> Vec<(String, String)> {
+    let text = tool(20, &["snap", "list", "--all"]).unwrap_or_default();
+    text.lines()
+        .filter(|l| l.split_whitespace().last().is_some_and(|n| n.split(',').any(|x| x == "disabled")))
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            Some((f.next()?.to_string(), f.nth(1)?.to_string()))
+        })
+        .collect()
+}
+
+/// Size and details for a command rule, or None when there is nothing to gain.
+pub fn probe(id: &str) -> Option<Value> {
+    let root = unsafe { libc::geteuid() } == 0;
+    let (size, note) = match id {
+        "docker-builder" => docker_df("Build Cache")?,
+        "docker-containers" => docker_df("Containers")?,
+        "docker-images" => docker_df("Images")?,
+        "docker-dangling" => {
+            let text = tool(30, &["docker", "images", "-f", "dangling=true", "--format", "{{.Size}}"])?;
+            (text.lines().map(parse_size).sum(), format!("{} images, shared layers counted twice", text.lines().count()))
+        }
+        _ if !root => return None,
+        "sys-apt" => (dir_size("/var/cache/apt/archives"), "/var/cache/apt/archives".into()),
+        "sys-journal" => (dir_size("/var/log/journal").saturating_sub(JOURNAL_KEEP), "/var/log/journal".into()),
+        "sys-snap" => {
+            let snaps = old_snaps();
+            let size = snaps.iter().filter_map(|(n, r)| std::fs::metadata(format!("/var/lib/snapd/snaps/{n}_{r}.snap")).ok());
+            (size.map(|m| m.blocks() * 512).sum(), snaps.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(", "))
+        }
+        "sys-autoremove" => {
+            let text = tool(40, &["apt-get", "--assume-no", "--purge", "autoremove"])?;
+            let line = text.lines().find(|l| l.contains("disk space will be freed") || l.contains("Freed space:"))?;
+            let at = line.find(|c: char| c.is_ascii_digit())?;
+            let count = text.lines().find_map(|l| l.split_once(" to remove")?.0.split_whitespace().last());
+            (parse_size(&line[at..]), format!("packages to remove: {}", count.unwrap_or("?")))
+        }
+        _ => return None,
+    };
+    (size >= 1 << 20).then(|| json!({"path": "", "size": size, "note": note}))
+}
+
+pub fn run_command(id: &str) -> Result<(), String> {
+    let keep = format!("--vacuum-size={JOURNAL_KEEP}");
+    let args: Vec<&str> = match id {
+        "docker-builder" => vec!["docker", "builder", "prune", "-af"],
+        "docker-containers" => vec!["docker", "container", "prune", "-f"],
+        "docker-images" => vec!["docker", "image", "prune", "-af"],
+        "docker-dangling" => vec!["docker", "image", "prune", "-f"],
+        "sys-apt" => vec!["apt-get", "clean"],
+        "sys-journal" => vec!["journalctl", "--rotate", &keep],
+        "sys-autoremove" => vec!["apt-get", "-y", "--purge", "autoremove"],
+        "sys-snap" => {
+            for (name, rev) in old_snaps() {
+                exec(&["snap", "remove", &name, &format!("--revision={rev}")])?;
+            }
+            return Ok(());
+        }
+        _ => return Err("unknown command".into()),
+    };
+    exec(&args)
+}
+
+fn exec(args: &[&str]) -> Result<(), String> {
+    let out = Command::new("timeout")
+        .arg("900")
+        .args(args)
+        .envs([("LC_ALL", "C"), ("DEBIAN_FRONTEND", "noninteractive")])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    Err(err.trim().lines().last().unwrap_or("command failed").chars().take(300).collect())
+}
+
+/// Ok only if git confirms that removing this worktree loses no work.
+pub fn worktree_is_clean(path: &Path) -> Result<(), String> {
+    let git = path.join(".git");
+    let meta = std::fs::symlink_metadata(&git).map_err(|_| "not a git worktree")?;
+    if !meta.is_file() {
+        return Err("a full clone, not a worktree".into());
+    }
+    // Repo config can start programs, so git runs as the owner of the files, never as root.
+    let run = |args: &[&str]| -> Result<String, String> {
+        let mut c = Command::new("timeout");
+        c.args(["20", "git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C"]).arg(path).args(args);
+        c.env("GIT_TERMINAL_PROMPT", "0").env_remove("GIT_DIR");
+        if unsafe { libc::geteuid() } == 0 {
+            c.uid(meta.uid()).gid(meta.gid()).env("HOME", "/nonexistent");
+        }
+        let out = c.output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err("git could not check it".into());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    if !run(&["status", "--porcelain"])?.is_empty() {
+        return Err("has uncommitted changes".into());
+    }
+    if run(&["for-each-ref", "--contains", "HEAD", "--count=1"])?.is_empty() {
+        return Err("has commits on no branch".into());
+    }
+    Ok(())
+}
+
+/// Lowest priority for CPU and disk, so that real work on the server always goes first.
+pub fn be_nice() {
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+        let p: libc::sched_param = std::mem::zeroed();
+        libc::sched_setscheduler(0, libc::SCHED_IDLE, &p);
+        const IDLE_CLASS: i32 = 3 << 13;
+        libc::syscall(libc::SYS_ioprio_set, 1, 0, IDLE_CLASS);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("1.5GB (50%)"), 1_500_000_000);
+        assert_eq!(parse_size("523 MB"), 523_000_000);
+        assert_eq!(parse_size("1,024 kB"), 1_024_000);
+        assert_eq!(parse_size("0B"), 0);
+    }
+
+    #[test]
+    fn worktree_check_protects_unsaved_work() {
+        let root = std::env::temp_dir().join(format!("diskbroom-git-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("repo")).unwrap();
+        let git = |dir: &str, args: &[&str]| {
+            let ok = Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"]).arg(root.join(dir)).args(args).output();
+            assert!(ok.unwrap().status.success(), "{args:?}");
+        };
+        git("repo", &["init", "-q"]);
+        git("repo", &["commit", "-q", "--allow-empty", "-m", "a"]);
+        git("repo", &["worktree", "add", "-q", "--detach", "../wt"]);
+        let wt = root.join("wt");
+        assert_eq!(worktree_is_clean(&wt), Ok(()));
+        std::fs::write(wt.join("new"), "x").unwrap();
+        assert!(worktree_is_clean(&wt).unwrap_err().contains("uncommitted"));
+        git("wt", &["add", "."]);
+        git("wt", &["commit", "-q", "-m", "b"]);
+        assert!(worktree_is_clean(&wt).unwrap_err().contains("no branch"));
+        assert!(worktree_is_clean(&root.join("repo")).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

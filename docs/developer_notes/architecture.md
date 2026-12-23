@@ -1,0 +1,76 @@
+# Architecture
+
+One Rust binary plays two roles: the **hub** (web page and API) and the **agent** (scan and clean on a server).
+
+```mermaid
+flowchart LR
+  B[Browser] -->|HTTPS, polls /api/state| H[Hub]
+  H -->|sh| L[Agent on this machine]
+  H -->|system ssh| A[Agent on a server]
+  H --- D[(~/.local/share/diskbroom)]
+  G[GitHub release] -.->|agent for the other CPU type| H
+```
+
+## Files
+
+| File | Job |
+|---|---|
+| `src/main.rs` | Command line, picks the role |
+| `src/hub.rs` | HTTP API, login, server list, job state |
+| `src/remote.rs` | Builds the `ssh` command, copies the agent, explains errors |
+| `src/scan.rs` | Walks the disks and builds the result |
+| `src/rules.rs` | All cleanup rules and the protected paths |
+| `src/clean.rs` | Deletes, with every check done again |
+| `src/system.rs` | Mounts, open files, Docker, apt, snap, git |
+| `ui/` | Plain HTML, CSS and JavaScript, compiled into the binary |
+
+## A scan
+
+```mermaid
+sequenceDiagram
+  participant H as Hub
+  participant S as Server
+  H->>S: ssh: run ~/.cache/diskbroom/<sha256>
+  alt agent missing
+    S-->>H: exit 97 and CPU type
+    H->>S: copy the matching binary, retry
+  end
+  S-->>H: progress lines (JSON)
+  S-->>H: one result line (JSON)
+  H->>H: save the result, keep a small summary in memory
+```
+
+- The agent file name is its SHA-256, so a new version replaces the old one by itself.
+- Two threads at most, `SCHED_IDLE`, idle I/O class.
+- Memory stays low because files are only added to totals. Folders below 0.01% of the used space (at least 1 MB) are folded into "Smaller items".
+- The age of a file is the later of its modify and change time. Unpacked archives keep modify times from years ago.
+- Hard links count once. Mount points are never crossed, each disk is walked on its own.
+
+## A cleanup
+
+| Kind | What happens |
+|---|---|
+| `Remove` | The path goes |
+| `Empty` | The content goes, the folder stays |
+| `Older` | Files untouched for 7, 30 or 90 days go, open files stay |
+| `Truncate` | A live log is cut to zero bytes |
+| `Command` | A fixed command runs, such as `apt-get clean` |
+
+The browser sends only a rule name, a path and a number of days. The agent decides what the rule does. It opens each parent folder step by step with `O_NOFOLLOW` and deletes relative to that open folder, so swapping a folder for a symlink cannot redirect a cleanup.
+
+A new scan starts after each cleanup, so the page always shows measured numbers.
+
+## Login
+
+| Mode | Check |
+|---|---|
+| Default | Random 128-bit token, then an `HttpOnly`, `SameSite=Strict` cookie |
+| `--no-login` | Loopback address only, `Host` must be listed with `--public-host` |
+
+Both modes need the `X-Diskbroom` header on every change, which other websites cannot send.
+
+## Known limits
+
+- Secrets for password and pasted-key logins are stored unencrypted, readable by the owner only.
+- File names that are not valid UTF-8 are shown but cannot be cleaned by hand.
+- Each rule lists its 300 largest matches.

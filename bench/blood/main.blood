@@ -1,0 +1,36 @@
+namespace walk
+
+struct Sum { bytes: u64, count: u64 }
+
+fn visit(move dir: std.os.DirFd, mut sum: Sum) needs { std.os.Libc } {
+    let buf = std.bytes.Bytes.zeroed(8192)
+    let cur = std.os.DirCursor.new()
+    let st = std.sys.zero_stat()
+    try {
+        while cur.read_chunk(dir, mut buf, 8192)? {
+            loop {
+                let .Some(e) = cur.next_in_chunk(buf)? else { break }
+                dir.fstatat_in(buf, e.name_off, e.name_len, mut st, 256) catch { std.os.Errno { .. } => continue }
+                sum.bytes += std.sys.stat_blocks(st).to_u64() * 512
+                sum.count += 1
+                if std.sys.stat_mode(st) & 61440u16 == 16384u16 {
+                    let sub = dir.open_dir_at_nofollow_in(buf, e.name_off, e.name_len) catch { std.os.Errno { .. } => continue }
+                    visit(move sub, mut sum)
+                }
+            }
+        }
+    } catch { std.os.Errno { .. } => () }
+    std.os.DirFd.close_quiet(move dir)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let sum = Sum { bytes: 0, count: 0 }
+        try {
+            let root = std.os.DirFd.open_dir(std.os.args()[0])?
+            visit(move root, mut sum)
+            std.os.print("${sum.count} ${sum.bytes}\n")?
+            0u8
+        } catch { std.os.Errno { .. } => 1u8 }
+    }
+}
