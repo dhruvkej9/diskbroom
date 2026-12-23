@@ -10,7 +10,8 @@ pub fn main(init: std.process.Init) !void {
     defer vx.deinit(alloc, tty.writer());
     try vx.resize(alloc, tty.writer(), .{ .rows = 34, .cols = 128, .x_pixel = 0, .y_pixel = 0 });
     var text: [28][2][96]u8 = undefined;
-    const bar = "█" ** 40;
+    var bar: [40 * 3]u8 = undefined;
+    for (0..40) |i| bar[i * 3 ..][0..3].* = "█".*;
     for (0..3000) |frame| {
         const cur = frame % 200;
         const top = cur -| 27;

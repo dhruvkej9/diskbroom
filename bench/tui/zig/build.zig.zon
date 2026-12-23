@@ -1,0 +1,7 @@
+.{
+    .name = .tui_zig,
+    .version = "0.0.0",
+    .fingerprint = 0xe767746fb167dd3e,
+    .dependencies = .{ .vaxis = .{ .path = "../../../../libvaxis" } },
+    .paths = .{""},
+}
