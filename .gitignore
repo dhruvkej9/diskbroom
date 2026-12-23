@@ -1,3 +1,4 @@
 /target
 /dist
+/bench/tui/*/target
 *.local.md

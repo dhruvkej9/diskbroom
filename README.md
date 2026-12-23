@@ -16,7 +16,7 @@ Coding agents leave worktrees, transcripts, old versions, browsers and model fil
 
 - **Learns how you use each server.** Smart pick suggests what fits: how full the disk is, which tools are in use, what you cleaned or skipped before.
 - **Web page and terminal screen** on the same data.
-- **One binary, about 2 MB.** No database, no runtime, nothing to install on the servers you manage.
+- **One binary, about 2.5 MB.** No database, no runtime, nothing to install on the servers you manage.
 - **Any SSH login.** SSH config aliases, agents, keys, passwords, jump hosts and Tailscale SSH.
 - **Light.** The service uses about 4 MB of memory. A scan runs at the lowest CPU and disk priority.
 - **Works on phones, tablets and desktops**, in light and dark.

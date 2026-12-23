@@ -269,8 +269,8 @@ pub static RULES: &[Rule] = &[
         ..BASE
     },
     Rule {
-        id: "sys-tmp", cat: "system", title: "Old temp files", how: How::Older,
-        why: "Files in /tmp and /var/tmp that nothing changed for a while. Open files are skipped.",
+        id: "sys-tmp", cat: "system", title: "Old temp files", safe: false, how: How::Older,
+        why: "Files in /tmp and /var/tmp that nothing changed for a while. People also park backups there, so look first.",
         pats: &["/tmp/*", "/var/tmp/*"],
         ..BASE
     },
@@ -431,6 +431,7 @@ mod tests {
         assert_eq!(id("/home/u/a/b/.claude/worktrees/fix"), Some("ai-worktrees"));
         assert_eq!(id("/tmp/claude-1000"), Some("ai-logs"));
         assert_eq!(id("/tmp/other"), Some("sys-tmp"));
+        assert!(!find("sys-tmp").unwrap().safe, "a temp folder can hold somebody's backup");
         assert_eq!(id("/tmp/systemd-private-abc"), None);
         assert_eq!(id("/data/tmp/other"), None);
         assert_eq!(id("/var/log/nginx/access.log.2.gz"), Some("sys-logs"));

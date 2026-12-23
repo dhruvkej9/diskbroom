@@ -1,0 +1,33 @@
+/// The benchmark screen on Blood's `tui` package.
+namespace tuibench
+
+fn draw(cur: u64, mut v: tui.View<u32>) {
+    let top = if cur > 27 { cur - 27 } else { 0 }
+    v.col(tui.Box.fill()) { mut v =>
+        v.text("diskbroom bench", .{ bold: true })
+        v.text(" ")
+        for y in 0..28 {
+            let i = top + y
+            let on = i == cur
+            let bg = if on { tui.Color.palette(236) } else { tui.Color.default() }
+            v.row(tui.Box { background: bg }) { mut v =>
+                v.text("■ ", .{ foreground: tui.Color.palette((33 + i % 6).to_u8()) })
+                v.text("/home/user/project-${i}/node_modules", .{ bold: on, width: tui.Sizing.fixed(60) })
+                v.text("█".repeat(40 * (200 - i) / 200), .{ foreground: tui.Color.palette(36), width: tui.Sizing.fixed(40) })
+                v.text("${(200 - i) * 7} MB", .{ bold: on, width: tui.Sizing.fixed(11), align: .End })
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let config = tui.RunConfig { title: "bench" }
+        let rt = tui.Runtime.new<u32>(128, 34, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        for frame in 0..3000 {
+            let _ = rt.render(frame * 1_000_000, |mut v| { draw(frame % 200, mut v) })
+            try { std.os.write_raw_all(1, rt.out.view_of())? } catch { std.os.Errno { code: _ } => {} }
+        }
+        0
+    }
+}

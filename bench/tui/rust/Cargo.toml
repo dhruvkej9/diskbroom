@@ -1,0 +1,12 @@
+[package]
+name = "tui-rust"
+version = "0.0.0"
+edition = "2024"
+[dependencies]
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+[workspace]
