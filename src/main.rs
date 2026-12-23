@@ -3,19 +3,22 @@ mod hub;
 mod remote;
 mod rules;
 mod scan;
+mod smart;
 mod system;
+mod tui;
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
 const HELP: &str = "\
-diskbroom - see what fills your servers' disks and clean it from one web page
+diskbroom - see what fills your servers' disks and clean it from a web page or the terminal
 
   diskbroom [serve]        start the web page
     --listen ADDR          default 127.0.0.1:7373
     --data DIR             default ~/.local/share/diskbroom
     --no-login             no access token; only behind a proxy that checks who you are
     --public-host NAME     host name that proxy uses (repeatable), needed with --no-login
+  diskbroom tui            the same in this terminal
   diskbroom token          print the access token
   diskbroom agent scan     scan this machine, JSON to stdout
   diskbroom --version
@@ -30,6 +33,8 @@ fn emit(v: &serde_json::Value) {
 }
 
 fn agent(args: &[String]) {
+    // SAFETY: no other thread runs yet.
+    unsafe { std::env::set_var("PATH", system::native_path(&std::env::var("PATH").unwrap_or_default())) };
     match args.first().map(String::as_str) {
         Some("scan") => {
             system::be_nice();
@@ -68,12 +73,13 @@ fn main() {
         hosts: vec![],
     };
     let mut it = args.iter();
-    let mut show_token = false;
+    let (mut show_token, mut screen) = (false, false);
     while let Some(a) = it.next() {
         let mut value = || it.next().cloned().unwrap_or_else(|| fail(&format!("{a} needs a value")));
         match a.as_str() {
             "agent" => return agent(&args[1..]),
             "serve" => {}
+            "tui" => screen = true,
             "token" => show_token = true,
             "--listen" => cfg.listen = value(),
             "--data" => cfg.data = value().into(),
@@ -84,7 +90,13 @@ fn main() {
             _ => fail(&format!("unknown option {a}\n\n{HELP}")),
         }
     }
-    let r = if show_token { hub::token(&cfg.data).map(|t| println!("{t}")) } else { hub::serve(cfg) };
+    let r = if show_token {
+        hub::token(&cfg.data).map(|t| println!("{t}"))
+    } else if screen {
+        tui::run(cfg)
+    } else {
+        hub::serve(cfg, None)
+    };
     if let Err(e) = r {
         fail(&format!("diskbroom: {e}"));
     }

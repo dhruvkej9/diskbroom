@@ -4,7 +4,7 @@
 
 # diskbroom
 
-**See what fills your servers' disks, then clean it from one small web page.**
+**See what fills your servers' disks, then clean it from one small web page or your terminal.**
 
 [Install](#install) · [What it finds](#what-it-finds) · [How it stays safe](#how-it-stays-safe) · [Benchmarks](#benchmarks)
 
@@ -14,9 +14,11 @@
 
 Coding agents leave worktrees, transcripts, old versions, browsers and model files everywhere. Package managers and Docker add the rest. diskbroom scans your servers over SSH, names what each pile is, says if it is safe to remove, and removes what you pick.
 
-- **One binary, about 1.5 MB.** No database, no runtime, nothing to install on the servers you manage.
+- **Learns how you use each server.** Smart pick suggests what fits: how full the disk is, which tools are in use, what you cleaned or skipped before.
+- **Web page and terminal screen** on the same data.
+- **One binary, about 2 MB.** No database, no runtime, nothing to install on the servers you manage.
 - **Any SSH login.** SSH config aliases, agents, keys, passwords, jump hosts and Tailscale SSH.
-- **Light.** The service uses about 2 MB of memory. A scan runs at the lowest CPU and disk priority.
+- **Light.** The service uses about 4 MB of memory. A scan runs at the lowest CPU and disk priority.
 - **Works on phones, tablets and desktops**, in light and dark.
 
 <sub>Screenshots show demo data.</sub>
@@ -65,6 +67,32 @@ Uninstall: `curl -fsSL https://raw.githubusercontent.com/dhruvkej9/diskbroom/mai
 
 </details>
 
+## In the terminal
+
+```sh
+diskbroom tui                     # on the machine it is installed on
+ssh -t myserver diskbroom tui     # or over SSH
+```
+
+![The terminal screen with the smart pick for one server](docs/img/tui.png)
+
+It shows the same servers, scans and suggestions as the web page, because both use the same local API. If the service is not running, it starts one for as long as the screen is open. Keyboard and mouse both work, `?` lists the keys.
+
+## Smart pick
+
+Each suggestion has a score and says why it is there:
+
+| Signal | Effect |
+|---|---|
+| Disk fullness | Below 70% only clear cases are selected, above 85% everything safe |
+| Last use | The longer nobody touched it, the higher. Used today counts against it |
+| Tools in use | Data of a tool that was idle for a month ranks higher than data of one you use daily |
+| Your past cleanups | What you clean often ranks higher, what you keep leaving out ranks lower |
+| Growing back | A cache that refilled within a week ranks lower, because cleaning it gains little |
+| **Keep** | One click, and that path is never suggested or deleted on this server |
+
+It also shows how fast the disk fills and when it will be full. Everything is computed on your machine with fixed rules. No data leaves it and no AI service is involved. Items marked **Check first** are only preselected once you have cleaned that kind yourself.
+
 ## What it finds
 
 | Group | Examples |
@@ -81,6 +109,12 @@ It also shows a folder map colored by age, the 200 largest files, big folders no
 |---|---|---|
 | ![Folder map colored by age](docs/img/folders.png) | ![Charts](docs/img/charts.png) | ![Phone layout](docs/img/phone.png) |
 
+## WSL
+
+diskbroom works in WSL 2 with systemd turned on. Windows drives such as `/mnt/c` are not walked, not counted and refused by the cleaner, so a scan stays fast and only shows your Linux disk. The same goes for network folders (NFS, SMB, sshfs).
+
+Linux reuses the space you free. Windows only gets it back when the virtual disk is compacted: run `wsl --shutdown`, then `compact vdisk` in `diskpart`.
+
 ## How it stays safe
 
 - A scan only reads. Nothing is deleted until you select it and confirm.
@@ -88,7 +122,7 @@ It also shows a folder map colored by age, the 200 largest files, big folders no
 - The server checks every item again right before deleting. Paths that no longer match their rule are refused.
 - Files and projects used by a running program are left alone.
 - Agent worktrees are only offered if git shows no uncommitted changes and no commits outside a branch.
-- Symlinks are never followed and other mounted disks are never entered.
+- Symlinks are never followed. Each disk is scanned on its own, and Windows and network drives not at all.
 - System folders, home folders, SSH and GPG keys cannot be deleted, not even by hand.
 - Each cleanup is written to the server's history with every path.
 
@@ -106,7 +140,7 @@ Real scans, every file on the machine, cold cache on cloud disks:
 | x86_64, 2 CPUs, 61 GB disk | 1,066,546 | 82 s | not measured | about 6 MB |
 | x86_64, 4 CPUs, warm cache | 718,653 | 1.2 s | 1.8 s | 7.3 MB |
 
-The web service itself used 1.8 MB before and after 3,000 requests, which it answered in 0.25 s.
+The web service used 3.7 MB, of which 0.5 MB is its own data and the rest is the program file. The terminal screen used 4.2 MB and no measurable CPU time while idle.
 
 Peak memory is that of diskbroom itself. To size old packages it asks `apt-get`, which takes about 75 MB for a moment.
 

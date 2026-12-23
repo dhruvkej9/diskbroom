@@ -1,6 +1,7 @@
 //! The web page and its JSON API. Holds only small summaries in memory; full scans stay on disk.
 
 use crate::remote::{self, Agents, Auth, Server};
+use crate::smart;
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
@@ -19,6 +20,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::task::AbortHandle;
 
+/// File in the data folder that says where the running hub listens.
+pub const ADDRESS: &str = "address";
+
+#[derive(Clone)]
 pub struct Config {
     pub listen: String,
     pub data: PathBuf,
@@ -108,7 +113,7 @@ struct ScanFile {
     ms: u64,
     files: u64,
     disks: Vec<DiskSum>,
-    groups: Vec<GroupSum>,
+    groups: Vec<smart::Group>,
 }
 #[derive(Deserialize, Serialize)]
 struct DiskSum {
@@ -119,20 +124,8 @@ struct DiskSum {
     inodes: u64,
     inodes_used: u64,
 }
-#[derive(Deserialize)]
-struct GroupSum {
-    cat: String,
-    safe: bool,
-    items: Vec<ItemSum>,
-}
-#[derive(Deserialize)]
-struct ItemSum {
-    size: u64,
-    older: Option<[u64; 3]>,
-    blocked: Option<String>,
-}
-
-fn summarize(raw: &str) -> Option<Value> {
+/// Totals for the server list, and the bytes of each rule for the history.
+fn summarize(raw: &str) -> Option<(Value, Value)> {
     let s: ScanFile = serde_json::from_str(raw).ok()?;
     let (mut safe, mut review) = (0, 0);
     let mut cats: BTreeMap<&str, u64> = BTreeMap::new();
@@ -142,10 +135,12 @@ fn summarize(raw: &str) -> Option<Value> {
         *(if g.safe { &mut safe } else { &mut review }) += sum;
         *cats.entry(&g.cat).or_default() += sum;
     }
-    Some(json!({
+    let sizes = json!(smart::sizes(&s.groups));
+    let summary = json!({
         "host": s.host, "os": s.os, "root": s.root, "time": s.time, "ms": s.ms, "files": s.files,
         "disks": s.disks, "safe": safe, "review": review, "cats": cats,
-    }))
+    });
+    Some((summary, sizes))
 }
 
 impl Hub {
@@ -154,6 +149,19 @@ impl Hub {
     }
     fn history_path(&self, id: &str) -> PathBuf {
         self.cfg.data.join("scans").join(format!("{id}.history"))
+    }
+
+    fn keep_path(&self, id: &str) -> PathBuf {
+        self.cfg.data.join("scans").join(format!("{id}.keep"))
+    }
+    fn keep(&self, id: &str) -> Vec<String> {
+        std::fs::read(self.keep_path(id)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+    fn history(&self, id: &str) -> Vec<Value> {
+        let text = std::fs::read_to_string(self.history_path(id)).unwrap_or_default();
+        let mut v: Vec<Value> = text.lines().rev().take(300).filter_map(|l| serde_json::from_str(l).ok()).collect();
+        v.reverse();
+        v
     }
 
     fn save_servers(&self, list: &[Entry]) -> Result<(), Error> {
@@ -197,11 +205,11 @@ impl Hub {
             }
         })
         .await?;
-        let summary = summarize(&result).ok_or("The server sent an incomplete scan.")?;
+        let (summary, groups) = summarize(&result).ok_or("The server sent an incomplete scan.")?;
         save(&self.scan_path(&s.id), result.as_bytes()).map_err(|e| format!("could not save the scan: {e}"))?;
         let used: u64 = summary["disks"].as_array().into_iter().flatten().filter_map(|d| d["used"].as_u64()).sum();
         let total: u64 = summary["disks"].as_array().into_iter().flatten().filter_map(|d| d["total"].as_u64()).sum();
-        let find = json!({"t": "scan", "time": now(), "used": used, "total": total, "files": summary["files"], "ms": summary["ms"]});
+        let find = json!({"t": "scan", "time": now(), "used": used, "total": total, "files": summary["files"], "ms": summary["ms"], "groups": groups});
         self.log(&s.id, &find);
         self.with(&s.id, |e| e.summary = Some(summary));
         Ok(())
@@ -396,7 +404,7 @@ async fn delete_server(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> 
     }
     list.remove(i);
     hub.save_servers(&list)?;
-    for p in [hub.scan_path(&id), hub.history_path(&id), remote::key_path(&hub.cfg.data, &id)] {
+    for p in [hub.scan_path(&id), hub.history_path(&id), hub.keep_path(&id), remote::key_path(&hub.cfg.data, &id)] {
         let _ = std::fs::remove_file(p);
     }
     Ok(Json(json!({})))
@@ -410,6 +418,11 @@ async fn scan(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<Js
 async fn clean(State(hub): State<App>, UrlPath(id): UrlPath<String>, Json(v): Json<Value>) -> Result<Json<Value>, Fail> {
     if v["items"].as_array().is_none_or(|a| a.is_empty()) {
         return Err(bad("Nothing selected."));
+    }
+    let kept = hub.keep(&id);
+    let text = |i: &Value, k: &str| i[k].as_str().unwrap_or("").to_string();
+    if let Some(i) = v["items"].as_array().into_iter().flatten().find(|i| smart::is_kept(&kept, &text(i, "rule"), &text(i, "path"))) {
+        return Err(bad(format!("You marked this as always keep: {}", smart::keep_key(&text(i, "rule"), &text(i, "path")))));
     }
     hub.start(&id, Some(v["items"].clone()))?;
     Ok(Json(json!({})))
@@ -438,10 +451,38 @@ async fn result(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<
 
 async fn history(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<Json<Vec<Value>>, Fail> {
     hub.with(&id, |_| ()).ok_or_else(|| bad("unknown server"))?;
-    let text = std::fs::read_to_string(hub.history_path(&id)).unwrap_or_default();
-    let mut v: Vec<Value> = text.lines().rev().take(300).filter_map(|l| serde_json::from_str(l).ok()).collect();
-    v.reverse();
-    Ok(Json(v))
+    Ok(Json(hub.history(&id)))
+}
+
+async fn plan(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<Json<Value>, Fail> {
+    let none = || Fail(StatusCode::NOT_FOUND, "not scanned yet".into());
+    hub.with(&id, |_| ()).ok_or_else(none)?;
+    let raw = std::fs::read(hub.scan_path(&id)).map_err(|_| none())?;
+    let scan: smart::Scan = serde_json::from_slice(&raw).map_err(|_| none())?;
+    Ok(Json(json!(smart::plan(&scan, &hub.history(&id), hub.keep(&id)))))
+}
+
+#[derive(Deserialize)]
+struct Keep {
+    rule: String,
+    path: String,
+    on: bool,
+}
+
+/// Marks something as "always keep", or takes the mark away.
+async fn keep(State(hub): State<App>, UrlPath(id): UrlPath<String>, Json(k): Json<Keep>) -> Result<Json<Value>, Fail> {
+    // Held to the end, so two changes at once cannot lose one.
+    let servers = hub.list.lock().unwrap();
+    if !servers.iter().any(|e| e.server.id == id) {
+        return Err(Fail(StatusCode::NOT_FOUND, "unknown server".into()));
+    }
+    let (key, mut list) = (smart::keep_key(&k.rule, &k.path), hub.keep(&id));
+    list.retain(|x| *x != key);
+    if k.on {
+        list.push(key);
+    }
+    save(&hub.keep_path(&id), json!(list).to_string().as_bytes())?;
+    Ok(Json(json!({"keep": list})))
 }
 
 /// Machines this host already knows, to fill the "add server" form with one click.
@@ -489,7 +530,7 @@ fn load(cfg: Config) -> Result<App, Error> {
     let list: Vec<Entry> = servers
         .into_iter()
         .map(|server| Entry {
-            summary: std::fs::read_to_string(hub.scan_path(&server.id)).ok().and_then(|t| summarize(&t)),
+            summary: std::fs::read_to_string(hub.scan_path(&server.id)).ok().and_then(|t| Some(summarize(&t)?.0)),
             server,
             status: Status { phase: "idle", ..Default::default() },
             job: None,
@@ -500,7 +541,8 @@ fn load(cfg: Config) -> Result<App, Error> {
     Ok(Arc::new(hub))
 }
 
-pub fn serve(cfg: Config) -> Result<(), Error> {
+/// Runs until it is stopped. `ready` gets the address when this runs inside the terminal screen.
+pub fn serve(cfg: Config, ready: Option<std::sync::mpsc::Sender<std::net::SocketAddr>>) -> Result<(), Error> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async {
         let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
@@ -509,7 +551,13 @@ pub fn serve(cfg: Config) -> Result<(), Error> {
             return Err(Error::other("--no-login only works on a loopback address such as 127.0.0.1"));
         }
         let hub = load(cfg)?;
-        println!("diskbroom {} on http://{addr}", env!("CARGO_PKG_VERSION"));
+        match ready {
+            Some(tx) => drop(tx.send(addr)),
+            None => {
+                save(&hub.cfg.data.join(ADDRESS), addr.to_string().as_bytes())?;
+                println!("diskbroom {} on http://{addr}", env!("CARGO_PKG_VERSION"));
+            }
+        }
         let app = Router::new()
             .route("/", get(|| async { asset("text/html; charset=utf-8", include_str!("../ui/index.html")) }))
             .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", include_str!("../ui/app.js")) }))
@@ -524,6 +572,8 @@ pub fn serve(cfg: Config) -> Result<(), Error> {
             .route("/api/servers/{id}/clean", post(clean))
             .route("/api/servers/{id}/cancel", post(cancel))
             .route("/api/servers/{id}/history", get(history))
+            .route("/api/servers/{id}/plan", get(plan))
+            .route("/api/servers/{id}/keep", post(keep))
             .layer(middleware::from_fn_with_state(hub.clone(), guard))
             .with_state(hub);
         let stop = async {
@@ -541,11 +591,12 @@ mod tests {
     #[test]
     fn summary_counts_only_what_can_be_cleaned() {
         let raw = r#"{"t":"result","host":"h","os":"o","root":true,"time":1,"ms":2,"files":3,"trees":[{"n":"/"}],"disks":[],
-          "groups":[{"cat":"ai","safe":false,"items":[{"size":10,"older":[9,5,1]}]},
-                    {"cat":"dev","safe":true,"items":[{"size":7},{"size":100,"blocked":"in use"}]}]}"#;
-        let s = summarize(raw).unwrap();
+          "groups":[{"id":"a","title":"","cat":"ai","safe":false,"items":[{"path":"/a","size":10,"older":[9,5,1]}]},
+                    {"id":"b","title":"","cat":"dev","safe":true,"items":[{"path":"/b","size":7},{"path":"/c","size":100,"blocked":"in use"}]}]}"#;
+        let (s, sizes) = summarize(raw).unwrap();
         assert_eq!((s["safe"].as_u64(), s["review"].as_u64()), (Some(7), Some(5)));
         assert_eq!(s["cats"]["ai"], 5);
+        assert_eq!(sizes, json!({"a": 10, "b": 7}));
         assert!(summarize("{").is_none());
     }
 

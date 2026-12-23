@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const JOURNAL_KEEP: u64 = 200 << 20;
-const DISK_FS: &[&str] = &["ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "vfat", "exfat", "ntfs3", "overlay"];
+const DISK_FS: &[&str] = &["ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "vfat", "exfat", "ntfs3", "overlay", "wslfs", "lxfs"];
+/// Folders of other machines and of Windows. They are never walked, counted or cleaned.
+const FOREIGN_FS: &[&str] = &["9p", "drvfs", "virtiofs", "nfs", "nfs4", "cifs", "smb3", "fuse.sshfs", "fuse.rclone", "ceph", "glusterfs"];
 
 pub struct Mount {
     pub path: PathBuf,
@@ -40,7 +42,10 @@ fn unescape(s: &str) -> String {
 }
 
 pub fn mounts() -> Vec<Mount> {
-    let text = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    parse_mounts(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default())
+}
+
+fn parse_mounts(text: &str) -> Vec<Mount> {
     text.lines()
         .filter_map(|l| {
             let (a, b) = l.split_once(" - ")?;
@@ -57,8 +62,24 @@ pub fn mounts() -> Vec<Mount> {
         .collect()
 }
 
+impl Mount {
+    /// True for a Windows drive in WSL and for network folders.
+    pub fn foreign(&self) -> bool {
+        FOREIGN_FS.contains(&self.fs.as_str())
+    }
+}
+
+pub fn is_wsl() -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|s| s.to_ascii_lowercase().contains("microsoft"))
+}
+
+/// WSL adds every Windows program folder to PATH. Each lookup there is slow, so the agent drops them.
+pub fn native_path(path: &str) -> String {
+    path.split(':').filter(|p| !p.starts_with("/mnt/")).collect::<Vec<_>>().join(":")
+}
+
 /// Real disks only, each once even when it is bind-mounted in several places.
-pub fn disks(mounts: &[Mount]) -> Vec<Disk> {
+fn real(mounts: &[Mount]) -> Vec<&Mount> {
     let mut seen = HashSet::new();
     let mut picked: Vec<&Mount> = mounts
         .iter()
@@ -68,6 +89,10 @@ pub fn disks(mounts: &[Mount]) -> Vec<Disk> {
     picked.sort_by_key(|m| m.path.components().count());
     picked.retain(|m| m.fs == "btrfs" && m.path != Path::new("/") || seen.insert(&m.dev));
     picked
+}
+
+pub fn disks(mounts: &[Mount]) -> Vec<Disk> {
+    real(mounts)
         .iter()
         .filter_map(|m| {
             let c = CString::new(m.path.as_os_str().as_bytes()).ok()?;
@@ -342,6 +367,25 @@ mod tests {
         assert_eq!(parse_size("523 MB"), 523_000_000);
         assert_eq!(parse_size("1,024 kB"), 1_024_000);
         assert_eq!(parse_size("0B"), 0);
+    }
+
+    #[test]
+    fn wsl_counts_the_linux_disk_and_no_windows_drive() {
+        let m = parse_mounts(
+            "60 80 8:32 / / rw,relatime - ext4 /dev/sdc rw\n\
+             61 60 0:27 / /mnt/wsl rw,relatime shared:1 - tmpfs none rw\n\
+             62 60 0:29 / /usr/lib/wsl/drivers ro,nosuid - 9p drivers ro,aname=drivers;fmask=222\n\
+             63 60 0:32 / /usr/lib/wsl/lib rw - overlay none rw,lowerdir=/gpu_lib\n\
+             64 60 0:2 /init /init ro - rootfs rootfs rw\n\
+             65 60 8:32 / /mnt/wslg/distro ro - ext4 /dev/sdc rw\n\
+             66 60 0:70 / /mnt/c rw,noatime - 9p C:\\134 rw,aname=drvfs;path=C:\\134;uid=1000\n\
+             67 60 0:71 / /mnt/my\\040disk rw,noatime - virtiofs drvfsaD rw\n",
+        );
+        let disks: Vec<_> = real(&m).iter().map(|m| m.path.to_str().unwrap()).collect();
+        assert_eq!(disks, ["/"]);
+        let foreign: Vec<_> = m.iter().filter(|m| m.foreign()).map(|m| m.path.to_str().unwrap()).collect();
+        assert_eq!(foreign, ["/usr/lib/wsl/drivers", "/mnt/c", "/mnt/my disk"]);
+        assert_eq!(native_path("/usr/bin:/mnt/c/Windows/System32:/snap/bin"), "/usr/bin:/snap/bin");
     }
 
     #[test]

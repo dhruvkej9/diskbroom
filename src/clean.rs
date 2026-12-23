@@ -142,6 +142,8 @@ impl Sweep<'_> {
 struct Cleaner {
     matcher: Matcher,
     mounts: Vec<PathBuf>,
+    /// Windows drives in WSL and network folders.
+    foreign: Vec<PathBuf>,
     open: OpenFiles,
     now: i64,
 }
@@ -177,6 +179,9 @@ impl Cleaner {
             if r.keep_newest && self.is_newest(path) {
                 return Err("newest version, kept".into());
             }
+        }
+        if self.foreign.iter().any(|m| path.starts_with(m)) {
+            return Err("this is a Windows or network drive".into());
         }
         if self.mounts.iter().any(|m| m.starts_with(path)) {
             return Err("another disk is mounted here".into());
@@ -237,9 +242,11 @@ impl Cleaner {
 }
 
 pub fn run(req: Request, emit: impl Fn(&Value)) {
+    let mounts = system::mounts();
     let c = Cleaner {
         matcher: Matcher::load(),
-        mounts: system::mounts().into_iter().map(|m| m.path).collect(),
+        foreign: mounts.iter().filter(|m| m.foreign()).map(|m| m.path.clone()).collect(),
+        mounts: mounts.into_iter().map(|m| m.path).collect(),
         open: OpenFiles::load(),
         now: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64),
     };
@@ -266,7 +273,7 @@ mod tests {
         let home = tmp.join(format!("diskbroom-clean-{name}-{}", std::process::id()));
         fs::create_dir_all(&home).unwrap();
         let matcher = Matcher { homes: vec![home.to_str().unwrap().into()] };
-        (home, Cleaner { matcher, mounts: vec![], open: OpenFiles::default(), now: 0 })
+        (home, Cleaner { matcher, mounts: vec![], foreign: vec![], open: OpenFiles::default(), now: 0 })
     }
     fn item(rule: &str, path: PathBuf, days: i64) -> Item {
         Item { rule: rule.into(), path, days }

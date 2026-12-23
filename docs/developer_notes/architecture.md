@@ -5,6 +5,7 @@ One Rust binary plays two roles: the **hub** (web page and API) and the **agent*
 ```mermaid
 flowchart LR
   B[Browser] -->|HTTPS, polls /api/state| H[Hub]
+  T[diskbroom tui] -->|same API over loopback| H
   H -->|sh| L[Agent on this machine]
   H -->|system ssh| A[Agent on a server]
   H --- D[(~/.local/share/diskbroom)]
@@ -18,6 +19,8 @@ flowchart LR
 | `src/main.rs` | Command line, picks the role |
 | `src/hub.rs` | HTTP API, login, server list, job state |
 | `src/remote.rs` | Builds the `ssh` command, copies the agent, explains errors |
+| `src/smart.rs` | Suggestions, growth and forecast |
+| `src/tui.rs` | Terminal screen |
 | `src/scan.rs` | Walks the disks and builds the result |
 | `src/rules.rs` | All cleanup rules and the protected paths |
 | `src/clean.rs` | Deletes, with every check done again |
@@ -44,7 +47,7 @@ sequenceDiagram
 - Two threads at most, `SCHED_IDLE`, idle I/O class.
 - Memory stays low because files are only added to totals. Folders below 0.01% of the used space (at least 1 MB) are folded into "Smaller items".
 - The age of a file is the later of its modify and change time. Unpacked archives keep modify times from years ago.
-- Hard links count once. Mount points are never crossed, each disk is walked on its own.
+- Hard links count once. Mount points are skipped before they are touched, each disk is walked on its own. Windows drives in WSL (9p, drvfs, virtiofs) and network folders are not in the list of disks at all.
 
 ## A cleanup
 

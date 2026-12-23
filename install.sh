@@ -33,19 +33,22 @@ while [ $# -gt 0 ]; do
 done
 
 [ "$(uname -s)" = Linux ] || die "only Linux is supported"
-command -v systemctl >/dev/null || die "systemd is needed"
+command -v systemctl >/dev/null || die "systemd is needed. In WSL, put systemd=true under [boot] in /etc/wsl.conf and run: wsl --shutdown"
 case $(uname -m) in
   x86_64 | amd64) arch=x86_64 ;;
   aarch64 | arm64) arch=aarch64 ;;
   *) die "no build for $(uname -m)" ;;
 esac
 
-if [ "$version" = latest ]; then url=$repo/releases/latest/download; else url=$repo/releases/download/$version; fi
+# Pin the version first: a release published between the two downloads would break the checksum.
+if [ "$version" = latest ]; then version=$(curl -fsSLI --retry 4 --retry-all-errors -o /dev/null -w '%{url_effective}' "$repo/releases/latest" | sed 's|.*/||'); fi
+case $version in v[0-9]*) ;; *) die "could not find the latest release" ;; esac
+url=$repo/releases/download/$version
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 echo "Downloading diskbroom ($version, $arch)"
-curl -fsSL "$url/diskbroom-linux-$arch" -o "$tmp/diskbroom-linux-$arch"
-curl -fsSL "$url/SHA256SUMS" -o "$tmp/SHA256SUMS"
+curl -fsSL --retry 4 --retry-all-errors "$url/diskbroom-linux-$arch" -o "$tmp/diskbroom-linux-$arch"
+curl -fsSL --retry 4 --retry-all-errors "$url/SHA256SUMS" -o "$tmp/SHA256SUMS"
 (cd "$tmp" && sha256sum --check --ignore-missing --status SHA256SUMS) || die "the download does not match its checksum"
 root install -m 755 "$tmp/diskbroom-linux-$arch" "$bin"
 

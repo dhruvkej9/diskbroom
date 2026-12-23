@@ -49,8 +49,8 @@ const level = p => p >= 90 ? 'bad' : p >= 80 ? 'warn' : '';
 
 /* ---- State ---- */
 let state = null, view = null, needLogin = false, timer = 0;
-let scan = null, scanKey = '', history = [];
-const ui = { cat: null, days: +localStorage.days || 30, open: new Set(), picked: new Map(), at: [], find: '' };
+let scan = null, plan = null, scanKey = '', history = [];
+const ui = { cat: null, days: +localStorage.days || 30, open: new Set(), picked: new Map(), smart: new Map(), more: false, at: [], find: '' };
 const app = document.getElementById('app'), bar = document.getElementById('bar'), tipBox = document.getElementById('tip');
 
 async function api(path, body, method) {
@@ -104,10 +104,27 @@ async function loadScan() {
   if (key === scanKey) return;
   if (scan && sv && scanKey.startsWith(sv.id)) ui.picked.clear();
   else { ui.picked.clear(); ui.open.clear(); ui.at = []; ui.cat = null; ui.find = ''; }
-  scan = null; history = []; scanKey = key;
+  scan = plan = null; history = []; ui.smart.clear(); scanKey = key;
   if (!key) return;
-  [scan, history] = await Promise.all([api(`servers/${sv.id}/scan`), api(`servers/${sv.id}/history`)]);
+  [scan, history, plan] = await Promise.all(['scan', 'history', 'plan'].map(x => api(`servers/${sv.id}/${x}`)));
+  markKept();
 }
+
+/* Things marked "always keep" cannot be picked anywhere. The hub refuses them too. */
+function markKept() {
+  const keys = new Set(plan.keep);
+  for (const g of scan.groups) for (const i of g.items) {
+    if (keys.has(i.path || 'rule:' + g.id)) { i.was ??= i.blocked || ''; i.blocked = 'you always keep this'; i.kept = true; ui.picked.delete(keyOf(g.id, i.path)); }
+    else if (i.kept) { i.blocked = i.was || undefined; i.kept = false; }
+  }
+}
+const setKeep = (rule, path, on) => attempt(async () => {
+  const id = view.id;
+  await api(`servers/${id}/keep`, { rule, path, on });
+  plan = await api(`servers/${id}/plan`);
+  markKept(); render();
+  toast(on ? 'Kept. It will not be suggested or deleted here.' : 'It can be cleaned again.');
+});
 
 /* ---- Charts ---- */
 function tip(ev, title, text) {
@@ -213,22 +230,24 @@ function drawBar() {
     h('button', { className: 'btn flat', onclick: () => { ui.picked.clear(); render(); } }, 'Clear'),
     h('button', { className: 'btn kill', onclick: () => confirmClean(sel, total) }, icon('trash'), 'Clean up'));
 }
+/* `v` and `days` are set for smart picks, which carry their own age limit. */
+const bytesOf = p => p.v ?? value(p.it), daysOf = p => p.days ?? (p.it.older ? ui.days : 0);
 function confirmClean(sel, total) {
   const groups = new Map();
-  for (const p of sel) { const g = groups.get(p.g.id) || { g: p.g, n: 0, v: 0, old: !!p.it.older }; g.n++; g.v += value(p.it); groups.set(p.g.id, g); }
+  for (const p of sel) { const g = groups.get(p.g.id) || { g: p.g, n: 0, v: 0, days: daysOf(p) }; g.n++; g.v += bytesOf(p); groups.set(p.g.id, g); }
   const risky = [...groups.values()].some(x => !x.g.safe), sv = current();
   dialog(close => [
     h('h2', {}, `Free ${size(total)} on ${sv.name}?`),
     h('p', { className: 'dim' }, 'This deletes for good. There is no trash to restore from.'),
     h('ul', { className: 'sum' }, [...groups.values()].sort((a, b) => b.v - a.v).map(x => h('li', {},
-      h('span', { className: 'grow' }, x.g.title, h('span', { className: 'dim small' }, x.old ? ` · older than ${ui.days} days` : x.n > 1 ? ` · ${x.n} items` : '',
+      h('span', { className: 'grow' }, x.g.title, h('span', { className: 'dim small' }, x.days ? ` · older than ${x.days} days` : x.n > 1 ? ` · ${x.n} items` : '',
         x.g.id === 'custom' && h('div', { className: 'mono' }, sel.filter(p => p.g.id === 'custom').slice(0, 20).map(p => h('div', {}, p.it.path))))),
       x.g.safe ? null : tag(false), h('span', { className: 'num' }, size(x.v))))),
     risky && h('div', { className: 'note warn' }, 'Items marked “Check first” may not come back by themselves. Go back if you are unsure about one.'),
     h('div', { className: 'btns' }, h('button', { className: 'btn', onclick: close }, 'Go back'),
       h('button', { className: 'btn kill', onclick: attempt(async () => {
-        await api(`servers/${sv.id}/clean`, { items: sel.map(p => ({ rule: p.g.id, path: p.it.path, days: p.it.older ? ui.days : 0 })) });
-        ui.picked.clear(); close(); toast('Cleaning started'); refresh();
+        await api(`servers/${sv.id}/clean`, { items: sel.map(p => ({ rule: p.g.id, path: p.it.path, days: daysOf(p) })) });
+        ui.picked.clear(); ui.smart.clear(); close(); toast('Cleaning started'); refresh();
       }) }, `Delete ${size(total)}`))]);
 }
 function dialog(build) {
@@ -334,6 +353,7 @@ function serverPage(sv) {
     sv.status.error && h('div', { className: 'note bad', role: 'alert' }, sv.status.error),
     last && cleaned(last),
     m && ready && !m.root && h('div', { className: 'note warn' }, `This scan ran without root, so ${count(scan.unreadable)} folders stayed closed. Allow passwordless sudo or add a sudo password to see and clean everything.`),
+    m && ready && scan.wsl && h('div', { className: 'note' }, 'This is WSL. Windows drives such as /mnt/c are never scanned. Linux reuses the space you free. To give it back to Windows, run ', h('span', { className: 'mono' }, 'wsl --shutdown'), ' and then compact the virtual disk.'),
     m && !ready ? h('p', { className: 'dim' }, 'Loading the last scan') : !m ? !busy && h('div', { className: 'panel empty' }, h('h2', {}, 'Not scanned yet'), h('p', { className: 'dim' }, 'A scan reads file sizes at the lowest priority. It changes nothing.'), h('button', { className: 'btn main', onclick: startScan(sv) }, icon('scan'), 'Scan now'))
       : [summaryPanel(),
         h('div', { className: 'tabs' }, Object.entries(TABS).map(([k, t]) => h('a', { href: `#/${sv.id}/${k}`, className: view.tab === k ? 'on' : '', 'aria-current': view.tab === k && 'page' }, t))),
@@ -379,6 +399,32 @@ function untouched() {
   const known = new Set(scan.groups.flatMap(g => g.items.map(i => i.path)));
   return out.filter(x => !known.has(x.path)).sort((a, b) => b.size - a.size).slice(0, 25);
 }
+const FULL = { calm: 'There is plenty of room, so only clear cases are selected.', watch: 'The disk is filling up, so more is selected.', urgent: 'The disk is almost full, so everything safe is selected.' };
+const isOn = p => ui.smart.get(keyOf(p.rule, p.path)) ?? p.on;
+function smartPanel() {
+  const all = plan.picks, on = all.filter(isOn), total = on.reduce((a, p) => a + p.size, 0), show = ui.more ? all : all.slice(0, 6), busy = current()?.status.phase !== 'idle';
+  const facts = [
+    plan.full_in_days != null && plan.full_in_days < 730 ? [h('b', {}, plan.full_in_days < 1 ? 'Full within a day' : `Full in about ${plan.full_in_days} ${plan.full_in_days === 1 ? 'day' : 'days'}`), ` at ${size(plan.per_day)} a day`] : plan.per_day != null && ['Used space is steady'],
+    plan.growing[0] && [h('b', {}, plan.growing[0].title), ` grows ${size(plan.growing[0].per_day)} a day`],
+    [plan.cleanups ? `Learned from ${plan.cleanups} past ${plan.cleanups === 1 ? 'cleanup' : 'cleanups'}` : 'Learns from what you clean and what you skip'],
+  ].filter(Boolean);
+  return h('section', { className: 'panel smart' },
+    h('div', { className: 'smhead' }, h('div', { className: 'grow' }, h('h2', {}, 'Smart pick for this server'), h('p', { className: 'dim small' }, all.length ? FULL[plan.level] : 'Nothing worth cleaning right now.')),
+      all.length > 0 && h('button', { className: 'btn main', 'data-k': 'smartgo', disabled: !on.length || busy, onclick: () => confirmClean(on.map(p => ({ g: { id: p.rule, title: p.title, safe: p.safe }, it: { path: p.path }, v: p.size, days: p.days })), total) }, icon('trash'), `Clean ${size(total)}`)),
+    h('ul', {}, show.map(p => {
+      const k = keyOf(p.rule, p.path);
+      return h('li', { className: isOn(p) ? '' : 'off' }, h('label', {},
+        h('input', { type: 'checkbox', 'data-k': 's' + k, checked: isOn(p), onchange: e => { ui.smart.set(k, e.target.checked); render(); } }),
+        h('span', { className: 'body' }, h('span', { className: 'ttl' }, h('span', { className: 'dot', style: { background: `var(--${p.cat})` } }), p.title, tag(p.safe)),
+          p.path && h('span', { className: 'mono small' }, p.path), h('span', { className: 'dim small' }, p.reasons.join(' · '))),
+        h('span', { className: 'num' }, size(p.size))),
+        h('button', { className: 'btn flat small', 'aria-label': `Always keep ${p.path || p.title}`, title: 'Never suggest or delete this here', onclick: setKeep(p.rule, p.path, true) }, 'Keep'));
+    })),
+    all.length > 6 && h('button', { className: 'btn flat', 'data-k': 'more', onclick: () => { ui.more = !ui.more; render(); } }, ui.more ? 'Show fewer' : `Show ${all.length - 6} more`),
+    h('div', { className: 'facts small' }, facts.map(f => h('span', {}, f))),
+    plan.tools.length > 0 && h('div', { className: 'facts small' }, plan.tools.map(t => h('span', { className: `use-${t.state}` }, h('b', {}, t.name), ` ${size(t.size)}`, h('span', { className: 'dim' }, { active: ' in use', quiet: ' quiet', idle: ' unused for a month' }[t.state] || '')))),
+    plan.keep.length > 0 && h('details', { className: 'small' }, h('summary', {}, `${plan.keep.length} always kept`), h('ul', {}, plan.keep.map(k => h('li', {}, h('span', { className: 'mono grow' }, k.replace(/^rule:/, '')), h('button', { className: 'btn flat small', onclick: setKeep(k.startsWith('rule:') ? k.slice(5) : '', k.startsWith('rule:') ? '' : k, false) }, 'Allow again'))))));
+}
 function cleanTab() {
   const groups = live().filter(g => !ui.cat || g.cat === ui.cat).sort((a, b) => b.v - a.v), top = Math.max(1, ...groups.map(g => g.v));
   const safe = groups.filter(g => g.safe), check = groups.filter(g => !g.safe), sum = l => l.reduce((a, g) => a + g.v, 0);
@@ -386,6 +432,7 @@ function cleanTab() {
   if (!groups.length && !stale.length) return h('div', { className: 'panel empty' }, h('h2', {}, 'Nothing to clean here'), h('p', { className: 'dim' }, 'No known leftovers above 1 MB. Look at Folders and Big files for the rest.'));
   const section = (title, list, extra) => list.length > 0 && [h('div', { className: 'sect' }, h('h2', { className: 'grow' }, title, h('span', { className: 'dim', style: { fontWeight: 450 } }, ' ' + size(sum(list)))), extra), h('div', { className: 'panel' }, list.map(g => groupRow(g, top)))];
   return [
+    !ui.cat && smartPanel(),
     h('div', { className: 'tools' }, h('span', { className: 'dim' }, 'Chats, logs and temp files count as old after'),
       h('div', { className: 'seg', role: 'group', 'aria-label': 'Age limit' }, DAYS.map(d => h('button', { 'data-k': 'd' + d, 'aria-pressed': String(ui.days === d), onclick: () => { ui.days = localStorage.days = d; render(); } }, `${d} days`))),
       ui.cat && h('button', { className: 'btn flat', onclick: () => { ui.cat = null; render(); } }, `Show all, not only ${CATS[ui.cat]}`)),

@@ -70,6 +70,7 @@ struct Ctx<'a> {
     now: i64,
     matcher: &'a Matcher,
     mounts: HashSet<PathBuf>,
+    mount_parents: HashSet<PathBuf>,
     min_node: u64,
     spare: AtomicIsize,
     files: AtomicU64,
@@ -126,7 +127,12 @@ impl Ctx<'_> {
         };
         let mut subs = Vec::new();
         let mut kinds = [0u64; 9];
+        // A mount point is skipped before it is touched: a sleeping network or Windows drive would stall the scan.
+        let holds_mounts = self.mount_parents.contains(dir);
         for e in rd.flatten() {
+            if holds_mounts && self.mounts.contains(&e.path()) {
+                continue;
+            }
             let Ok(m) = e.metadata() else { continue };
             let name = e.file_name();
             if m.is_dir() {
@@ -174,9 +180,6 @@ impl Ctx<'_> {
             let (mut s, mut n, mut out) = (Sum::default(), Vec::new(), Vec::new());
             while let Some((name, own)) = subs.get(next.fetch_add(1, Relaxed)) {
                 let path = dir.join(name);
-                if self.mounts.contains(&path) {
-                    continue;
-                }
                 let rule = if claimed { None } else { self.matcher.find(&path) };
                 // Worktrees do not claim: one that must stay can still hold a node_modules that may go.
                 let (mut sub, kids) = self.walk(&path, claimed || rule.is_some_and(|r| !r.worktree), depth + 1);
@@ -263,6 +266,7 @@ pub fn run(threads: usize, emit: impl Fn(&Value) + Sync) {
         now,
         matcher: &matcher,
         mounts: mounts.iter().map(|m| m.path.clone()).collect(),
+        mount_parents: mounts.iter().filter_map(|m| Some(m.path.parent()?.into())).collect(),
         min_node: MB,
         spare: AtomicIsize::new(threads as isize - 1),
         files: AtomicU64::new(0),
@@ -341,6 +345,7 @@ pub fn run(threads: usize, emit: impl Fn(&Value) + Sync) {
         "t": "result",
         "host": system::hostname(),
         "os": system::os_name(),
+        "wsl": system::is_wsl(),
         "root": unsafe { libc::geteuid() } == 0,
         "time": now,
         "ms": start.elapsed().as_millis() as u64,
@@ -378,6 +383,7 @@ mod tests {
             now: i64::MAX / 2,
             matcher: &matcher,
             mounts: HashSet::from([app.join("mounted")]),
+            mount_parents: HashSet::from([app.clone()]),
             min_node: MB,
             spare: AtomicIsize::new(3),
             files: AtomicU64::new(0),
