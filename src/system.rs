@@ -152,6 +152,16 @@ fn planned() -> Vec<(String, String)> {
 
 /// Without doubled or trailing slashes, so that equal paths have equal bytes.
 fn plain(p: impl AsRef<Path>) -> OsString {
+    let os = p.as_ref().as_os_str();
+    let b = os.as_bytes();
+    if b.len() > 1
+        && b[0] == b'/'
+        && !b.ends_with(b"/")
+        && !b.windows(2).any(|w| w == b"//")
+        && !b.windows(2).any(|w| w == b"/.")
+    {
+        return os.to_os_string();
+    }
     p.as_ref().components().collect::<PathBuf>().into()
 }
 
@@ -183,7 +193,12 @@ impl OpenFiles {
         id
     }
 
+    #[cfg(test)]
     pub fn load() -> Self {
+        Self::load_with(true)
+    }
+
+    pub fn load_with(need_writing: bool) -> Self {
         let mut o = OpenFiles::default();
         let me = std::process::id().to_string();
         let swap_id = o.intern("swap".into());
@@ -194,7 +209,21 @@ impl OpenFiles {
                 o.paths.insert(p.into(), swap_id);
             }
         }
-        for (home, text) in planned() {
+        let pids = std::fs::read_dir("/proc").into_iter().flatten().flatten().map(|p| p.file_name().to_string_lossy().into_owned());
+        let pids: Vec<String> = pids.filter(|p| p.bytes().all(|b| b.is_ascii_digit()) && *p != me).collect();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let planned_files = std::thread::scope(|s| {
+            let h_plan = s.spawn(planned);
+            let parts: Vec<_> = pids
+                .chunks(pids.len().div_ceil(threads).max(1))
+                .map(|c| s.spawn(move || Self::of(c, need_writing)))
+                .collect();
+            for p in parts {
+                o.merge(p.join().unwrap_or_default());
+            }
+            h_plan.join().unwrap_or_default()
+        });
+        for (home, text) in planned_files {
             for t in text.replace("%h", &home).split(|c: char| c.is_whitespace() || "\"'=;,:|&<>()`".contains(c)) {
                 let t = t.trim_end_matches('/');
                 if t.starts_with('/') && t.matches('/').count() >= 2 {
@@ -202,15 +231,6 @@ impl OpenFiles {
                 }
             }
         }
-        let pids = std::fs::read_dir("/proc").into_iter().flatten().flatten().map(|p| p.file_name().to_string_lossy().into_owned());
-        let pids: Vec<String> = pids.filter(|p| p.bytes().all(|b| b.is_ascii_digit()) && *p != me).collect();
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-        std::thread::scope(|s| {
-            let parts: Vec<_> = pids.chunks(pids.len().div_ceil(threads).max(1)).map(|c| s.spawn(|| Self::of(c))).collect();
-            for p in parts {
-                o.merge(p.join().unwrap_or_default());
-            }
-        });
         o
     }
 
@@ -231,13 +251,13 @@ impl OpenFiles {
     }
 
     /// What these processes hold.
-    fn of(pids: &[String]) -> Self {
+    fn of(pids: &[String], need_writing: bool) -> Self {
         let mut o = OpenFiles::default();
         let mut buf = String::with_capacity(16 << 10);
         for pid in pids {
             let dir = Path::new("/proc").join(pid);
             let name = if read_into(&dir.join("comm"), &mut buf) { buf.trim().to_string() } else { String::new() };
-            let name_id = o.intern(name.clone());
+            let name_id = o.intern(name);
 
             for l in ["cwd", "exe"] {
                 if let Ok(t) = std::fs::read_link(dir.join(l)) {
@@ -256,14 +276,16 @@ impl OpenFiles {
                 for line in buf.lines() {
                     let Some(i) = line.find('/') else { continue };
                     let (head, path) = line.split_at(i);
-                    // address, permissions, offset, device as major:minor in hex, file number
-                    let mut f = head.split_ascii_whitespace().skip(1);
-                    if f.next().is_some_and(|p| p.contains('w') && p.ends_with('s'))
-                        && let (Some((ma, mi)), Some(Ok(ino))) = (f.nth(1).and_then(|d| d.split_once(':')), f.next().map(str::parse::<u64>))
-                        && let (Ok(ma), Ok(mi)) = (u32::from_str_radix(ma, 16), u32::from_str_radix(mi, 16))
-                    {
-                        o.writing.insert((libc::makedev(ma, mi), ino));
-                        o.writing_dirs.extend(Path::new(path).parent().map(Into::into));
+                    if need_writing {
+                        // address, permissions, offset, device as major:minor in hex, file number
+                        let mut f = head.split_ascii_whitespace().skip(1);
+                        if f.next().is_some_and(|p| p.contains('w') && p.ends_with('s'))
+                            && let (Some((ma, mi)), Some(Ok(ino))) = (f.nth(1).and_then(|d| d.split_once(':')), f.next().map(str::parse::<u64>))
+                            && let (Ok(ma), Ok(mi)) = (u32::from_str_radix(ma, 16), u32::from_str_radix(mi, 16))
+                        {
+                            o.writing.insert((libc::makedev(ma, mi), ino));
+                            o.writing_dirs.extend(Path::new(path).parent().map(Into::into));
+                        }
                     }
                     // A library has several lines in a row.
                     if path != last && !o.paths.contains_key(OsStr::new(path)) {
@@ -273,23 +295,26 @@ impl OpenFiles {
                 }
             }
             for f in std::fs::read_dir(dir.join("fd")).into_iter().flatten().flatten() {
-                let Ok(t) = std::fs::read_link(f.path()) else { continue };
+                let fp = f.path();
+                let Ok(t) = std::fs::read_link(&fp) else { continue };
                 let text = t.to_string_lossy();
                 if !text.starts_with('/') {
                     continue;
                 }
                 if let Some(gone) = text.strip_suffix(" (deleted)") {
-                    let Ok(m) = std::fs::metadata(f.path()) else { continue };
+                    let Ok(m) = std::fs::metadata(&fp) else { continue };
                     let size = m.blocks() * 512;
                     let memory = ["/memfd:", "/dev/shm/", "/dev/zero", "/SYSV"].iter().any(|x| gone.starts_with(x));
                     if m.is_file() && m.nlink() == 0 && !memory && size >= 10 << 20 && !o.ghost_ids.contains(&(m.dev(), m.ino())) {
                         o.ghost_ids.push((m.dev(), m.ino()));
-                        o.ghosts.push(json!({"path": gone, "size": size, "pid": pid, "process": name}));
+                        let proc_name = &o.names[name_id as usize];
+                        o.ghosts.push(json!({"path": gone, "size": size, "pid": pid, "process": proc_name}));
                     }
                 } else {
-                    // The link itself carries the open mode: write permission means open for writing.
-                    if std::fs::symlink_metadata(f.path()).is_ok_and(|l| l.mode() & 0o200 != 0)
-                        && let Ok(m) = std::fs::metadata(f.path())
+                    if need_writing
+                        // The link itself carries the open mode: write permission means open for writing.
+                        && std::fs::symlink_metadata(&fp).is_ok_and(|l| l.mode() & 0o200 != 0)
+                        && let Ok(m) = std::fs::metadata(&fp)
                         && m.is_file()
                     {
                         o.writing.insert((m.dev(), m.ino()));

@@ -2,7 +2,7 @@
 //! Needs root. Without a live watcher a quick scan compares folder dates as usual.
 
 use crate::{cache, scan, system};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -21,7 +21,6 @@ const FLUSH: Duration = Duration::from_millis(250);
 /// Milliseconds to leave events in the kernel after reading some. It joins equal ones, and programs that write a lot do
 /// not wake the watcher each time. In a burst there is no pause, because the queue has an end.
 const PAUSE: libc::c_int = 20;
-const BURST: usize = 1000;
 /// Fallback wait when talking to an older watcher without a control socket.
 pub const SETTLE: Duration = Duration::from_millis(600);
 
@@ -245,25 +244,31 @@ fn write_state(path: &Path, session_id: u64, disks: &[u64], c: &Changes) -> std:
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = path.with_extension("state.tmp");
     let _ = std::fs::remove_file(&tmp);
-    let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-    let mut out = std::io::BufWriter::new(file);
-    out.write_all(MAGIC)?;
-    out.write_all(&session_id.to_le_bytes())?;
-    out.write_all(&c.stamp.to_le_bytes())?;
-    out.write_all(&(disks.len() as u32).to_le_bytes())?;
-    out.write_all(&(c.dirs.len() as u32).to_le_bytes())?;
-    out.write_all(&(c.files.len() as u32).to_le_bytes())?;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let cap = HEADER_LEN + disks.len() * 8 + (c.dirs.len() + c.files.len()) * ENTRY_LEN;
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&session_id.to_le_bytes());
+    out.extend_from_slice(&c.stamp.to_le_bytes());
+    out.extend_from_slice(&(disks.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(c.dirs.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(c.files.len() as u32).to_le_bytes());
     for d in disks {
-        out.write_all(&d.to_le_bytes())?;
+        out.extend_from_slice(&d.to_le_bytes());
     }
-    for (i, (&(dev, ino), &stamp)) in c.dirs.iter().chain(&c.files).enumerate() {
-        let alone = i >= c.dirs.len() && c.alone.contains_key(&(dev, ino));
-        let stamp = stamp | if alone { ALONE } else { 0 };
-        out.write_all(&dev.to_le_bytes())?;
-        out.write_all(&ino.to_le_bytes())?;
-        out.write_all(&stamp.to_le_bytes())?;
+    for (&(dev, ino), &stamp) in &c.dirs {
+        out.extend_from_slice(&dev.to_le_bytes());
+        out.extend_from_slice(&ino.to_le_bytes());
+        out.extend_from_slice(&stamp.to_le_bytes());
     }
-    out.flush()?;
+    let has_alone = !c.alone.is_empty();
+    for (&(dev, ino), &stamp) in &c.files {
+        let stamp = if has_alone && c.alone.contains_key(&(dev, ino)) { stamp | ALONE } else { stamp };
+        out.extend_from_slice(&dev.to_le_bytes());
+        out.extend_from_slice(&ino.to_le_bytes());
+        out.extend_from_slice(&stamp.to_le_bytes());
+    }
+    file.write_all(&out)?;
     std::fs::rename(&tmp, path)
 }
 
@@ -378,6 +383,14 @@ pub fn run() -> Result<(), String> {
     keep_watching(&state_path(), None)
 }
 
+fn handle_slice(raw: &[u8]) -> &[u8] {
+    if raw.len() < 8 {
+        return raw;
+    }
+    let n = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    raw.get(..8 + n).unwrap_or(raw)
+}
+
 fn drain_events(
     fan_fd: libc::c_int,
     buf: &mut [u8],
@@ -387,6 +400,13 @@ fn drain_events(
     lost: &mut bool,
 ) -> usize {
     let mut events = 0;
+    // Per-drain cache of (fsid, raw file_handle) -> (dev, ino, kind) avoids repeated open_by_handle_at + fstat
+    // during rapid bursts of writes/deletes in the same directory or to the same file.
+    type FidKey = ([i32; 2], Vec<u8>);
+    type FidVal = ((u64, u64), libc::mode_t);
+    type HoldKey = ((u64, u64), Vec<u8>, (u64, u64));
+    let mut fid_cache: HashMap<FidKey, FidVal> = HashMap::new();
+    let mut verified_holds: HashSet<HoldKey> = HashSet::new();
     loop {
         let n = unsafe { libc::read(fan_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
         if n <= 0 {
@@ -406,8 +426,11 @@ fn drain_events(
                 continue;
             }
             events += 1;
+            let needs_holds = meta.mask & !(FAN_MOVED_FROM | FAN_DELETE) != 0;
             let mut info_off = off + meta.metadata_len as usize;
-            let (mut folder, mut file) = (None, None);
+            let (mut folder_id, mut folder_fd, mut folder_name, mut folder_fsid, mut folder_handle) =
+                (None, None, None, None, None);
+            let mut file = None;
             while info_off + std::mem::size_of::<FanotifyEventInfoHeader>() <= off + elen {
                 let hdr = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(info_off) as *const FanotifyEventInfoHeader) };
                 let ilen = hdr.len as usize;
@@ -419,19 +442,51 @@ fn drain_events(
                 {
                     let fid = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(info_off) as *const FanotifyEventInfoFid) };
                     let handle = &buf[info_off + std::mem::size_of::<FanotifyEventInfoFid>()..info_off + ilen];
-                    if let Some(disk) = disks.get(fid.fsid) {
+                    let hkey = handle_slice(handle);
+                    let cached = if (meta.mask & (FAN_DELETE | FAN_MOVED_FROM)) == 0 {
+                        fid_cache.get(&(fid.fsid, hkey.to_vec())).copied()
+                    } else {
+                        None
+                    };
+                    if let Some((id, kind)) = cached {
+                        let list = match kind {
+                            libc::S_IFDIR => Some(&mut changes.dirs),
+                            libc::S_IFREG => Some(&mut changes.files),
+                            _ => None,
+                        };
+                        if kind == libc::S_IFDIR {
+                            folder_id = Some(id);
+                            folder_name = name_after(handle);
+                            folder_fsid = Some(fid.fsid);
+                            folder_handle = Some(handle);
+                        } else if kind == libc::S_IFREG {
+                            file = Some((id, fid.fsid, handle));
+                        }
+                        if let Some(list) = list {
+                            *pending_flush |= list.insert(id, changes.stamp) != Some(changes.stamp);
+                        }
+                    } else if let Some(disk) = disks.get(fid.fsid) {
                         match open_handle(disk, handle.as_ptr()).and_then(|fd| Ok((stat_fd(&fd)?, fd))) {
                             // The folder around a changed file is reported too. The file itself matters when it has
                             // more names: a change through one of them leaves the other folders as they were.
                             Ok((st, fd)) => {
                                 let (id, kind) = ((st.st_dev, st.st_ino), st.st_mode & libc::S_IFMT);
+                                if fid_cache.len() < 4096 {
+                                    fid_cache.insert((fid.fsid, hkey.to_vec()), (id, kind));
+                                }
                                 let list = match kind {
                                     libc::S_IFDIR => Some(&mut changes.dirs),
                                     libc::S_IFREG => Some(&mut changes.files),
                                     _ => None,
                                 };
                                 if kind == libc::S_IFDIR {
-                                    folder = name_after(handle).map(|n| (fd, n));
+                                    folder_id = Some(id);
+                                    folder_name = name_after(handle);
+                                    if folder_name.is_some() && needs_holds {
+                                        folder_fd = Some(fd);
+                                    }
+                                    folder_fsid = Some(fid.fsid);
+                                    folder_handle = Some(handle);
                                 } else if kind == libc::S_IFREG {
                                     file = Some((id, fid.fsid, handle));
                                 }
@@ -450,11 +505,29 @@ fn drain_events(
                 info_off += ilen;
             }
             // The old name of a moved or deleted file is gone, as it should be.
-            if meta.mask & !(FAN_MOVED_FROM | FAN_DELETE) != 0
-                && let Some((id, fsid, handle)) = file
-                && !folder.is_some_and(|(fd, name)| holds(&fd, name, id))
-            {
-                changes.alone.insert(id, (fsid, handle.to_vec()));
+            if needs_holds && let Some((id, fsid, handle)) = file {
+                let held = match (folder_id, folder_name) {
+                    (Some(fid_dir), Some(name)) => {
+                        let key = (fid_dir, name.to_bytes().to_vec(), id);
+                        if verified_holds.contains(&key) {
+                            true
+                        } else {
+                            let fd_opt = folder_fd.or_else(|| {
+                                let disk = disks.get(folder_fsid?)?;
+                                open_handle(disk, folder_handle?.as_ptr()).ok()
+                            });
+                            let ok = fd_opt.is_some_and(|fd| holds(&fd, name, id));
+                            if ok && verified_holds.len() < 4096 {
+                                verified_holds.insert(key);
+                            }
+                            ok
+                        }
+                    }
+                    _ => false,
+                };
+                if !held {
+                    changes.alone.insert(id, (fsid, handle.to_vec()));
+                }
             }
             off += elen;
         }
@@ -540,7 +613,7 @@ fn run_loop(state: &Path, only: Option<&Path>) -> Result<(), String> {
     };
     save(session_id, &mut changes)?;
 
-    let mut buf = vec![0u8; 64 << 10];
+    let mut buf = vec![0u8; 256 << 10];
     let mut pending_flush = false;
     let mut last_flush = Instant::now();
     let mut pause = false;
@@ -577,7 +650,8 @@ fn run_loop(state: &Path, only: Option<&Path>) -> Result<(), String> {
             return Ok(());
         }
         if (pr > 0 && (pfds[0].revents & libc::POLLIN) != 0) || flush_req {
-            pause = drain_events(fan_fd.as_raw_fd(), &mut buf, &mut disks, &mut changes, &mut pending_flush, &mut lost) < BURST;
+            let drained = drain_events(fan_fd.as_raw_fd(), &mut buf, &mut disks, &mut changes, &mut pending_flush, &mut lost);
+            pause = !flush_req && !lost && drained > 0;
         }
         if lost || changes.len() > MAX_DIRTY {
             session_id = random_session(every_write)?;
@@ -587,7 +661,9 @@ fn run_loop(state: &Path, only: Option<&Path>) -> Result<(), String> {
         if flush_req {
             pending_flush |= changes.forget_deleted(&mut disks);
         }
-        disks.open.clear();
+        if !pause || flush_req || moved {
+            disks.open.clear();
+        }
         if pending_flush && (lost || flush_req || pr == 0 || last_flush.elapsed() >= FLUSH) {
             // An outdated list would hide changes, so a watcher that cannot save it stops.
             save(session_id, &mut changes)?;
