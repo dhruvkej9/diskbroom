@@ -1,6 +1,6 @@
 [package]
 name = "diskbroom"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "MIT"
 description = "Find and clean what fills your servers' disks, from one small self-hosted web page"
@@ -8,6 +8,7 @@ repository = "https://github.com/dhruvkej9/diskbroom"
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 libc = "0.2"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 serde = { version = "1", features = ["derive"] }

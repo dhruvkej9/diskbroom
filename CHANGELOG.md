@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0
+
+- Saved SSH passwords, key passphrases, sudo passwords and private keys are encrypted with XChaCha20-Poly1305 and a random 256-bit key in `~/.config/diskbroom/key`. Existing logins are converted at the first start. Details and limits: `docs/developer_notes/saved-logins.md`.
+- A private key is handed to `ssh` through a file in memory and never written to disk.
+- An SSH connection stays open for a minute after use, so the next request does not sign in again: 0.02 s instead of 0.4 s between two test servers. Traffic is compressed.
+- Scan results, history and suggestions the browser already has are not sent again.
+- The hub stops with an error when it cannot read its server list. Before, it started with an empty one.
+- Going back to an older version: enter saved passwords and keys again there.
+
 ## 0.6.0
 
 - Incremental scans, off by default: with the watcher running, a quick scan also takes unchanged small files from the cache. On a server with 2.2 million files this halves its processor time. `sudo touch /var/cache/diskbroom/incremental` turns it on. How it works and how it was tested: `docs/developer_notes/incremental-scan.md`.

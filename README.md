@@ -141,7 +141,7 @@ Linux reuses the space you free. Windows only gets it back when the virtual disk
 
 Deleting is permanent. Keep backups of what matters.
 
-**Who can do what:** whoever can open the page can delete files on every server you added, usually as root through sudo. Keep it on localhost, your tailnet or behind a login. SSH passwords and pasted keys are stored unencrypted in `~/.local/share/diskbroom`, readable only by your user. Prefer SSH config, an agent or Tailscale SSH, which need no stored secret.
+**Who can do what:** whoever can open the page can delete files on every server you added, usually as root through sudo. Keep it on localhost, your tailnet or behind a login. SSH passwords, sudo passwords and pasted keys are saved encrypted with a 256-bit key, which also holds against quantum computers. That key is in `~/.config/diskbroom/key`: keep it out of backups of `~/.local/share/diskbroom`. Somebody who already runs programs as your user or root can still read both, so prefer SSH config, an agent or Tailscale SSH, which need no stored secret. [More about saved logins](docs/developer_notes/saved-logins.md).
 
 ## Compared with other tools
 

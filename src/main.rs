@@ -8,6 +8,7 @@ mod scan;
 mod smart;
 mod system;
 mod tui;
+mod vault;
 mod watch;
 
 use std::io::{BufRead, BufWriter, Write};

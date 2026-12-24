@@ -7,6 +7,7 @@ All scripts read only, apart from `fixtures.py`, which writes test folders where
 | `fixtures.py DIR [big]` | test folders: empty, flat 30K and 100K, wide, nested 300 levels, many small folders, hard links, sparse files, small files beside 400 large ones; `big` adds a million files and 3,000 files of 1.1 MB |
 | `launch.c` | runs a command N times: p50, p95, p99 and best wall time, median CPU, peak memory, page faults, context switches |
 | `folder.sh DIR RUNS BIN...` | `agent folder` on each fixture, the binaries taking turns |
+| `logins.sh BIN` | not a benchmark: real password and key logins to a throwaway SSH server in Docker, and a search for plain-text secrets |
 | `same.py OLD NEW PATH...` | compares the output of two binaries for each folder, and of a full scan with `scan` |
 | `micro.c` | the kernel's share: listing and asking about every file in one folder, sorted, unsorted, `statx` and `io_uring` |
 | `visit.py`, `replay.c` | how many folders and files a quick scan has to ask about, and how long that takes alone |

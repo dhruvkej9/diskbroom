@@ -2,7 +2,7 @@
 
 use crate::remote::{self, Agents, Auth, Server};
 use crate::smart;
-use axum::body::Body;
+use crate::vault::{self, Vault};
 use axum::extract::{Path as UrlPath, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::{Error, Read, Write};
+use std::io::{Error, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -24,6 +24,7 @@ use tokio::task::AbortHandle;
 
 /// File in the data folder that says where the running hub listens.
 pub const ADDRESS: &str = "address";
+const SHUT: &str = "The saved login does not open with this key file. Enter the password or key again.";
 const ASSET_ETAG: &str = concat!("\"", env!("CARGO_PKG_VERSION"), "\"");
 
 #[derive(Clone)]
@@ -60,6 +61,7 @@ struct Entry {
 struct Hub {
     cfg: Config,
     token: String,
+    vault: Vault,
     agents: Agents,
     list: Mutex<Vec<Entry>>,
     looking: tokio::sync::Mutex<()>,
@@ -88,9 +90,7 @@ fn now() -> u64 {
 }
 
 fn random_hex() -> Result<String, Error> {
-    let mut b = [0u8; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
-    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+    Ok(vault::hex(&vault::random::<16>()?))
 }
 
 /// Replaces a file in one step, readable by this user only.
@@ -182,7 +182,7 @@ impl Hub {
     }
 
     fn save_servers(&self, list: &[Entry]) -> Result<(), Error> {
-        let servers: Vec<&Server> = list.iter().map(|e| &e.server).collect();
+        let servers = list.iter().map(|e| self.vault.lock(&e.server)).collect::<Result<Vec<_>, Error>>()?;
         save(&self.cfg.data.join("servers.json"), &serde_json::to_vec_pretty(&servers)?)
     }
 
@@ -350,7 +350,7 @@ async fn guard(State(hub): State<App>, req: Request, next: Next) -> Response {
     ] {
         out.insert(k, v.parse().unwrap());
     }
-    if api {
+    if api && !out.contains_key(header::ETAG) {
         out.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     }
     r
@@ -420,13 +420,14 @@ async fn put_server(State(hub): State<App>, Json(mut s): Json<Server>) -> Result
     }
     let key = std::mem::take(&mut s.key).replace("\r\n", "\n");
     if s.auth == Auth::Key {
-        let path = remote::key_path(&hub.cfg.data, &s.id);
         if !key.trim().is_empty() {
             if !key.contains("PRIVATE KEY") {
                 return Err(bad("Paste the private key, the file without .pub."));
             }
-            save(&path, format!("{}\n", key.trim()).as_bytes())?;
-        } else if !path.exists() {
+            s.key = format!("{}\n", key.trim());
+        } else if let Some(i) = old.filter(|&i| !list[i].server.key.is_empty()) {
+            s.key = list[i].server.key.clone();
+        } else {
             return Err(bad("Paste the private key for this server."));
         }
     }
@@ -464,7 +465,7 @@ async fn delete_server(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> 
     list.remove(i);
     hub.save_servers(&list)?;
     drop(list);
-    for p in [hub.scan_path(&id), hub.history_path(&id), hub.keep_path(&id), remote::key_path(&hub.cfg.data, &id)] {
+    for p in [hub.scan_path(&id), hub.history_path(&id), hub.keep_path(&id)] {
         let _ = std::fs::remove_file(p);
     }
     hub.notify();
@@ -523,30 +524,38 @@ async fn cancel(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<
     res
 }
 
-async fn result(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<Response, Fail> {
+/// Large answers carry a mark of their content. A browser that still has the same answer gets only "not modified".
+/// It has to ask every time, so nobody sees an old answer or one from before signing out.
+fn tagged(h: &HeaderMap, body: Vec<u8>) -> Response {
+    let tag = format!("\"{}\"", Sha256::digest(&body)[..12].iter().map(|b| format!("{b:02x}")).collect::<String>());
+    // A proxy that compresses turns the mark into a weak one.
+    let known = h.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim_start_matches("W/") == tag);
+    let head = [(header::CONTENT_TYPE, "application/json".to_string()), (header::CACHE_CONTROL, "private, no-cache".into()), (header::ETAG, tag)];
+    if known { (StatusCode::NOT_MODIFIED, head).into_response() } else { (head, body).into_response() }
+}
+
+async fn result(State(hub): State<App>, UrlPath(id): UrlPath<String>, h: HeaderMap) -> Result<Response, Fail> {
     let none = || Fail(StatusCode::NOT_FOUND, "not scanned yet".into());
     hub.with(&id, |_| ()).ok_or_else(none)?;
-    let data = std::fs::read(hub.scan_path(&id)).map_err(|_| none())?;
-    Ok(([(header::CONTENT_TYPE, "application/json")], Body::from(data)).into_response())
+    Ok(tagged(&h, std::fs::read(hub.scan_path(&id)).map_err(|_| none())?))
 }
 
-async fn history(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<Json<Vec<Value>>, Fail> {
+async fn history(State(hub): State<App>, UrlPath(id): UrlPath<String>, h: HeaderMap) -> Result<Response, Fail> {
     hub.with(&id, |_| ()).ok_or_else(|| bad("unknown server"))?;
-    Ok(Json(hub.history(&id)))
+    Ok(tagged(&h, json!(hub.history(&id)).to_string().into_bytes()))
 }
 
-async fn plan(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<Response, Fail> {
+async fn plan(State(hub): State<App>, UrlPath(id): UrlPath<String>, h: HeaderMap) -> Result<Response, Fail> {
     let none = || Fail(StatusCode::NOT_FOUND, "not scanned yet".into());
-    let cached = hub.with(&id, |e| e.plan_json.clone()).ok_or_else(none)?;
-    if let Some(json_str) = cached {
-        return Ok(([(header::CONTENT_TYPE, "application/json")], Body::from(json_str.as_bytes().to_vec())).into_response());
+    if let Some(body) = hub.with(&id, |e| e.plan_json.clone()).ok_or_else(none)? {
+        return Ok(tagged(&h, body.as_bytes().to_vec()));
     }
     let raw = std::fs::read(hub.scan_path(&id)).map_err(|_| none())?;
     let scan: smart::Scan = serde_json::from_slice(&raw)
         .map_err(|e| Fail(StatusCode::INTERNAL_SERVER_ERROR, format!("The saved scan cannot be read, scan again: {e}")))?;
     let body = Arc::new(serde_json::to_string(&smart::plan(&scan, &hub.history(&id), hub.keep(&id))).map_err(|_| none())?);
     hub.with(&id, |e| e.plan_json = Some(body.clone()));
-    Ok(([(header::CONTENT_TYPE, "application/json")], Body::from(body.as_bytes().to_vec())).into_response())
+    Ok(tagged(&h, body.as_bytes().to_vec()))
 }
 
 #[derive(Deserialize)]
@@ -656,18 +665,41 @@ fn asset(h: &HeaderMap, kind: &'static str, body: impl IntoResponse) -> Response
 
 fn load(cfg: Config) -> Result<App, Error> {
     let token = token(&cfg.data)?;
-    for d in ["scans", "keys", "agents"] {
+    // Left over when a hub was killed.
+    let _ = std::fs::remove_dir_all(cfg.data.join("ssh"));
+    for d in ["scans", "agents", "ssh"] {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(cfg.data.join(d))?;
     }
-    let servers: Vec<Server> = match std::fs::read(cfg.data.join("servers.json")) {
+    let vault = Vault::open()?;
+    let path = cfg.data.join("servers.json");
+    let mut servers: Vec<Server> = match std::fs::read(&path) {
         Ok(b) => serde_json::from_slice(&b)?,
-        Err(_) => vec![Server { id: random_hex()?, name: crate::system::hostname(), auth: Auth::Local, ..Default::default() }],
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            vec![Server { id: random_hex()?, name: crate::system::hostname(), auth: Auth::Local, ..Default::default() }]
+        }
+        Err(e) => return Err(e),
     };
+    let old_keys = cfg.data.join("keys");
+    let mut shut = vec![];
+    for s in &mut servers {
+        if !vault.unlock(s) {
+            shut.push(s.id.clone());
+        }
+        // Versions before 0.7 kept each private key in a file of its own, unencrypted.
+        if let (Auth::Key, true, Ok(k)) = (&s.auth, s.key.is_empty(), std::fs::read_to_string(old_keys.join(&s.id))) {
+            s.key = k;
+        }
+    }
+    if !shut.is_empty() {
+        // Saving drops what does not open. The copy still opens when the right key file is back.
+        std::fs::copy(&path, cfg.data.join(format!("servers.json.locked-{}", now())))?;
+    }
     let (events, _) = broadcast::channel(32);
     let hub = Hub {
         agents: Agents::new(&cfg.data),
         cfg,
         token,
+        vault,
         list: Mutex::default(),
         looking: Default::default(),
         seq: AtomicU64::new(1),
@@ -678,13 +710,17 @@ fn load(cfg: Config) -> Result<App, Error> {
         .map(|server| Entry {
             summary: std::fs::read_to_string(hub.scan_path(&server.id)).ok().and_then(|t| Some(summarize(&t)?.0)),
             plan_json: None,
+            status: Status { phase: "idle", error: shut.contains(&server.id).then(|| SHUT.into()), ..Default::default() },
             server,
-            status: Status { phase: "idle", ..Default::default() },
             job: None,
             gone: vec![],
         })
         .collect();
     hub.save_servers(&list)?;
+    for e in &list {
+        let _ = std::fs::remove_file(old_keys.join(&e.server.id));
+    }
+    let _ = std::fs::remove_dir(old_keys);
     *hub.list.lock().unwrap() = list;
     Ok(Arc::new(hub))
 }
@@ -740,6 +776,21 @@ pub fn serve(cfg: Config, ready: Option<std::sync::mpsc::Sender<std::net::Socket
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_the_browser_has_is_not_sent_again() {
+        let first = tagged(&HeaderMap::new(), b"{}".to_vec());
+        let tag = first.headers()[header::ETAG].to_str().unwrap().to_string();
+        assert_eq!(first.status(), StatusCode::OK);
+        for (sent, body, want) in [
+            (tag.clone(), "{}", StatusCode::NOT_MODIFIED),
+            (format!("W/{tag}"), "{}", StatusCode::NOT_MODIFIED),
+            (tag, "{1}", StatusCode::OK),
+        ] {
+            let h = HeaderMap::from_iter([(header::IF_NONE_MATCH, sent.parse().unwrap())]);
+            assert_eq!(tagged(&h, body.into()).status(), want);
+        }
+    }
 
     #[test]
     fn summary_counts_only_what_can_be_cleaned() {

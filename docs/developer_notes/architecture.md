@@ -19,6 +19,7 @@ flowchart LR
 | `src/main.rs` | Command line, picks the role |
 | `src/hub.rs` | HTTP API, login, server list, job state |
 | `src/remote.rs` | Builds the `ssh` command, copies the agent, explains errors |
+| `src/vault.rs` | Encrypts saved passwords and private keys |
 | `src/smart.rs` | Suggestions, growth and forecast |
 | `src/tui.rs` | Terminal screen |
 | `src/scan.rs` | Walks the disks and builds the result |
@@ -77,7 +78,7 @@ Both modes need the `X-Diskbroom` header on every change, which other websites c
 
 ## Known limits
 
-- Secrets for password and pasted-key logins are stored unencrypted, readable by the owner only.
+- Saved logins are encrypted, but the hub can open them by itself, so its own user and root can too. See [saved logins](saved-logins.md).
 - File names that are not valid UTF-8 are shown but cannot be cleaned by hand.
 - Each rule lists its 300 largest matches, loose home files 2,000.
 - See [quick scans and last use](quick-scan-and-last-use.md) for the limits of both.

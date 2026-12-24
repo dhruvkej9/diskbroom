@@ -2,8 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::io::{Error, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
@@ -39,7 +42,7 @@ pub struct Server {
     /// SSH password, or the passphrase of the key.
     #[serde(default)]
     pub secret: String,
-    /// Private key text. Written to its own file, never kept in the server list.
+    /// Private key text.
     #[serde(default)]
     pub key: String,
     #[serde(default)]
@@ -114,12 +117,46 @@ impl Agents {
     }
 }
 
-/// `ssh` ready to run `script` through sh on the server, whatever its login shell is.
-fn ssh(s: &Server, data: &Path, script: &str) -> Command {
+/// Where the open connection to a server waits. The name changes with the login, so a changed login is really tried.
+/// Other users can see it in the process list. The random part keeps them from testing passwords against it.
+fn shared(s: &Server, data: &Path) -> Option<String> {
+    static SALT: OnceLock<Option<[u8; 16]>> = OnceLock::new();
+    let salt = SALT.get_or_init(|| crate::vault::random().ok()).as_ref()?;
+    let login = serde_json::to_vec(&(salt, &s.id, &s.host, &s.user, s.port, &s.auth, &s.secret, &s.key)).ok()?;
+    let name: String = Sha256::digest(login)[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let path = format!("{}/{name}", data.join("ssh").to_str()?);
+    // ssh gives up when the name of a socket is too long, and adds 17 characters of its own while it connects.
+    // Spaces, quotes, % and $ mean something in this option.
+    let plain = path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b));
+    (path.len() < 90 && plain).then_some(path)
+}
+
+/// A file that exists only in memory and only while it is open, so no crash can leave a private key behind.
+fn in_memory(text: &str) -> Result<std::fs::File, Error> {
+    let fd = unsafe { libc::memfd_create(c"key".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
+    // ssh refuses a key that others may read.
+    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    f.write_all(text.as_bytes())?;
+    Ok(f)
+}
+
+/// `ssh` ready to run `script` through sh on the server, whatever its login shell is. The file must stay open until
+/// ssh has ended.
+fn ssh(s: &Server, data: &Path, script: &str) -> Result<(Command, Option<std::fs::File>), String> {
     debug_assert!(!script.contains('\''));
+    let mut key = None;
     let mut c = Command::new("ssh");
     c.args(["-T", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=12"]);
     c.args(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]);
+    c.args(["-o", "Compression=yes"]);
+    // Signing in takes most of a short request, so a connection stays open for a minute.
+    if let Some(p) = shared(s, data) {
+        c.args(["-o", "ControlMaster=auto", "-o", "ControlPersist=60"]).arg("-o").arg(format!("ControlPath={p}"));
+    }
     if let Some(p) = s.port {
         c.args(["-p", &p.to_string()]);
     }
@@ -127,7 +164,9 @@ fn ssh(s: &Server, data: &Path, script: &str) -> Command {
         c.args(["-l", &s.user]);
     }
     if s.auth == Auth::Key {
-        c.arg("-i").arg(key_path(data, &s.id)).args(["-o", "IdentitiesOnly=yes"]);
+        let f = in_memory(&s.key).map_err(|e| format!("could not hand the key to ssh: {e}"))?;
+        c.arg("-i").arg(format!("/proc/{}/fd/{}", std::process::id(), f.as_raw_fd())).args(["-o", "IdentitiesOnly=yes"]);
+        key = Some(f);
     }
     if s.auth == Auth::Password {
         c.args(["-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive"]);
@@ -140,11 +179,7 @@ fn ssh(s: &Server, data: &Path, script: &str) -> Command {
         c.env("SSH_ASKPASS_REQUIRE", "force").env("DISPLAY", ":0").env(ASKPASS_ENV, &s.secret);
     }
     c.arg("--").arg(&s.host).arg(format!("exec sh -c '{script}'"));
-    c
-}
-
-pub fn key_path(data: &Path, id: &str) -> PathBuf {
-    data.join("keys").join(id)
+    Ok((c, key))
 }
 
 /// Uses sudo when it is there, because a normal user can neither see nor clean most of a disk.
@@ -158,7 +193,13 @@ fn launch(s: &Server, action: &str) -> String {
 }
 
 fn script(s: &Server, agents: &Agents, action: &str) -> String {
-    let hash = |arch| hash_file(&agents.path(arch)).unwrap_or_else(|| "missing".into());
+    // This program cannot change while it runs.
+    static OWN: OnceLock<Option<String>> = OnceLock::new();
+    let hash = |arch| {
+        let own = arch == std::env::consts::ARCH;
+        let h = if own { OWN.get_or_init(|| hash_file(&agents.path(arch))).clone() } else { hash_file(&agents.path(arch)) };
+        h.unwrap_or_else(|| "missing".into())
+    };
     format!(
         "case $(uname -m) in {} ) h={};; {} ) h={};; *) echo unsupported CPU: $(uname -m) >&2; exit 96;; esac; \
          a=\"${{XDG_CACHE_HOME:-$HOME/.cache}}/diskbroom/$h\"; [ -x \"$a\" ] || {{ uname -m; exit {NEED_AGENT}; }}; {}",
@@ -180,13 +221,13 @@ pub async fn run(
     mut on_line: impl FnMut(String),
 ) -> Result<(), String> {
     for attempt in 0..2 {
-        let mut c = if s.auth == Auth::Local {
+        let (mut c, _key) = if s.auth == Auth::Local {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let mut c = Command::new("sh");
             c.arg("-c").arg(launch(s, action)).env("a", exe);
-            c
+            (c, None)
         } else {
-            ssh(s, data, &script(s, agents, action))
+            ssh(s, data, &script(s, agents, action))?
         };
         let mut child = c
             .stdin(Stdio::piped())
@@ -238,7 +279,7 @@ async fn upload(s: &Server, data: &Path, bin: &Path) -> Result<(), String> {
          cat > \"$n\" && chmod 700 \"$n\" && mv \"$n\" \"$d/{hash}\" || {{ rm -f \"$n\"; exit 1; }}; \
          for f in \"$d\"/*; do [ \"$f\" = \"$d/{hash}\" ] || rm -f \"$f\"; done"
     );
-    let mut c = ssh(s, data, &script);
+    let (mut c, _key) = ssh(s, data, &script)?;
     c.stdin(std::fs::File::open(bin).map_err(|e| e.to_string())?).kill_on_drop(true);
     let out = c.output().await.map_err(|e| e.to_string())?;
     if out.status.success() { Ok(()) } else { Err(explain(&String::from_utf8_lossy(&out.stderr), out.status.code())) }
@@ -277,6 +318,16 @@ mod tests {
         for (h, u) in [("-oProxyCommand=id", ""), ("a b", ""), ("a;id", ""), ("", ""), ("ok", "-x"), ("ok", "a'b")] {
             assert!(s(h, u).validate().is_err(), "{h} {u}");
         }
+    }
+
+    #[test]
+    fn a_changed_login_does_not_use_the_open_connection() {
+        let s = Server { id: "1".into(), host: "a".into(), auth: Auth::Password, secret: "x".into(), ..Default::default() };
+        let at = |s: &Server| shared(s, Path::new("/data")).unwrap();
+        assert_eq!(at(&s), at(&s.clone()));
+        assert_ne!(at(&s), at(&Server { secret: "y".into(), ..s.clone() }));
+        assert_ne!(at(&s), at(&Server { user: "root".into(), ..s.clone() }));
+        assert!(shared(&s, Path::new(&"/long".repeat(20))).is_none() && shared(&s, Path::new("/a b")).is_none());
     }
 
     #[test]
