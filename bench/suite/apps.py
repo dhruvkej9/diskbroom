@@ -111,6 +111,7 @@ try:
     sh("truncate", "-s", "2G", tmp + "/img")
     sh("mkfs.ext4", "-q", tmp + "/img")
     sh("mount", "-o", "loop", tmp + "/img", disk)
+    measure(None, False, {})  # Not counted: the first run waits for the disk to hand out space.
     for _ in range(rounds):
         for s in random.sample(list(setups), len(setups)):
             measure(*setups[s], all_results[s])
