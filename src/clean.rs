@@ -316,6 +316,23 @@ mod tests {
     }
 
     #[test]
+    fn only_an_older_version_can_go() {
+        let (home, c) = setup("versions");
+        let dir = home.join(".vscode-server/cli/servers");
+        let put = |name: &str, days: u64| {
+            fs::create_dir_all(dir.join(name)).unwrap();
+            let f = fs::File::create(dir.join(name).join("log.txt")).unwrap();
+            f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(days * 86400)).unwrap();
+        };
+        put("Stable-old", 1);
+        put("Stable-new", 2);
+        assert!(c.clean(&item("ai-versions", dir.join("Stable-new"), 0)).is_err());
+        assert!(c.clean(&item("ai-versions", dir.join("Stable-old"), 0)).is_ok());
+        assert!(dir.join("Stable-new").exists() && !dir.join("Stable-old").exists());
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn age_limit_keeps_new_files_and_empty_folders() {
         let (home, mut c) = setup("older");
         let dir = home.join(".claude/projects");

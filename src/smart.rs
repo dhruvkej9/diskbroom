@@ -63,7 +63,7 @@ pub struct Item {
     pub older: Option<[u64; 3]>,
     pub blocked: Option<String>,
     pub note: Option<String>,
-    /// Something read every file here, so `last` is the last change.
+    /// Access dates say nothing here, so `last` is the last change.
     #[serde(default)]
     pub swept: bool,
 }
@@ -329,11 +329,16 @@ pub fn plan(scan: &Scan, history: &[Value], keep: Vec<String>) -> Plan {
     let urgent = level == "urgent";
 
     let mut tools: BTreeMap<&str, (u64, i64)> = BTreeMap::new();
+    // A program can run every day and never change, so a change date does not show that its tool is unused.
+    let mut unsure: HashSet<&str> = HashSet::new();
     for g in &scan.groups {
         for i in &g.items {
             if let Some(t) = tool(&g.id, &i.path) {
                 let e = tools.entry(t).or_default();
                 *e = (e.0 + i.size, e.1.max(i.last));
+                if i.swept {
+                    unsure.insert(t);
+                }
             }
         }
     }
@@ -370,7 +375,7 @@ pub fn plan(scan: &Scan, history: &[Value], keep: Vec<String>) -> Plan {
                 && let Some((_, last)) = tools.get(name).filter(|t| t.1 > 0)
             {
                 let d = idle(*last);
-                if d > 30 {
+                if d > 30 && !unsure.contains(name) {
                     score += 10;
                     reasons.push(format!("{name} looks unused here for {d} days"));
                 } else if d < 2 && days == 0 && idle(i.last) >= 2 {
@@ -558,6 +563,20 @@ mod tests {
         found.sort();
         assert_eq!(found, ["/home/u/movie.mkv", "/home/u/old", "/srv/dump"]);
         assert!(p.picks.iter().all(|p| p.rule != "custom" || !p.on));
+    }
+
+    #[test]
+    fn a_change_date_does_not_make_a_tool_unused() {
+        let why = |swept: bool| {
+            let mut s = scan(40);
+            let path = "/home/u/.local/share/cursor-agent/versions/1";
+            s.groups = serde_json::from_value(json!([{"id": "ai-versions", "cat": "ai", "title": "Old versions", "safe": true,
+                "items": [{"path": path, "size": GB, "last": NOW - 40 * DAY, "swept": swept}]}])).unwrap();
+            s.tracks_use = true;
+            plan(&s, &[], vec![]).picks[0].reasons.join(", ")
+        };
+        assert!(why(false).contains("last used") && why(false).contains("looks unused"));
+        assert!(why(true).contains("last changed") && !why(true).contains("unused"));
     }
 
     #[test]

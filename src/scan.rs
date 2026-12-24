@@ -114,7 +114,12 @@ fn fstatat_raw(dirfd: libc::c_int, name_ptr: *const libc::c_char) -> Option<Stat
 fn open_dir(dir: &Path) -> Option<OwnedFd> {
     let c = CString::new(dir.as_os_str().as_bytes()).ok()?;
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let fd = unsafe { libc::openat(libc::AT_FDCWD, c.as_ptr(), flags) };
+    let open = |more| unsafe { libc::openat(libc::AT_FDCWD, c.as_ptr(), flags | more) };
+    // A scan is not use, so it leaves the access date alone. Linux allows that only to the owner and root.
+    let mut fd = open(libc::O_NOATIME);
+    if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+        fd = open(0);
+    }
     (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
@@ -277,6 +282,7 @@ pub enum Out<'a> {
 struct Hit {
     rule: &'static Rule,
     path: PathBuf,
+    dir: bool,
     sum: Sum,
 }
 
@@ -426,7 +432,7 @@ impl Ctx<'_> {
         if at.home && size < MB {
             let path = dir.join(os_name);
             if self.matcher.check_known(self.matcher.loose, &path, Some(is_file)) {
-                worker.hits.push(Hit { rule: self.matcher.loose, path, sum: one });
+                worker.hits.push(Hit { rule: self.matcher.loose, path, dir: false, sum: one });
             }
         }
         if size >= self.min_node && (at.depth < self.detail || self.detail == 0) {
@@ -437,7 +443,7 @@ impl Ctx<'_> {
             if !at.claimed
                 && let Some(rule) = self.matcher.find_known(&path, Some(true)).filter(|r| size >= r.min)
             {
-                worker.hits.push(Hit { rule, path: path.clone(), sum: one });
+                worker.hits.push(Hit { rule, path: path.clone(), dir: false, sum: one });
             }
             worker.record_top(size, one.used, path);
         }
@@ -744,7 +750,7 @@ impl Ctx<'_> {
                     n.push(Node { name: sub_ent.name.to_string_lossy().into(), sum: sub, dir: true, kids });
                 }
                 if let Some(rule) = rule.filter(|r| sub.bytes >= r.min) {
-                    let hit = Hit { rule, path, sum: sub };
+                    let hit = Hit { rule, path, dir: true, sum: sub };
                     if output { out.push(hit) } else { w.hits.push(hit) }
                 }
             }
@@ -805,11 +811,15 @@ fn newest_sibling(hits: &[&Hit], path: &Path) -> bool {
 
 fn item(h: &Hit, open: &system::OpenFiles, siblings: &[&Hit]) -> Value {
     let r = h.rule;
-    let mut v = json!({"path": h.path.to_string_lossy(), "size": h.sum.bytes, "files": h.sum.files, "last": h.sum.used});
+    // A text search opens part of every version, and then all of them look used. A version that is itself a
+    // file, not a folder, keeps its open date.
+    let by_change = h.sum.swept() || (r.keep_newest && h.dir);
+    let last = if by_change { h.sum.newest } else { h.sum.used };
+    let mut v = json!({"path": h.path.to_string_lossy(), "size": h.sum.bytes, "files": h.sum.files, "last": last});
     if r.id == "home-loose" {
         v["changed"] = json!(h.sum.newest);
     }
-    if h.sum.swept() {
+    if by_change {
         v["swept"] = json!(true);
     }
     if r.how == How::Older {
@@ -1191,6 +1201,50 @@ mod tests {
         let files = |idle, read| Sum { idle, read, ..Default::default() };
         assert!(files(28_000, 28_000).swept() && files(100, 95).swept());
         assert!(!files(10_000, 2_200).swept() && !files(1, 1).swept());
+    }
+
+    #[test]
+    fn a_search_does_not_make_an_old_version_look_used() {
+        let matcher = Matcher::new(vec!["/home/u".into()]);
+        let last = |path: &str, files, dir: bool| {
+            let rule = matcher.find_known(Path::new(path), Some(!dir)).unwrap();
+            let sum = Sum { files, newest: 100, used: 900, idle: 100, read: 25, ..Default::default() };
+            let hit = Hit { rule, path: path.into(), dir, sum };
+            let v = item(&hit, &system::OpenFiles::default(), &[&hit]);
+            (v["last"].as_i64().unwrap(), v["swept"] == json!(true))
+        };
+        assert_eq!(last("/home/u/.vscode-server/cli/servers/Stable-abc", 3000, true), (100, true));
+        assert_eq!(last("/home/u/.local/share/cursor-agent/versions/1", 1, true), (100, true));
+        assert_eq!(last("/home/u/.local/share/claude/versions/2.1.0", 1, false), (900, false));
+        assert_eq!(last("/home/u/.npm/_cacache", 3000, true), (900, false));
+    }
+
+    #[test]
+    fn the_newest_version_stays_whatever_was_read_last() {
+        let matcher = Matcher::new(vec!["/home/u".into()]);
+        let hit = |name: &str, newest, used| {
+            let path = PathBuf::from(format!("/home/u/.vscode-server/cli/servers/Stable-{name}"));
+            let rule = matcher.find_known(&path, Some(false)).unwrap();
+            Hit { rule, path, dir: true, sum: Sum { files: 9, newest, used, ..Default::default() } }
+        };
+        let (old, new) = (hit("old", 100, 900), hit("new", 200, 300));
+        let blocked = |h: &Hit| item(h, &system::OpenFiles::default(), &[&old, &new])["blocked"].clone();
+        assert_eq!((blocked(&old), blocked(&new)), (Value::Null, json!("newest version, kept")));
+    }
+
+    #[test]
+    fn reading_a_folder_leaves_its_access_date() {
+        let root = std::env::temp_dir().join(format!("diskbroom-atime-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        fs::File::open(&root).unwrap().set_times(fs::FileTimes::new().set_accessed(old)).unwrap();
+        let r = folder(1, &root, |_| ());
+        let seen = fs::metadata(&root).unwrap().atime();
+        fs::remove_dir_all(&root).unwrap();
+        r.unwrap();
+        assert_eq!(seen, 1_000_000);
+        // A folder of somebody else still opens, only without that courtesy.
+        assert!(open_dir(Path::new("/")).is_some());
     }
 
     #[test]

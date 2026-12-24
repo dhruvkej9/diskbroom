@@ -66,6 +66,9 @@ Linux notes when a file is opened (`relatime`, at most once a day). That is bett
 | Disk mounted with `noatime` | Change time, shown as "changed" |
 | Inside `.git` | Change time, because `git status` reads those files |
 | 90% of the files unchanged for a month were opened in the last 7 days (at least 20 files) | Change time. A backup or a search read them, a program opens only some |
+| Folders of old versions and backups, where the newest stays | Change time. A text search opens a part of every version. A version that is itself a file still counts by its open date |
+
+A scan opens folders with `O_NOATIME`, so it leaves their access dates alone. Without root this works only for the user's own folders. Those dates never count as use, only the dates of files do.
 
 ## What is in use
 
