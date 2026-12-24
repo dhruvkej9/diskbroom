@@ -166,25 +166,25 @@ There are very good disk tools already. diskbroom is for one case they do not fo
 
 ## Benchmarks
 
-The size of a folder, files already in memory, median of 15 runs (7 for the million) in random order. Released binary 0.8.0 on GitHub's x86-64 machine with 4 CPUs:
+The size of a folder, files already in memory, median of 5 to 15 runs in random order. Released binary 1.0.0 on GitHub's x86-64 machine with 4 CPUs:
 
-| ms, lower is better | 30K files in one folder | 3,000 small folders | `/usr`, 747K | 1M files | Peak memory |
-|---|---:|---:|---:|---:|---:|
-| **diskbroom** | **41** | **23** | 718 | **353** | 12.5 MB |
-| gdu | 57 | 32 | **636** | 540 | 47 MB |
-| du | 53 | 51 | 1206 | 1230 | 31 MB |
-| ncdu | 44 | 54 | 1272 | 1330 | **3.5 MB** |
-| dua | 56 | 48 | 1679 | 1397 | 8.7 MB |
-| dust | 90 | 98 | 2566 | 2341 | 232 MB |
+| ms, lower is better | 30K files in one folder | 3,000 small folders | `/usr`, 747K | 1M files | Whole disk, 2.5M | Peak memory |
+|---|---:|---:|---:|---:|---:|---:|
+| **diskbroom** | **20** | **30** | **663** | **568** | **1,763** | 9.4 MB |
+| gdu | 83 | 48 | 1,038 | 851 | 2,673 | 46 MB |
+| dua | 46 | 42 | 1,439 | 1,337 | 3,934 | 11.6 MB |
+| du | 67 | 89 | 2,428 | 1,888 | 6,247 | 32 MB |
+| ncdu | 61 | 89 | 2,441 | 1,991 | 6,416 | **4.2 MB** |
+| dust | 77 | 79 | 2,624 | 2,266 | 6,562 | 639 MB |
 
 All totals were checked against `du`. The lead comes from using all CPUs; the total CPU time is close to that of `du`. [ARM64, cold disks, duc, QDirStat, the cost of the watcher and every single run](docs/developer_notes/comparison.md).
 
-Real servers, version 0.8.0, warm:
+Real servers in use, version 1.0.0, with the watcher and incremental mode:
 
 | Machine | Files | Full scan | Quick scan |
 |---|---:|---:|---:|
-| arm64, 2 CPUs, busy | 2.2 million | 5.8 to 6.6 s | 0.46 s, best 0.37 s |
-| x86_64, 2 CPUs | 958,000 | 29 and 55 s | about 0.4 s |
+| arm64, 2 CPUs | 2.2 million | 11 to 23 s | 0.21 s, best 0.19 s |
+| x86_64, 2 CPUs | 958,000 | 49 s | 0.44 to 0.62 s |
 
 With a cold cache the disk decides: version 0.4 needed 173 s for 2.2 million files on a cloud disk.
 

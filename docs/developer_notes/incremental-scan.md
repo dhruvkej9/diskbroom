@@ -145,11 +145,11 @@ Programs that ask Docker, snap and APT run next to the walk. Reading `/proc/PID/
 
 ### Where the memory goes
 
-| Peak of a quick scan, MB | 0.7.2 | 0.8.0 |
-|---|---|---|
-| Resident (RSS) | 54.1 | 50.2 |
-| of that, the cache file, shown directly from the disk cache | 44.4 | 43.6 |
-| of that, own memory | 9.8 | 6.0 |
+| Peak of a quick scan, MB | 0.7.2 | 0.8.0 | 1.0.0 |
+|---|---|---|---|
+| Resident (RSS) | 54.1 | 50.2 | 61.7 |
+| of that, the cache file, shown directly from the disk cache | 44.4 | 43.6 | 54.2 |
+| of that, own memory | 9.8 | 6.0 | 7.8 |
 
 The cache file is read in place, not copied. The kernel can drop those pages at any time without writing anything, so only the last row takes memory from other programs. A full scan has no such file, which is why it looks smaller.
 

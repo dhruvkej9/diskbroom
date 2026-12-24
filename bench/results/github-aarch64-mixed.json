@@ -1,0 +1,286 @@
+{
+ "date": "2026-12-24T20:15:46+00:00",
+ "kernel": "7.0.0-1020-azure",
+ "arch": "aarch64",
+ "cores": 4,
+ "duration_s": 60,
+ "scan_every_s": 10,
+ "modes": [
+  {
+   "mode": "no_watcher",
+   "duration_s": 60,
+   "workloads": {
+    "db_commit": {
+     "ops": 2401,
+     "ops_per_s": 40.02,
+     "p50_ms": 0.046,
+     "p95_ms": 0.089,
+     "p99_ms": 0.106
+    },
+    "log_write": {
+     "ops": 24001,
+     "ops_per_s": 400.02,
+     "p50_ms": 0.002,
+     "p95_ms": 0.013,
+     "p99_ms": 0.02
+    },
+    "unpack": {
+     "ops": 301,
+     "ops_per_s": 5.02,
+     "p50_ms": 2.654,
+     "p95_ms": 2.974,
+     "p99_ms": 3.087
+    },
+    "delete": {
+     "ops": 300,
+     "ops_per_s": 5.0,
+     "p50_ms": 0.832,
+     "p95_ms": 1.252,
+     "p99_ms": 1.504
+    },
+    "compile": {
+     "ops": 241,
+     "ops_per_s": 4.02,
+     "p50_ms": 14.18,
+     "p95_ms": 14.568,
+     "p99_ms": 19.044
+    }
+   },
+   "watcher_cpu_ms": 0.0,
+   "watcher_pss_peak_mb": 0.0,
+   "watcher_rss_peak_mb": 0.0,
+   "lost_events": 0,
+   "quick_scans": [
+    {
+     "ok": true,
+     "wall_ms": 710.43,
+     "total_bytes": 3112960,
+     "quick": true
+    },
+    {
+     "ok": true,
+     "wall_ms": 575.8,
+     "total_bytes": 5922816,
+     "quick": true
+    },
+    {
+     "ok": true,
+     "wall_ms": 577.37,
+     "total_bytes": 7532544,
+     "quick": true
+    },
+    {
+     "ok": true,
+     "wall_ms": 575.43,
+     "total_bytes": 8548352,
+     "quick": true
+    },
+    {
+     "ok": true,
+     "wall_ms": 584.05,
+     "total_bytes": 9580544,
+     "quick": true
+    }
+   ],
+   "quick_scan_median_ms": 577.4,
+   "quick_scan_p95_ms": 685.2,
+   "final_quick": {
+    "ok": true,
+    "wall_ms": 563.21,
+    "total_bytes": 6107136,
+    "quick": true
+   },
+   "final_full": {
+    "ok": true,
+    "wall_ms": 1220.62,
+    "total_bytes": 6107136,
+    "quick": false
+   },
+   "final_quick_equals_full": true
+  },
+  {
+   "mode": "watcher_normal",
+   "duration_s": 60,
+   "workloads": {
+    "db_commit": {
+     "ops": 2401,
+     "ops_per_s": 40.02,
+     "p50_ms": 0.045,
+     "p95_ms": 0.086,
+     "p99_ms": 0.115
+    },
+    "log_write": {
+     "ops": 24001,
+     "ops_per_s": 400.02,
+     "p50_ms": 0.002,
+     "p95_ms": 0.013,
+     "p99_ms": 0.025
+    },
+    "unpack": {
+     "ops": 301,
+     "ops_per_s": 5.02,
+     "p50_ms": 2.74,
+     "p95_ms": 3.061,
+     "p99_ms": 3.352
+    },
+    "delete": {
+     "ops": 300,
+     "ops_per_s": 5.0,
+     "p50_ms": 0.863,
+     "p95_ms": 1.224,
+     "p99_ms": 1.868
+    },
+    "compile": {
+     "ops": 241,
+     "ops_per_s": 4.02,
+     "p50_ms": 14.205,
+     "p95_ms": 14.698,
+     "p99_ms": 18.296
+    }
+   },
+   "watcher_cpu_ms": 130.0,
+   "watcher_pss_peak_mb": 1.82,
+   "watcher_rss_peak_mb": 1.83,
+   "lost_events": 0,
+   "quick_scans": [
+    {
+     "ok": true,
+     "wall_ms": 512.35,
+     "total_bytes": 3100672,
+     "quick": true
+    },
+    {
+     "ok": true,
+     "wall_ms": 509.42,
+     "total_bytes": 5857280,
+     "quick": true
+    },
+    {
+     "ok": true,
+     "wall_ms": 529.39,
+     "total_bytes": 7503872,
+     "quick": true
+    },
+    {
+     "ok": true,
+     "wall_ms": 508.08,
+     "total_bytes": 8515584,
+     "quick": true
+    },
+    {
+     "ok": true,
+     "wall_ms": 512.33,
+     "total_bytes": 9543680,
+     "quick": true
+    }
+   ],
+   "quick_scan_median_ms": 512.3,
+   "quick_scan_p95_ms": 526.0,
+   "final_quick": {
+    "ok": true,
+    "wall_ms": 495.26,
+    "total_bytes": 6107136,
+    "quick": true
+   },
+   "final_full": {
+    "ok": true,
+    "wall_ms": 1253.86,
+    "total_bytes": 6107136,
+    "quick": false
+   },
+   "final_quick_equals_full": true
+  },
+  {
+   "mode": "watcher_incremental",
+   "duration_s": 60,
+   "workloads": {
+    "db_commit": {
+     "ops": 2401,
+     "ops_per_s": 40.02,
+     "p50_ms": 0.046,
+     "p95_ms": 0.094,
+     "p99_ms": 0.168
+    },
+    "log_write": {
+     "ops": 24001,
+     "ops_per_s": 400.02,
+     "p50_ms": 0.002,
+     "p95_ms": 0.014,
+     "p99_ms": 0.021
+    },
+    "unpack": {
+     "ops": 301,
+     "ops_per_s": 5.02,
+     "p50_ms": 2.754,
+     "p95_ms": 3.061,
+     "p99_ms": 3.348
+    },
+    "delete": {
+     "ops": 300,
+     "ops_per_s": 5.0,
+     "p50_ms": 0.884,
+     "p95_ms": 1.158,
+     "p99_ms": 1.333
+    },
+    "compile": {
+     "ops": 240,
+     "ops_per_s": 4.0,
+     "p50_ms": 14.08,
+     "p95_ms": 14.602,
+     "p99_ms": 18.07
+    }
+   },
+   "watcher_cpu_ms": 140.0,
+   "watcher_pss_peak_mb": 1.84,
+   "watcher_rss_peak_mb": 1.84,
+   "lost_events": 0,
+   "quick_scans": [
+    {
+     "ok": true,
+     "wall_ms": 703.47,
+     "total_bytes": 3104768,
+     "quick": true
+    },
+    {
+     "ok": true,
+     "wall_ms": 550.67,
+     "total_bytes": 5922816,
+     "quick": true
+    },
+    {
+     "ok": true,
+     "wall_ms": 529.42,
+     "total_bytes": 7528448,
+     "quick": true
+    },
+    {
+     "ok": true,
+     "wall_ms": 581.65,
+     "total_bytes": 8540160,
+     "quick": true
+    },
+    {
+     "ok": true,
+     "wall_ms": 528.13,
+     "total_bytes": 9572352,
+     "quick": true
+    }
+   ],
+   "quick_scan_median_ms": 550.7,
+   "quick_scan_p95_ms": 679.1,
+   "final_quick": {
+    "ok": true,
+    "wall_ms": 513.36,
+    "total_bytes": 6107136,
+    "quick": true
+   },
+   "final_full": {
+    "ok": true,
+    "wall_ms": 1199.42,
+    "total_bytes": 6107136,
+    "quick": false
+   },
+   "final_quick_equals_full": true
+  }
+ ]
+}
