@@ -48,6 +48,8 @@ struct Entry {
     status: Status,
     summary: Option<Value>,
     job: Option<AbortHandle>,
+    /// Paths removed since the last scan, `rule:<id>` for commands.
+    gone: Vec<String>,
 }
 
 struct Hub {
@@ -55,6 +57,7 @@ struct Hub {
     token: String,
     agents: Agents,
     list: Mutex<Vec<Entry>>,
+    looking: tokio::sync::Mutex<()>,
 }
 type App = Arc<Hub>;
 
@@ -112,6 +115,8 @@ struct ScanFile {
     time: u64,
     ms: u64,
     files: u64,
+    #[serde(default)]
+    quick: bool,
     disks: Vec<DiskSum>,
     groups: Vec<smart::Group>,
 }
@@ -137,7 +142,7 @@ fn summarize(raw: &str) -> Option<(Value, Value)> {
     }
     let sizes = json!(smart::sizes(&s.groups));
     let summary = json!({
-        "host": s.host, "os": s.os, "root": s.root, "time": s.time, "ms": s.ms, "files": s.files,
+        "host": s.host, "os": s.os, "root": s.root, "time": s.time, "ms": s.ms, "files": s.files, "quick": s.quick,
         "disks": s.disks, "safe": safe, "review": review, "cats": cats,
     });
     Some((summary, sizes))
@@ -195,9 +200,9 @@ impl Hub {
         });
     }
 
-    async fn scan(&self, s: &Server) -> Result<(), String> {
+    async fn scan(&self, s: &Server, full: bool) -> Result<(), String> {
         let mut result = String::new();
-        remote::run(s, &self.cfg.data, &self.agents, "scan", "", |l| {
+        remote::run(s, &self.cfg.data, &self.agents, if full { "scan full" } else { "scan" }, "", |l| {
             if l.starts_with("{\"t\":\"progress\"") || l.contains("\"t\":\"progress\"") && l.len() < 400 {
                 self.progress(&s.id, &l)
             } else {
@@ -211,7 +216,7 @@ impl Hub {
         let total: u64 = summary["disks"].as_array().into_iter().flatten().filter_map(|d| d["total"].as_u64()).sum();
         let find = json!({"t": "scan", "time": now(), "used": used, "total": total, "files": summary["files"], "ms": summary["ms"], "groups": groups});
         self.log(&s.id, &find);
-        self.with(&s.id, |e| e.summary = Some(summary));
+        self.with(&s.id, |e| (e.summary, e.gone) = (Some(summary), vec![]));
         Ok(())
     }
 
@@ -223,6 +228,10 @@ impl Hub {
             match v["t"].as_str() {
                 Some("item") => {
                     freed += v["freed"].as_u64().unwrap_or(0);
+                    if v["error"].is_null() {
+                        let key = smart::keep_key(v["rule"].as_str().unwrap_or(""), v["path"].as_str().unwrap_or(""));
+                        self.with(&s.id, |e| e.gone.push(key));
+                    }
                     done.push(json!({"rule": v["rule"], "path": v["path"], "freed": v["freed"], "error": v["error"]}));
                 }
                 Some("progress") => self.progress(&s.id, &l),
@@ -235,10 +244,14 @@ impl Hub {
         r
     }
 
-    fn start(self: &App, id: &str, items: Option<Value>) -> Result<(), Fail> {
+    fn start(self: &App, id: &str, items: Option<Value>, full: bool) -> Result<(), Fail> {
         let hub = self.clone();
         let mut list = self.list.lock().unwrap();
         let e = list.iter_mut().find(|e| e.server.id == id).ok_or(Fail(StatusCode::NOT_FOUND, "unknown server".into()))?;
+        // A cleanup does not wait for a scan. A new scan follows it anyway.
+        if e.status.phase == "scan" && items.is_some() && let Some(j) = e.job.take() {
+            j.abort();
+        }
         if e.job.is_some() {
             return Err(Fail(StatusCode::CONFLICT, "This server is already busy.".into()));
         }
@@ -250,7 +263,7 @@ impl Hub {
                 r = hub.clean(&s, &items).await;
                 hub.with(&s.id, |e| e.status = Status { phase: "scan", note: "Connecting".into(), ..Default::default() });
             }
-            let scan = hub.scan(&s).await;
+            let scan = hub.scan(&s, full).await;
             r = r.and(scan);
             hub.with(&s.id, |e| {
                 e.status = Status { phase: "idle", error: r.err(), ..Default::default() };
@@ -343,7 +356,7 @@ async fn state(State(hub): State<App>) -> Json<Value> {
             json!({
                 "id": s.id, "name": s.name, "host": s.host, "user": s.user, "port": s.port, "auth": s.auth,
                 "has_secret": !s.secret.is_empty(), "has_sudo_password": !s.sudo_password.is_empty(),
-                "status": e.status, "summary": e.summary,
+                "status": e.status, "summary": e.summary, "gone": e.gone,
             })
         })
         .collect();
@@ -410,9 +423,24 @@ async fn delete_server(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> 
     Ok(Json(json!({})))
 }
 
-async fn scan(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<Json<Value>, Fail> {
-    hub.start(&id, None)?;
+async fn scan(State(hub): State<App>, UrlPath(id): UrlPath<String>, Json(v): Json<Value>) -> Result<Json<Value>, Fail> {
+    hub.start(&id, None, v["full"] == true)?;
     Ok(Json(json!({})))
+}
+
+/// A close look at one folder, read from the server when somebody opens it.
+async fn folder(State(hub): State<App>, UrlPath(id): UrlPath<String>, Json(v): Json<Value>) -> Result<Response, Fail> {
+    let s = hub.with(&id, |e| e.server.clone()).ok_or(Fail(StatusCode::NOT_FOUND, "unknown server".into()))?;
+    // One at a time: tapping fast through folders must not pile up work on a server.
+    let _turn = hub.looking.lock().await;
+    let mut found = String::new();
+    let ask = json!({"path": v["path"]}).to_string();
+    let read = remote::run(&s, &hub.cfg.data, &hub.agents, "folder", &ask, |l| found = l);
+    tokio::time::timeout(Duration::from_secs(100), read).await.map_err(|_| bad("This folder takes too long to read."))?.map_err(bad)?;
+    if found.is_empty() {
+        return Err(bad("The server sent no answer."));
+    }
+    Ok(([(header::CONTENT_TYPE, "application/json")], found).into_response())
 }
 
 async fn clean(State(hub): State<App>, UrlPath(id): UrlPath<String>, Json(v): Json<Value>) -> Result<Json<Value>, Fail> {
@@ -424,7 +452,7 @@ async fn clean(State(hub): State<App>, UrlPath(id): UrlPath<String>, Json(v): Js
     if let Some(i) = v["items"].as_array().into_iter().flatten().find(|i| smart::is_kept(&kept, &text(i, "rule"), &text(i, "path"))) {
         return Err(bad(format!("You marked this as always keep: {}", smart::keep_key(&text(i, "rule"), &text(i, "path")))));
     }
-    hub.start(&id, Some(v["items"].clone()))?;
+    hub.start(&id, Some(v["items"].clone()), false)?;
     Ok(Json(json!({})))
 }
 
@@ -500,17 +528,48 @@ async fn discover() -> Json<Value> {
             }
         }
     }
-    let home = std::env::var("HOME").unwrap_or_default();
-    let cfg = std::fs::read_to_string(format!("{home}/.ssh/config")).unwrap_or_default();
-    for l in cfg.lines() {
-        let mut w = l.split_whitespace();
-        if w.next().is_some_and(|k| k.eq_ignore_ascii_case("host")) {
-            for h in w.filter(|h| !h.contains(['*', '?', '!']) && !h.contains("github") && !h.contains("gitlab")) {
-                found.push(json!({"from": "SSH config", "name": h, "host": h, "online": true}));
+    let ssh = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".ssh");
+    let mut hosts = Vec::new();
+    ssh_hosts(&ssh, &ssh.join("config"), 0, &mut hosts);
+    hosts.retain(|h| h["as"] != "git");
+    hosts.append(&mut found);
+    Json(json!(hosts))
+}
+
+/// Host names in an SSH config and the files it includes. ssh itself reads the rest, such as user and key.
+fn ssh_hosts(ssh: &Path, file: &Path, depth: u8, out: &mut Vec<Value>) {
+    let mut open: Vec<usize> = vec![];
+    for l in std::fs::read_to_string(file).unwrap_or_default().lines() {
+        let l = l.trim().split(" #").next().unwrap_or("").replacen('=', " ", 1);
+        let mut w = l.split_whitespace().map(|w| w.trim_matches('"'));
+        match w.next().unwrap_or("").to_ascii_lowercase().as_str() {
+            "host" => {
+                open.clear();
+                for h in w.filter(|h| !h.contains(['*', '?', '!']) && !h.contains("github") && !h.contains("gitlab")) {
+                    if !out.iter().any(|v| v["host"] == h) {
+                        open.push(out.len());
+                        out.push(json!({"from": "SSH config", "name": h, "host": h, "online": true}));
+                    }
+                }
             }
+            "match" => open.clear(),
+            k @ ("hostname" | "user") => {
+                let v = w.next().unwrap_or("");
+                open.iter().for_each(|i| out[*i][if k == "user" { "as" } else { "at" }] = json!(v));
+            }
+            "include" if depth < 4 => {
+                for p in w {
+                    let p = p.strip_prefix("~/.ssh/").map_or_else(|| ssh.join(p), |r| ssh.join(r));
+                    let (dir, name) = (p.parent().unwrap_or(ssh), p.file_name().unwrap_or_default().to_string_lossy());
+                    let mut files: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+                        .filter(|e| crate::rules::glob(&name, &e.file_name().to_string_lossy())).map(|e| e.path()).collect();
+                    files.sort();
+                    files.iter().for_each(|f| ssh_hosts(ssh, f, depth + 1, out));
+                }
+            }
+            _ => {}
         }
     }
-    Json(json!(found))
 }
 
 fn asset(kind: &'static str, body: &'static str) -> impl IntoResponse {
@@ -526,7 +585,7 @@ fn load(cfg: Config) -> Result<App, Error> {
         Ok(b) => serde_json::from_slice(&b)?,
         Err(_) => vec![Server { id: random_hex()?, name: crate::system::hostname(), auth: Auth::Local, ..Default::default() }],
     };
-    let hub = Hub { agents: Agents::new(&cfg.data), cfg, token, list: Mutex::default() };
+    let hub = Hub { agents: Agents::new(&cfg.data), cfg, token, list: Mutex::default(), looking: Default::default() };
     let list: Vec<Entry> = servers
         .into_iter()
         .map(|server| Entry {
@@ -534,6 +593,7 @@ fn load(cfg: Config) -> Result<App, Error> {
             server,
             status: Status { phase: "idle", ..Default::default() },
             job: None,
+            gone: vec![],
         })
         .collect();
     hub.save_servers(&list)?;
@@ -569,6 +629,7 @@ pub fn serve(cfg: Config, ready: Option<std::sync::mpsc::Sender<std::net::Socket
             .route("/api/servers", post(put_server))
             .route("/api/servers/{id}", axum::routing::delete(delete_server))
             .route("/api/servers/{id}/scan", get(result).post(scan))
+            .route("/api/servers/{id}/folder", post(folder))
             .route("/api/servers/{id}/clean", post(clean))
             .route("/api/servers/{id}/cancel", post(cancel))
             .route("/api/servers/{id}/history", get(history))
@@ -598,6 +659,21 @@ mod tests {
         assert_eq!(s["cats"]["ai"], 5);
         assert_eq!(sizes, json!({"a": 10, "b": 7}));
         assert!(summarize("{").is_none());
+    }
+
+    #[test]
+    fn reads_hosts_from_ssh_config_and_its_includes() {
+        let d = std::env::temp_dir().join(format!("diskbroom-ssh-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("conf.d")).unwrap();
+        std::fs::write(d.join("config"), "Include conf.d/*.conf\nHost web db # x\n  HostName=10.0.0.1\n User root\nHost *\n User nobody\nHost web\n").unwrap();
+        std::fs::write(d.join("conf.d/a.conf"), "host \"lab\"\n").unwrap();
+        std::fs::write(d.join("conf.d/a.bak"), "Host old\n").unwrap();
+        let mut out = vec![];
+        ssh_hosts(&d, &d.join("config"), 0, &mut out);
+        std::fs::remove_dir_all(&d).unwrap();
+        let names: Vec<_> = out.iter().map(|v| v["host"].as_str().unwrap()).collect();
+        assert_eq!(names, ["lab", "web", "db"]);
+        assert_eq!((&out[1]["at"], &out[1]["as"], &out[0]["as"]), (&json!("10.0.0.1"), &json!("root"), &Value::Null));
     }
 
     #[test]

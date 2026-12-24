@@ -1,6 +1,7 @@
 //! Suggestions that fit one server: how full it is, which tools are in use there, and what its owner cleaned or
 //! skipped before. Plain rules with a reason for each point, so every suggestion can explain itself.
 
+use crate::rules;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -8,14 +9,34 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 const DAY: u64 = 86400;
 const MIN_PICK: u64 = 10 << 20;
 const MAX_PICKS: usize = 60;
+const LARGE: u64 = 500 << 20;
+/// Limits for things no rule knows.
+const MIN_UNKNOWN: u64 = 50 << 20;
+const MAX_UNKNOWN: usize = 25;
 /// Points below the limit at which something is still worth showing, but not selected.
 const MAYBE: i32 = 25;
 
 #[derive(Deserialize)]
 pub struct Scan {
     pub time: u64,
+    /// True when the times also count opening a file, not only changing it.
+    #[serde(default)]
+    pub tracks_use: bool,
     pub disks: Vec<Disk>,
     pub groups: Vec<Group>,
+    #[serde(default)]
+    trees: Vec<Node>,
+}
+/// A folder or large file, as the scan writes it.
+#[derive(Deserialize)]
+struct Node {
+    n: String,
+    s: u64,
+    #[serde(default)]
+    m: i64,
+    #[serde(default)]
+    u: i64,
+    c: Option<Vec<Node>>,
 }
 #[derive(Deserialize)]
 pub struct Disk {
@@ -42,6 +63,9 @@ pub struct Item {
     pub older: Option<[u64; 3]>,
     pub blocked: Option<String>,
     pub note: Option<String>,
+    /// Something read every file here, so `last` is the last change.
+    #[serde(default)]
+    pub swept: bool,
 }
 
 #[derive(Serialize, Debug)]
@@ -104,7 +128,19 @@ const TOOLS: &[(&str, &str)] = &[
     ("/.gemini", "Gemini CLI"),
     ("/.hermes", "Hermes"),
     ("/.openclaw", "OpenClaw"),
+    ("/.t3/", "T3 Code"),
+    ("/t3code", "T3 Code"),
     ("/.copilot", "Copilot"),
+    ("/.qwen", "Qwen Code"),
+    ("/.kimi", "Kimi"),
+    ("/.grok", "Grok"),
+    ("/.kiro", "Kiro"),
+    ("/.factory", "Factory Droid"),
+    ("/.openhands", "OpenHands"),
+    ("roo-cline", "Roo Code"),
+    ("kilo-code", "Kilo Code"),
+    ("claude-dev", "Cline"),
+    ("/.cline", "Cline"),
     ("/goose", "Goose"),
     ("vscode", "VS Code"),
     ("huggingface", "Hugging Face"),
@@ -220,17 +256,57 @@ fn ago(days: u64) -> String {
 }
 
 /// What can go from `item`, and the age limit that fits this server.
-fn worth(item: &Item, safe: bool, urgent: bool) -> (u64, u64) {
+fn worth(item: &Item, rule: &str, safe: bool, urgent: bool) -> (u64, u64) {
     match item.older {
         _ if item.blocked.is_some() => (0, 0),
         None => (item.size, 0),
         // Chats cannot come back, so they stay longer than logs.
-        Some(o) => match (safe, urgent) {
-            (true, true) => (o[0], 7),
-            (true, false) | (false, true) => (o[1], 30),
-            (false, false) => (o[2], 90),
+        Some(o) => match urgent {
+            true if safe => (o[0], 7),
+            false if rule == "ai-sessions" => (o[2], 90),
+            _ => (o[1], 30),
         },
     }
+}
+
+/// Big things no rule knows that nobody opened for a while, the topmost folder of each.
+fn unknown(scan: &Scan, keep: &[String]) -> Vec<Pick> {
+    // Without access times a folder that is only read looks unused, so it gets more time.
+    let (min_days, word) = if scan.tracks_use { (30, "used") } else { (90, "changed") };
+    let homes: Vec<String> = scan
+        .trees
+        .iter()
+        .flat_map(|t| t.c.iter().flatten().filter(|k| t.n == "/" && k.n == "home").flat_map(|k| k.c.iter().flatten()))
+        .map(|u| format!("/home/{}", u.n))
+        .chain(["/root".into()])
+        .collect();
+    let known: HashSet<&str> = scan.groups.iter().flat_map(|g| g.items.iter().map(|i| i.path.as_str())).collect();
+    let mut out = vec![];
+    let mut todo: Vec<(&Node, String)> =
+        scan.trees.iter().flat_map(|t| t.c.iter().flatten().map(|k| (k, format!("{}/{}", t.n.trim_end_matches('/'), k.n)))).collect();
+    while let Some((node, path)) = todo.pop() {
+        if node.s < MIN_UNKNOWN || known.contains(path.as_str()) || node.n == ".git" || path.starts_with("/swap") {
+            continue;
+        }
+        let (last, min_days, word) = if node.u > 0 { (node.u, min_days, word) } else { (node.m, 90, "changed") };
+        let days = scan.time.saturating_sub(last.max(0) as u64) / DAY;
+        let system = ["/var/lib/", "/var/cache/", "/var/log/"].iter().any(|p| path.starts_with(p));
+        let free = !system && rules::protected(std::path::Path::new(&path), &homes).is_none();
+        if free && last > 0 && days >= min_days && !is_kept(keep, "custom", &path) {
+            let mut reasons = vec![format!("last {word} {}", ago(days))];
+            if rules::program(&path) {
+                reasons.push("may belong to an installed app".into());
+            }
+            let title = if node.c.is_some() { "Unused folder" } else { "Unused file" };
+            let (size, score) = (node.s, 25 + (days / 3).min(30) as i32);
+            out.push(Pick { rule: "custom".into(), cat: "custom".into(), title: title.into(), safe: false, path, days: 0, size, score, on: false, reasons });
+            continue;
+        }
+        todo.extend(node.c.iter().flatten().map(|k| (k, format!("{path}/{}", k.n))));
+    }
+    out.sort_by_key(|p| std::cmp::Reverse(p.size));
+    out.truncate(MAX_UNKNOWN);
+    out
 }
 
 pub fn plan(scan: &Scan, history: &[Value], keep: Vec<String>) -> Plan {
@@ -255,6 +331,7 @@ pub fn plan(scan: &Scan, history: &[Value], keep: Vec<String>) -> Plan {
             }
         }
     }
+    let used_word = if scan.tracks_use { "used" } else { "changed" };
     let idle = |last: i64| now.saturating_sub(last.max(0) as u64) / DAY;
 
     let (habits, cleanups) = habits(history);
@@ -262,23 +339,25 @@ pub fn plan(scan: &Scan, history: &[Value], keep: Vec<String>) -> Plan {
     for g in &scan.groups {
         let habit = habits.get(&g.id);
         for i in &g.items {
-            let (size, days) = worth(i, g.safe, urgent);
+            let (size, days) = worth(i, &g.id, g.safe, urgent);
             if size < MIN_PICK || is_kept(&keep, &g.id, &i.path) {
                 continue;
             }
             let mut score = if g.safe { 60 } else { 25 };
             let mut reasons: Vec<String> = vec![];
+            let used_word = if i.swept { "changed" } else { used_word };
             if days > 0 {
                 score += 20;
-                reasons.push(format!("only files untouched for {days} days"));
+                let when = if i.last > 0 { format!("folder {used_word} {}, ", ago(idle(i.last))) } else { String::new() };
+                reasons.push(format!("{when}only files untouched for {days} days go"));
             } else if i.last > 0 {
                 let d = idle(i.last);
                 score += (d / 3).min(30) as i32;
                 if d < 2 {
                     score -= 15;
-                    reasons.push(format!("used {}", ago(d)));
+                    reasons.push(format!("{used_word} {}", ago(d)));
                 } else if d >= 7 {
-                    reasons.push(format!("last used {}", ago(d)));
+                    reasons.push(format!("last {used_word} {}", ago(d)));
                 }
             }
             if let Some(name) = tool(&g.id, &i.path)
@@ -292,6 +371,9 @@ pub fn plan(scan: &Scan, history: &[Value], keep: Vec<String>) -> Plan {
                     score -= 5;
                     reasons.push(format!("{name} is in daily use here"));
                 }
+            }
+            if g.id == "sys-apps" {
+                score += 10;
             }
             if urgent && size >= 1 << 30 {
                 score += 10;
@@ -315,7 +397,9 @@ pub fn plan(scan: &Scan, history: &[Value], keep: Vec<String>) -> Plan {
             if reasons.is_empty() {
                 reasons.push(if g.safe { "comes back by itself or has no further use" } else { "no sign of recent use" }.into());
             }
-            if score >= limit - MAYBE {
+            // Large things are worth a look even when they are in use. They do not get selected for that.
+            let look = if size >= LARGE { 20 } else { 0 };
+            if score + look >= limit - MAYBE {
                 picks.push(Pick {
                     rule: g.id.clone(),
                     cat: g.cat.clone(),
@@ -326,7 +410,8 @@ pub fn plan(scan: &Scan, history: &[Value], keep: Vec<String>) -> Plan {
                     size,
                     score,
                     // Things that may not come back are only selected once the owner has cleaned that kind before.
-                    on: score >= limit && (g.safe || habit.is_some_and(|h| h.cleaned > 0)),
+                    // Each app is its own choice.
+                    on: score >= limit && (g.safe || g.id != "sys-apps" && habit.is_some_and(|h| h.cleaned > 0)),
                     reasons,
                 });
             }
@@ -335,6 +420,7 @@ pub fn plan(scan: &Scan, history: &[Value], keep: Vec<String>) -> Plan {
     // Something inside a folder that goes as a whole must not count twice.
     let whole: HashSet<String> = picks.iter().filter(|p| p.on && p.days == 0 && !p.path.is_empty()).map(|p| p.path.clone()).collect();
     picks.retain(|p| !p.path.match_indices('/').any(|(i, _)| i > 0 && whole.contains(&p.path[..i])));
+    picks.extend(unknown(scan, &keep));
     picks.sort_by_key(|p| (!p.on, std::cmp::Reverse(p.size)));
     picks.truncate(MAX_PICKS);
 
@@ -443,6 +529,28 @@ mod tests {
         assert!(score(&taught, "dev-caches") < score(&fresh, "dev-caches"));
         assert_eq!(taught.cleanups, 3);
         assert_eq!((on(&fresh), on(&taught)), (vec!["/home/u/.cache/uv"], vec!["/home/u/.cache/uv", "/home/u/old/node_modules"]));
+    }
+
+    #[test]
+    fn finds_big_unused_things_without_a_rule() {
+        let at = |days: u64| NOW - days * DAY;
+        let dir = |n: &str, days: u64, c: Value| json!({"n": n, "s": GB, "m": at(95), "u": at(days), "c": c});
+        let mut s = scan(40);
+        s.tracks_use = true;
+        s.trees = serde_json::from_value(json!([dir("/", 0, json!([
+            dir("usr", 98, json!([dir("lib", 98, json!([]))])),
+            dir("var", 0, json!([dir("lib", 0, json!([dir("mysql-old", 98, json!([]))]))])),
+            dir("srv", 0, json!([dir("dump", 45, json!([dir("inner", 60, json!([]))]))])),
+            dir("home", 0, json!([dir("u", 50, json!([
+                dir("old", 50, json!([dir("node_modules", 95, json!([]))])), dir(".ssh", 90, json!([])), dir("fresh", 3, json!([])),
+                {"n": "movie.mkv", "s": GB, "m": at(90), "u": at(80)}, dir(".tool", 90, json!([])),
+            ]))])),
+        ]))])).unwrap();
+        let p = plan(&s, &[], vec!["/home/u/.tool".into()]);
+        let mut found: Vec<&str> = p.picks.iter().filter(|p| p.rule == "custom").map(|p| p.path.as_str()).collect();
+        found.sort();
+        assert_eq!(found, ["/home/u/movie.mkv", "/home/u/old", "/srv/dump"]);
+        assert!(p.picks.iter().all(|p| p.rule != "custom" || !p.on));
     }
 
     #[test]

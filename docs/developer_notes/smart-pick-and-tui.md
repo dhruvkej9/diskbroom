@@ -26,6 +26,8 @@ flowchart LR
 | Its tool is idle for over 30 days | +10 |
 | Its tool is in daily use, the item is not | -5 |
 | Disk above 85% and item above 1 GB | +10 |
+| Downloaded app or installer | +10 |
+| Item above 500 MB | +20 for being listed, not for being selected |
 | Cleaned before | +8 each, at most 24 |
 | Left out of 2 or more cleanups | -10 each, at most -30 |
 | Refilled to 70% within a week | -15 |
@@ -33,7 +35,8 @@ flowchart LR
 An item is selected at 60 points on a calm disk, 50 from 70% full and 40 above 85%. Items up to 25 points below are listed without being selected.
 
 - A **Check first** item is only preselected after its owner cleaned that kind before, whatever its score.
-- The age limit adapts too: logs 30 days (7 when the disk is almost full), chats 90 days (30 when almost full).
+- The age limit adapts too: logs 30 days (7 when the disk is almost full), chats 90 days (30 when almost full), other working files 30 days.
+- `unknown` adds what no rule knows: the topmost folders and files above 50 MB that nobody opened for 30 days. They are never preselected. System paths and homes are left out through `rules::protected`.
 - The forecast is a straight line through the scans since the last cleanup. It needs three scans over at least one day.
 - "Always keep" is checked by the hub when a cleanup starts, in both directions: a kept path protects its content and its parents.
 
@@ -52,6 +55,9 @@ sequenceDiagram
 ```
 
 - One thread draws. Keys, state and answers arrive over one channel, so an idle screen uses no CPU.
+- Every clickable place is saved while drawing, with the key it stands for. A click sends that key, so mouse and keyboard share one path.
+- A mouse move only redraws when it reaches another item.
+- A test sends 4,000 random keys, clicks and window sizes.
 - State is asked for every second while a job runs and every 10 seconds otherwise.
 - Colors come from the 256-color palette, which works over SSH where true color is seldom announced.
 - With its own hub, leaving during a job asks first, because the job would end.

@@ -1,6 +1,6 @@
 //! The terminal screen. It talks to the same local API as the web page, so both always show the same thing.
 
-use crate::{hub, smart};
+use crate::{hub, rules, smart};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::crossterm::execute;
 use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
@@ -11,7 +11,7 @@ use ratatui::widgets::{Axis, Block, BorderType, Chart, Clear, Dataset, GraphType
 use ratatui::Frame;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Error, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -193,6 +193,8 @@ struct Scan {
     #[serde(default)]
     wsl: bool,
     root: bool,
+    #[serde(default)]
+    tracks_use: bool,
     groups: Vec<smart::Group>,
     kinds: Vec<Kind>,
     ages: AgeSum,
@@ -222,7 +224,11 @@ struct Tree {
     #[serde(default)]
     m: i64,
     #[serde(default)]
+    u: i64,
+    #[serde(default)]
     a: usize,
+    #[serde(default)]
+    f: u64,
     c: Option<Vec<Tree>>,
 }
 
@@ -238,6 +244,9 @@ enum Msg {
     State(Result<Value, String>),
     Loaded(Result<Box<Loaded>, String>),
     Plan(Value),
+    /// A close look at one folder.
+    Look(String, Result<Vec<Tree>, String>),
+    Hosts(Vec<Value>),
     Done(Result<String, String>),
 }
 
@@ -288,6 +297,8 @@ struct Form {
     at: usize,
     auth: usize,
     text: [String; 7],
+    /// Servers from the SSH config and Tailscale that are not added yet.
+    hosts: Vec<Value>,
 }
 const FIELDS: [&str; 7] = ["Name", "Host", "User", "Port", "Key file", "Password", "Sudo password"];
 const AUTHS: [(&str, &str); 4] = [
@@ -297,6 +308,19 @@ const AUTHS: [(&str, &str); 4] = [
     ("local", "This machine"),
 ];
 impl Form {
+    /// Rows the cursor can stand on: the login type, the text fields, the known servers.
+    fn len(&self) -> usize {
+        1 + self.fields().len() + self.hosts.len()
+    }
+    /// Fills the form when the cursor is on a known server.
+    fn take_host(&mut self) -> bool {
+        let Some(h) = self.at.checked_sub(1 + self.fields().len()).and_then(|i| self.hosts.get(i)) else { return false };
+        for (i, k) in [(0, "name"), (1, "host")] {
+            self.text[i] = h[k].as_str().unwrap_or("").into();
+        }
+        (self.auth, self.at) = (0, 1);
+        true
+    }
     /// Indexes into FIELDS that matter for the chosen login.
     fn fields(&self) -> Vec<usize> {
         match self.auth {
@@ -323,7 +347,7 @@ impl Form {
 enum Popup {
     Help,
     Confirm,
-    Add(Form),
+    Add(Box<Form>),
     Leave,
 }
 
@@ -350,7 +374,28 @@ struct App {
     list_area: Rect,
     tab_areas: Vec<Rect>,
     server_areas: Vec<Rect>,
+    /// Places that act like a key when clicked.
+    buttons: Vec<(Rect, KeyEvent)>,
+    /// Rows of the form, and the frame of the open popup.
+    form_areas: Vec<(Rect, usize)>,
+    popup_area: Rect,
+    crumbs: Vec<(Rect, usize)>,
+    mouse: Position,
+    drag: Option<Drag>,
+    /// Text that rows must contain, and whether it is being typed.
+    filter: String,
+    typing: bool,
+    by_count: bool,
+    looks: HashMap<String, Vec<Tree>>,
+    looking: Option<String>,
     quit: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Drag {
+    Scrollbar,
+    /// Every row passed gets this mark.
+    Mark(bool),
 }
 
 fn join(path: &str, name: &str) -> String {
@@ -388,6 +433,17 @@ impl App {
             list_area: Rect::default(),
             tab_areas: vec![],
             server_areas: vec![],
+            buttons: vec![],
+            form_areas: vec![],
+            popup_area: Rect::default(),
+            crumbs: vec![],
+            mouse: Position::default(),
+            drag: None,
+            filter: String::new(),
+            typing: false,
+            by_count: false,
+            looks: HashMap::new(),
+            looking: None,
             quit: false,
         }
     }
@@ -428,6 +484,7 @@ impl App {
             (self.loaded, self.at, self.cursor, self.offset) = (None, vec![], [0; 6], 0);
             self.basket.clear();
             self.open.clear();
+            self.filter.clear();
         }
         let key = (id, time);
         if time == 0 || self.loaded.as_ref().is_some_and(|l| l.key == key) || self.loading.as_ref() == Some(&key) {
@@ -450,7 +507,33 @@ impl App {
         match m {
             Msg::Input(Event::Key(k)) if k.kind != KeyEventKind::Release => self.key(k),
             Msg::Input(Event::Mouse(m)) => self.mouse(m),
+            Msg::Input(Event::Paste(t)) => t.chars().filter(|c| !c.is_control()).for_each(|c| {
+                if self.typing || matches!(self.popup, Some(Popup::Add(_))) {
+                    self.key(KeyEvent::from(KeyCode::Char(c)));
+                }
+            }),
             Msg::Input(_) => {}
+            Msg::Look(path, r) => {
+                if self.looking.as_ref() == Some(&path) {
+                    self.looking = None;
+                }
+                match r {
+                    Ok(kids) => {
+                        self.looks.insert(path, kids);
+                    }
+                    Err(e) => {
+                        self.looks.insert(path, vec![]);
+                        self.say(e, false);
+                    }
+                }
+                self.look();
+            }
+            Msg::Hosts(all) => {
+                let known: Vec<String> = self.servers().iter().filter_map(|s| Some(s["host"].as_str()?.to_string())).collect();
+                if let Some(Popup::Add(f)) = &mut self.popup {
+                    f.hosts = all.into_iter().filter(|h| !known.iter().any(|k| h["host"] == k.as_str())).take(12).collect();
+                }
+            }
             Msg::State(Ok(v)) => {
                 let id = self.id();
                 self.state = v;
@@ -465,9 +548,10 @@ impl App {
                 self.loading = None;
                 match r {
                     Ok(l) if l.key.0 == self.id() => {
-                        self.basket.clear();
-                        self.loaded = Some(l);
-                        self.pick_smart();
+                        // A new scan of the same server keeps what was selected by hand.
+                        let again = self.loaded.replace(l).is_some();
+                        self.looks.clear();
+                        if again { self.refresh_basket() } else { self.pick_smart() }
                     }
                     Ok(_) => self.load(),
                     Err(e) => self.say(e, false),
@@ -505,7 +589,7 @@ impl App {
             };
             (pick, p)
         };
-        l.plan["picks"].as_array().into_iter().flatten().map(one).collect()
+        l.plan["picks"].as_array().into_iter().flatten().map(one).filter(|(p, _)| !self.gone(&p.rule, &p.path)).collect()
     }
     /// Starts with the smart selection in the basket.
     fn pick_smart(&mut self) {
@@ -513,9 +597,27 @@ impl App {
         self.basket.extend(on.into_iter().map(|p| ((p.rule.clone(), p.path.clone()), p)));
     }
 
+    /// Drops what a new scan no longer offers and updates the sizes of the rest.
+    fn refresh_basket(&mut self) {
+        let old = std::mem::take(&mut self.basket);
+        let l = self.loaded.as_ref().unwrap();
+        let mut now: BTreeMap<_, _> = l.scan.groups.iter().flat_map(|g| g.items.iter().filter_map(|i| self.item_pick(g, i)))
+            .map(|p| ((p.rule.clone(), p.path.clone()), p)).collect();
+        now.extend(self.smart_picks().into_iter().map(|(p, _)| ((p.rule.clone(), p.path.clone()), p)));
+        self.basket = old.into_iter().filter_map(|(k, p)| if k.0 == "custom" { Some((k, p)) } else { now.remove(&k).map(|p| (k, p)) }).collect();
+    }
+
+    /// Cleaned since the last scan.
+    fn gone(&self, rule: &str, path: &str) -> bool {
+        let list = self.current()["gone"].as_array();
+        list.into_iter().flatten().filter_map(Value::as_str).any(|g| {
+            if path.is_empty() { g.strip_prefix("rule:") == Some(rule) } else { path.strip_prefix(g).is_some_and(|r| r.is_empty() || r.starts_with('/')) }
+        })
+    }
+
     fn item_pick(&self, g: &smart::Group, i: &smart::Item) -> Option<Pick> {
         let (size, days) = i.older.map_or((i.size, 0), |o| (o[self.days], DAYS[self.days]));
-        (i.blocked.is_none() && size > 0 && !smart::is_kept(&self.keep(), &g.id, &i.path)).then(|| Pick {
+        (i.blocked.is_none() && size > 0 && !self.gone(&g.id, &i.path) && !smart::is_kept(&self.keep(), &g.id, &i.path)).then(|| Pick {
             rule: g.id.clone(),
             path: i.path.clone(),
             title: g.title.clone(),
@@ -526,6 +628,20 @@ impl App {
     }
 
     fn build_rows(&self) -> Vec<Row> {
+        let mut rows = self.all_rows();
+        if !self.filter.is_empty() {
+            let want = self.filter.to_lowercase();
+            rows.retain(|r| r.name.to_lowercase().contains(&want));
+        }
+        rows
+    }
+
+    fn all_rows(&self) -> Vec<Row> {
+        let used = |t: i64, swept: bool| match (t, self.loaded.as_ref().is_some_and(|l| l.scan.tracks_use) && !swept) {
+            (..=0, _) => String::new(),
+            (t, true) => format!("used {}", ago(t as u64)),
+            (t, false) => format!("changed {}", ago(t as u64)),
+        };
         let Some(l) = &self.loaded else { return vec![] };
         let mut rows = vec![];
         match self.tab {
@@ -556,17 +672,17 @@ impl App {
                         share: total as f64 / top as f64,
                         ..Row::new(Act::Group(n), &g.title, total)
                     });
-                    if !open || single {
+                    if !(open || !self.filter.is_empty()) || single {
                         continue;
                     }
                     let mut items: Vec<&smart::Item> = g.items.iter().collect();
                     items.sort_by_key(|i| std::cmp::Reverse(self.item_pick(g, i).map_or(0, |p| p.size)));
-                    for i in items {
+                    for i in items.into_iter().filter(|i| !self.gone(&g.id, &i.path)) {
                         let pick = self.item_pick(g, i);
                         let note = match &i.blocked {
                             Some(b) => format!("kept: {b}"),
                             None if smart::is_kept(&self.keep(), &g.id, &i.path) => "you always keep this".into(),
-                            None => ago(i.last.max(0) as u64),
+                            None => used(i.last, i.swept),
                         };
                         let size = pick.as_ref().map_or(i.size, |p| p.size);
                         rows.push(Row { indent: 2, path: true, note, ..Row::new(pick.map_or(Act::None, Act::Pick), &i.path, size) });
@@ -578,23 +694,29 @@ impl App {
                 if !self.at.is_empty() {
                     rows.push(Row::new(Act::Up, "..", 0));
                 }
-                let top = kids.iter().map(|k| k.s).max().unwrap_or(1).max(1);
+                let weight = |k: &Tree| if self.by_count { k.f.max(1) } else { k.s };
+                let mut kids: Vec<&Tree> = kids.iter().collect();
+                kids.sort_by_key(|k| std::cmp::Reverse(weight(k)));
+                let top = kids.first().map_or(1, |k| weight(k)).max(1);
                 for k in kids {
                     let full = if path.is_empty() { k.n.clone() } else { join(&path, &k.n) };
+                    if self.gone("custom", &full) {
+                        continue;
+                    }
                     let act = if k.c.is_some() { Act::Dir(k.n.clone()) } else { Act::Pick(hand(&full, k.s)) };
                     rows.push(Row {
                         open: k.c.as_ref().map(|_| false),
                         dot: Some(AGES[k.a.min(4)].0),
-                        note: if k.m > 0 { ago(k.m as u64) } else { String::new() },
-                        share: k.s as f64 / top as f64,
+                        note: [if k.f > 0 { format!("{} files  ", count(k.f)) } else { String::new() }, used(if k.u > 0 { k.u } else { k.m }, k.u == 0)].concat(),
+                        share: weight(k) as f64 / top as f64,
                         ..Row::new(act, &k.n, k.s)
                     });
                 }
             }
             FILES => {
                 let top = l.scan.top.first().map_or(1, |f| f.size.max(1));
-                for f in &l.scan.top {
-                    rows.push(Row { path: true, note: ago(f.last.max(0) as u64), share: f.size as f64 / top as f64, ..Row::new(Act::Pick(hand(&f.path, f.size)), &f.path, f.size) });
+                for f in l.scan.top.iter().filter(|f| !self.gone("custom", &f.path)) {
+                    rows.push(Row { path: true, note: used(f.last, false), share: f.size as f64 / top as f64, ..Row::new(Act::Pick(hand(&f.path, f.size)), &f.path, f.size) });
                 }
             }
             HISTORY => {
@@ -624,11 +746,34 @@ impl App {
             (path, kids) = (l.scan.trees[0].n.clone(), l.scan.trees[0].c.as_deref()?);
         }
         for n in &self.at {
-            let t = kids.iter().find(|k| k.n == *n)?;
-            path = if path.is_empty() { t.n.clone() } else { join(&path, n) };
-            kids = t.c.as_deref()?;
+            path = if path.is_empty() { n.clone() } else { join(&path, n) };
+            let below = kids.iter().find(|k| k.n == *n).and_then(|t| t.c.as_deref());
+            kids = self.looks.get(&path).filter(|k| !k.is_empty()).map(Vec::as_slice).or(below)?;
         }
         Some((path, kids))
+    }
+
+    /// The scan keeps only larger things. This reads everything in the open folder.
+    fn look(&mut self) {
+        let Some((path, _)) = self.here().filter(|_| !self.at.is_empty()) else { return };
+        if path.is_empty() || self.looks.contains_key(&path) || self.looking.is_some() {
+            return;
+        }
+        #[derive(Deserialize)]
+        struct Found {
+            node: Option<Tree>,
+            error: Option<String>,
+        }
+        self.looking = Some(path.clone());
+        let id = self.id();
+        self.spawn(move |c| {
+            let run = || {
+                let raw = c.call(&format!("servers/{id}/folder"), Some(&json!({"path": path})))?;
+                let f: Found = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+                f.node.and_then(|n| n.c).ok_or(f.error.unwrap_or_default())
+            };
+            Msg::Look(path.clone(), run())
+        });
     }
 
     fn row_picks(&self, act: &Act) -> Vec<Pick> {
@@ -657,13 +802,16 @@ impl App {
         }
     }
     fn toggle(&mut self) {
-        let Some(row) = self.rows.get(self.cursor[self.tab]) else { return };
+        let on = self.rows.get(self.cursor[self.tab]).is_some_and(|r| self.marked(&r.act) != Some('■'));
+        self.mark(self.cursor[self.tab], on);
+    }
+    fn mark(&mut self, row: usize, on: bool) {
+        let Some(row) = self.rows.get(row) else { return };
         let picks = self.row_picks(&row.act);
         let kept = self.keep();
         if picks.iter().any(|p| p.rule == "custom" && smart::is_kept(&kept, "custom", &p.path)) {
             return self.say("You always keep something in there.", false);
         }
-        let on = self.marked(&row.act) != Some('■');
         for p in picks {
             let key = (p.rule.clone(), p.path.clone());
             if on { self.basket.insert(key, p) } else { self.basket.remove(&key) };
@@ -680,6 +828,8 @@ impl App {
             }
             Act::Dir(n) => {
                 self.at.push(n);
+                self.filter.clear();
+                self.look();
                 (self.cursor[FOLDERS], self.offset) = (1, 0);
             }
             Act::Up => self.up(),
@@ -688,6 +838,7 @@ impl App {
     }
     fn up(&mut self) {
         if let Some(from) = self.at.pop() {
+            self.filter.clear();
             let i = self.here().and_then(|(_, k)| k.iter().position(|k| k.n == from)).unwrap_or(0);
             self.cursor[FOLDERS] = i + usize::from(!self.at.is_empty());
         }
@@ -699,6 +850,7 @@ impl App {
     }
     fn set_tab(&mut self, t: usize) {
         (self.tab, self.offset) = (t % TABS.len(), 0);
+        (self.typing, self.filter) = (false, String::new());
     }
     fn set_server(&mut self, by: isize) {
         let n = self.servers().len().max(1) as isize;
@@ -714,7 +866,39 @@ impl App {
         if self.popup.is_some() {
             return self.popup_key(k);
         }
+        if self.typing {
+            match k.code {
+                KeyCode::Esc => (self.typing, self.filter) = (false, String::new()),
+                KeyCode::Enter => self.typing = false,
+                KeyCode::Backspace => _ = self.filter.pop(),
+                KeyCode::Down | KeyCode::Up => {
+                    self.typing = false;
+                    self.go(if k.code == KeyCode::Down { 1 } else { -1 });
+                }
+                KeyCode::Char(c) => self.filter.push(c),
+                _ => {}
+            }
+            return;
+        }
+        let (ctrl, shift) = (k.modifiers.contains(KeyModifiers::CONTROL), k.modifiers.contains(KeyModifiers::SHIFT));
+        let half = self.list_area.height as isize / 2;
         match k.code {
+            KeyCode::Char('d') if ctrl => self.go(half),
+            KeyCode::Char('u') if ctrl => self.go(-half),
+            // Everything in this list, or nothing when all of it is selected already.
+            KeyCode::Char('a') if ctrl => {
+                let marks: Vec<_> = self.rows.iter().map(|r| self.marked(&r.act)).collect();
+                let on = marks.iter().any(|m| m.is_some_and(|m| m != '■'));
+                marks.iter().enumerate().filter(|(_, m)| m.is_some()).for_each(|(i, _)| self.mark(i, on));
+            }
+            KeyCode::Down | KeyCode::Up if shift => {
+                self.mark(self.cursor[self.tab], true);
+                self.go(if k.code == KeyCode::Down { 1 } else { -1 });
+                self.mark(self.cursor[self.tab], true);
+            }
+            KeyCode::Char('/') => self.typing = true,
+            KeyCode::Esc if !self.filter.is_empty() => self.filter.clear(),
+            KeyCode::Char('o') if self.tab == FOLDERS => self.by_count = !self.by_count,
             KeyCode::Char('q') => {
                 // A cleanup runs inside the hub. Leaving would cut it off when the hub is ours.
                 if self.own_hub && self.servers().iter().any(|s| s["status"]["phase"].as_str().is_some_and(|p| p != "idle")) {
@@ -754,7 +938,10 @@ impl App {
             KeyCode::Char('x') | KeyCode::Esc => self.basket.clear(),
             KeyCode::Char('d') => self.next_age(),
             KeyCode::Char('p') => self.protect(),
-            KeyCode::Char('n') => self.popup = Some(Popup::Add(Form::default())),
+            KeyCode::Char('n') => {
+                self.popup = Some(Popup::Add(Box::default()));
+                self.spawn(|c| Msg::Hosts(c.get("discover").ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()));
+            }
             KeyCode::Char('s') if !self.current().is_null() => {
                 if self.busy() {
                     self.post(format!("servers/{}/cancel", self.id()), json!({}), "Stopped.");
@@ -762,12 +949,15 @@ impl App {
                     self.post(format!("servers/{}/scan", self.id()), json!({}), "Scan started.");
                 }
             }
+            KeyCode::Char('f') if !self.current().is_null() && !self.busy() => {
+                self.post(format!("servers/{}/scan", self.id()), json!({"full": true}), "Full scan started.");
+            }
             KeyCode::Char('S') => {
                 for s in self.servers().iter().filter(|s| s["status"]["phase"] == "idle") {
                     self.post(format!("servers/{}/scan", s["id"].as_str().unwrap_or("")), json!({}), "Scanning every server.");
                 }
             }
-            KeyCode::Char('c') if self.busy() => self.say("This server is busy.", false),
+            KeyCode::Char('c') if self.current()["status"]["phase"] == "clean" => self.say("A cleanup is already running.", false),
             KeyCode::Char('c') if self.basket.is_empty() => self.say("Nothing selected. Use space to select.", false),
             KeyCode::Char('c') => self.popup = Some(Popup::Confirm),
             _ => {}
@@ -827,14 +1017,16 @@ impl App {
                 // Row 0 is the login type, the text fields follow.
                 match k.code {
                     KeyCode::Esc => self.popup = None,
-                    KeyCode::Down | KeyCode::Tab => f.at = (f.at + 1) % (fields.len() + 1),
-                    KeyCode::Up | KeyCode::BackTab => f.at = (f.at + fields.len()) % (fields.len() + 1),
+                    KeyCode::Down | KeyCode::Tab => f.at = (f.at + 1) % f.len(),
+                    KeyCode::Up | KeyCode::BackTab => f.at = (f.at + f.len() - 1) % f.len(),
                     KeyCode::Left if f.at == 0 => f.auth = (f.auth + AUTHS.len() - 1) % AUTHS.len(),
                     KeyCode::Right | KeyCode::Char(' ') if f.at == 0 => f.auth = (f.auth + 1) % AUTHS.len(),
-                    KeyCode::Backspace if f.at > 0 => {
+                    KeyCode::Backspace if (1..=fields.len()).contains(&f.at) => {
                         f.text[fields[f.at - 1]].pop();
                     }
-                    KeyCode::Char(c) if f.at > 0 && !k.modifiers.contains(KeyModifiers::CONTROL) => f.text[fields[f.at - 1]].push(c),
+                    KeyCode::Char(c) if (1..=fields.len()).contains(&f.at) && !k.modifiers.contains(KeyModifiers::CONTROL) => f.text[fields[f.at - 1]].push(c),
+                    KeyCode::Char('u') if (1..=fields.len()).contains(&f.at) => f.text[fields[f.at - 1]].clear(),
+                    KeyCode::Enter if f.take_host() => {}
                     KeyCode::Enter => match f.body() {
                         Err(e) => self.say(e, false),
                         Ok(body) => {
@@ -855,37 +1047,105 @@ impl App {
     }
 
     fn mouse(&mut self, m: MouseEvent) {
+        let at = Position::new(m.column, m.row);
+        self.mouse = at;
+        let button = self.buttons.iter().find(|b| b.0.contains(at)).map(|b| b.1);
+        let left = m.kind == MouseEventKind::Down(MouseButton::Left);
         if self.popup.is_some() {
+            let row = self.form_areas.iter().find(|a| a.0.contains(at)).map(|a| a.1);
+            match (&mut self.popup, row) {
+                _ if !left => {}
+                (_, _) if button.is_some() => self.key(button.unwrap()),
+                (Some(Popup::Add(f)), Some(row)) => {
+                    let again = f.at == row;
+                    f.at = row;
+                    if row == 0 && again {
+                        f.auth = (f.auth + 1) % AUTHS.len();
+                    }
+                    f.take_host();
+                }
+                _ if !self.popup_area.contains(at) => self.popup = None,
+                _ => {}
+            }
             return;
         }
-        let at = Position::new(m.column, m.row);
+        let row = self.offset + at.y.saturating_sub(self.list_area.y) as usize;
+        let on_row = self.list_area.contains(at) && row < self.rows.len();
         match m.kind {
             MouseEventKind::ScrollDown => self.go(3),
             MouseEventKind::ScrollUp => self.go(-3),
+            MouseEventKind::Up(_) => self.drag = None,
+            MouseEventKind::Drag(MouseButton::Left) => match self.drag {
+                Some(Drag::Scrollbar) => self.scroll_to(at.y),
+                Some(Drag::Mark(on)) if on_row => {
+                    // A fast hand skips rows, so the ones in between count too.
+                    let from = self.cursor[self.tab];
+                    (from.min(row)..=from.max(row)).for_each(|r| self.mark(r, on));
+                    self.cursor[self.tab] = row;
+                }
+                _ => {}
+            },
+            // The right button selects anywhere on the row.
+            MouseEventKind::Down(MouseButton::Right) if on_row => {
+                self.cursor[self.tab] = row;
+                self.toggle();
+            }
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(t) = self.tab_areas.iter().position(|a| a.contains(at)) {
+                if let Some(k) = button {
+                    self.key(k);
+                } else if let Some(t) = self.tab_areas.iter().position(|a| a.contains(at)) {
                     self.set_tab(t);
                 } else if let Some(s) = self.server_areas.iter().position(|a| a.contains(at)) {
                     self.server = s;
                     self.load();
-                } else if self.list_area.contains(at) {
-                    let i = self.offset + (at.y - self.list_area.y) as usize;
-                    if i < self.rows.len() {
-                        let same = self.cursor[self.tab] == i;
-                        self.cursor[self.tab] = i;
-                        let box_x = self.list_area.x + 1 + self.rows[i].indent as u16;
-                        if (box_x..box_x + 3).contains(&at.x) { self.toggle() } else if same { self.enter() }
+                } else if let Some((_, n)) = self.crumbs.iter().find(|c| c.0.contains(at)) {
+                    self.at.truncate(*n);
+                    (self.cursor[FOLDERS], self.offset) = (0, 0);
+                } else if at.x >= self.list_area.right() && (self.list_area.y..self.list_area.bottom()).contains(&at.y) {
+                    self.drag = Some(Drag::Scrollbar);
+                    self.scroll_to(at.y);
+                } else if on_row {
+                    let same = self.cursor[self.tab] == row;
+                    self.cursor[self.tab] = row;
+                    let r = &self.rows[row];
+                    let arrow = r.open.is_some() && self.tab == CLEAN;
+                    let box_x = self.list_area.x + 1 + r.indent as u16;
+                    if at.x < box_x + 2 {
+                        self.toggle();
+                        self.drag = Some(Drag::Mark(self.marked(&self.rows[row].act) == Some('■')));
+                    } else if same || arrow && at.x < box_x + 4 {
+                        self.enter();
                     }
                 }
             }
             _ => {}
         }
     }
+    fn scroll_to(&mut self, y: u16) {
+        let (a, n) = (self.list_area, self.rows.len());
+        let part = f64::from(y.clamp(a.y, a.bottom().saturating_sub(1)) - a.y) / f64::from(a.height.saturating_sub(1).max(1));
+        self.cursor[self.tab] = (part * n.saturating_sub(1) as f64) as usize;
+    }
+    /// The thing under the mouse, to know when a move needs a new drawing.
+    fn hovered(&self) -> Option<Rect> {
+        let on = |r: &Rect| r.contains(self.mouse);
+        if let Some(b) = self.buttons.iter().map(|b| b.0).chain(self.form_areas.iter().map(|a| a.0)).find(on) {
+            return Some(b);
+        }
+        if self.popup.is_some() {
+            return None;
+        }
+        let row = Rect { y: self.mouse.y, height: 1, ..self.list_area };
+        self.tab_areas.iter().chain(&self.server_areas).chain(self.crumbs.iter().map(|c| &c.0)).copied().find(on)
+            .or_else(|| (self.list_area.contains(self.mouse) && ((self.mouse.y - self.list_area.y) as usize + self.offset) < self.rows.len()).then_some(row))
+    }
 
     /* ---- Drawing ---- */
 
     fn draw(&mut self, f: &mut Frame) {
         self.rows = self.build_rows();
+        (self.buttons, self.form_areas, self.crumbs) = (vec![], vec![], vec![]);
+        (self.tab_areas, self.list_area) = (vec![], Rect::default());
         let last = self.rows.len().saturating_sub(1);
         self.cursor[self.tab] = self.cursor[self.tab].min(last);
         let area = f.area();
@@ -914,6 +1174,9 @@ impl App {
         }
         self.draw_foot(f, foot);
         self.draw_popup(f);
+        if let Some(r) = self.hovered() {
+            f.buffer_mut().set_style(r, Style::new().bg(Color::Indexed(237)));
+        }
     }
 
     fn draw_side(&mut self, f: &mut Frame, area: Rect) {
@@ -1017,11 +1280,45 @@ impl App {
 
     fn draw_list(&mut self, f: &mut Frame, area: Rect) {
         let mut area = area;
-        if self.tab == FOLDERS && let Some((path, _)) = self.here() {
+        if self.typing || !self.filter.is_empty() {
             let [top, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
-            let mut line = vec![Span::styled(tail(if path.is_empty() { "All disks" } else { &path }, 40), Style::new().bold()), "  ".into()];
-            if area.width > 100 {
-                line.push(Span::styled("last changed: ", DIM));
+            let hint = format!("  {} found, esc ends the filter", self.rows.len());
+            f.render_widget(Line::from(vec!["Filter ".fg(ACCENT).bold(), self.filter.clone().into(), if self.typing { "█" } else { "" }.fg(ACCENT), hint.fg(DIM)]), top);
+            self.buttons.push((top, KeyEvent::from(KeyCode::Char('/'))));
+            area = rest;
+        }
+        if self.tab == FOLDERS && self.here().is_some() {
+            let [top, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+            // Each part of the path can be clicked.
+            let root = match self.loaded.as_ref().map(|l| &l.scan.trees[..]) {
+                Some([only]) => only.n.clone(),
+                _ => "All disks".into(),
+            };
+            let (mut line, mut x) = (Vec::<Span>::new(), top.x);
+            for (n, part) in std::iter::once(root).chain(self.at.iter().cloned()).enumerate() {
+                // A disk such as "/" already ends with the slash.
+                let text = match line.last() {
+                    None => part,
+                    Some(_) if n == 1 && self.loaded.as_ref().is_some_and(|l| l.scan.trees.len() > 1) => format!("  {part}"),
+                    Some(s) if s.content.ends_with('/') => part,
+                    Some(_) => format!("/{part}"),
+                };
+                let w = text.chars().count() as u16;
+                self.crumbs.push((Rect { x, width: w.min(top.right().saturating_sub(x)), ..top }, n));
+                x = x.saturating_add(w);
+                line.push(Span::styled(text, Style::new().bold()));
+            }
+            if self.looking.is_some() {
+                line.push(Span::styled("  reading every item", FAINT));
+            } else {
+                let text = if self.by_count { "  most files first" } else { "  largest first" };
+                let r = Rect { x, width: (text.len() as u16).min(top.right().saturating_sub(x)), ..top };
+                self.buttons.push((r, KeyEvent::from(KeyCode::Char('o'))));
+                x += r.width;
+                line.push(Span::styled(text, DIM));
+            }
+            if top.right().saturating_sub(x) > 80 {
+                line.push("  ".into());
                 line.extend(AGES.iter().flat_map(|(c, l)| [Span::styled("■ ", *c), Span::styled(format!("{l} "), DIM)]));
             }
             f.render_widget(Line::from(line), top);
@@ -1135,46 +1432,64 @@ impl App {
         f.render_widget(chart, bottom);
     }
 
-    fn draw_foot(&self, f: &mut Frame, area: Rect) {
+    fn draw_foot(&mut self, f: &mut Frame, area: Rect) {
         let [status, keys] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).horizontal_margin(1).areas(area);
         if let Some((t, ok, at)) = &self.toast && at.elapsed() < Duration::from_secs(5) {
             f.render_widget(Line::styled(t.clone(), Style::new().fg(if *ok { GOOD } else { BAD }).bold()), status);
         } else if !self.basket.is_empty() {
             let sel = without_nested(&self.basket);
             let total: u64 = sel.iter().map(|p| p.size).sum();
-            f.render_widget(Line::from(vec![size(total).bold().fg(ACCENT), format!(" selected, {} {}. ", sel.len(), if sel.len() == 1 { "item" } else { "items" }).into(), "Press c to clean.".bold()]), status);
+            f.render_widget(Line::from(vec![size(total).bold().fg(ACCENT), format!(" selected, {} {}. ", sel.len(), if sel.len() == 1 { "item" } else { "items" }).into(), "[ Clean ]".fg(ACCENT).bold(), " press c".fg(DIM)]), status);
+            self.buttons.push((status, KeyEvent::from(KeyCode::Char('c'))));
         }
         let hints: &[(&str, &str)] = match self.tab {
-            FOLDERS => &[("space", "select"), ("enter", "open"), ("←", "back"), ("c", "clean"), ("p", "keep"), ("s", "scan"), ("tab", "next"), ("?", "help"), ("q", "quit")],
-            CLEAN => &[("space", "select"), ("enter", "expand"), ("a", "all safe"), ("d", "age"), ("c", "clean"), ("p", "keep"), ("s", "scan"), ("tab", "next"), ("?", "help"), ("q", "quit")],
+            FOLDERS => &[("space", "select"), ("enter", "open"), ("←", "back"), ("o", "order"), ("c", "clean"), ("p", "keep"), ("s", "scan"), ("/", "filter"), ("tab", "next"), ("?", "help"), ("q", "quit")],
+            CLEAN => &[("space", "select"), ("enter", "expand"), ("a", "all safe"), ("d", "age"), ("c", "clean"), ("p", "keep"), ("s", "scan"), ("/", "filter"), ("tab", "next"), ("?", "help"), ("q", "quit")],
             _ => &[("space", "select"), ("c", "clean"), ("p", "keep"), ("s", "scan"), ("n", "add server"), ("[ ]", "server"), ("tab", "next"), ("?", "help"), ("q", "quit")],
         };
         let mut l = vec![];
         let mut used = 0;
         for (k, t) in hints {
+            let key = match *k {
+                "space" => KeyCode::Char(' '),
+                "enter" => KeyCode::Enter,
+                "←" => KeyCode::Backspace,
+                "tab" => KeyCode::Tab,
+                "[ ]" => KeyCode::Char(']'),
+                k => KeyCode::Char(k.chars().next().unwrap()),
+            };
+            let x = keys.x + used as u16;
             used += k.chars().count() + t.len() + 3;
             if used > keys.width as usize {
                 break;
             }
+            self.buttons.push((Rect { x, width: keys.x + used as u16 - x - 2, ..keys }, KeyEvent::from(key)));
             l.push(Span::styled(*k, Style::new().fg(ACCENT).bold()));
             l.push(Span::styled(format!(" {t}  "), DIM));
         }
         f.render_widget(Line::from(l), keys);
     }
 
-    fn draw_popup(&self, f: &mut Frame) {
+    fn draw_popup(&mut self, f: &mut Frame) {
         let Some(p) = &self.popup else { return };
+        // Buttons on the last line, as (text, key).
+        let mut ends: Vec<(&str, KeyCode)> = vec![("esc close", KeyCode::Esc)];
+        let mut form_rows = 0;
         let (title, lines, width): (&str, Vec<Line>, u16) = match p {
             Popup::Help => {
                 let keys = [
                     ("↑ ↓  j k", "move"), ("space", "select or unselect"), ("enter  →", "open a group or folder"), ("←  backspace", "folder up"),
                     ("tab  1-6", "switch view"), ("[  ]", "switch server"), ("a", "select everything safe"), ("r", "back to the smart selection"), ("x  esc", "clear the selection"),
                     ("d", "age limit: 7, 30 or 90 days"), ("p", "always keep this, or allow it again"), ("c", "clean what is selected"),
-                    ("s", "scan this server, or stop the scan"), ("S", "scan every server"), ("n", "add a server"), ("q", "quit"), ("mouse", "click, click again to open, scroll"),
+                    ("s", "scan this server, or stop the scan"), ("f", "full scan, reads every file again"), ("S", "scan every server"), ("n", "add a server"), ("q", "quit"), ("shift ↑ ↓", "select a range"), ("ctrl+a", "select the whole list"), ("/", "filter the list"), ("o", "folders by size or number of files"),
+                    ("mouse", "click, drag over boxes, right click selects"),
                 ];
                 ("Keys", keys.iter().map(|(k, t)| Line::from(vec![Span::styled(format!("{k:<15}"), Style::new().fg(ACCENT).bold()), Span::raw(*t)])).collect(), 58)
             }
-            Popup::Leave => ("Leave now?", vec!["A scan or cleanup is still running and would stop.".into(), "".into(), Line::from(vec!["y".bold().fg(BAD), " leave   ".into(), "any other key".bold(), " stay".into()])], 56),
+            Popup::Leave => ("Leave now?", {
+                ends = vec![("y leave", KeyCode::Char('y')), ("esc stay", KeyCode::Esc)];
+                vec!["A scan or cleanup is still running and would stop.".into()]
+            }, 56),
             Popup::Confirm => {
                 let sel = without_nested(&self.basket);
                 let mut groups: BTreeMap<(&str, u64), (usize, u64, bool)> = BTreeMap::new();
@@ -1196,12 +1511,15 @@ impl App {
                 if more > 0 {
                     l.push(Line::styled(format!("and {more} more"), DIM));
                 }
+                if sel.iter().any(|p| p.rule == "custom" && rules::program(&p.path)) {
+                    l.push("".into());
+                    l.push(Line::styled("Some of these belong to an installed program and may break it.", BAD));
+                }
                 if sel.iter().any(|p| !p.safe) {
                     l.push("".into());
                     l.push(Line::styled("Items marked check may not come back by themselves.", WARN));
                 }
-                l.push("".into());
-                l.push(Line::from(vec!["y".bold().fg(BAD), " delete   ".into(), "any other key".bold(), " go back".into()]));
+                ends = vec![("y delete", KeyCode::Char('y')), ("esc go back", KeyCode::Esc)];
                 ("Clean up", l, 92)
             }
             Popup::Add(form) => {
@@ -1221,17 +1539,46 @@ impl App {
                     };
                     l.push(Line::from(vec![mark(on), format!("{:<15}", FIELDS[n]).fg(DIM), shown.into(), Span::styled(if on { "█" } else { "" }, ACCENT), Span::styled(hint, FAINT)]));
                 }
-                l.push("".into());
-                l.push(Line::from(vec!["enter".bold().fg(ACCENT), " save and scan   ".into(), "esc".bold(), " cancel".into()]));
+                form_rows = l.len();
+                if !form.hosts.is_empty() {
+                    l.push("".into());
+                    l.push(Line::styled("Known servers, pick one to fill the form", DIM));
+                }
+                for (i, h) in form.hosts.iter().enumerate() {
+                    let t = |k: &str| h[k].as_str().unwrap_or("");
+                    l.push(Line::from(vec![mark(form.at == form_rows + i), tail(t("name"), 30).bold(), Span::styled(format!("  {}", t("from")), DIM)]));
+                }
+                ends = vec![("enter save and scan", KeyCode::Enter), ("esc cancel", KeyCode::Esc)];
                 ("Add a server", l, 66)
             }
         };
         let area = f.area();
-        let (w, h) = ((width + 4).min(area.width), (lines.len() as u16 + 4).min(area.height));
+        let (w, h) = ((width + 4).min(area.width), (lines.len() as u16 + 6).min(area.height));
         let r = Rect { x: (area.width - w) / 2, y: (area.height - h) / 2, width: w, height: h };
         let block = Block::bordered().border_type(BorderType::Rounded).border_style(ACCENT).title(format!(" {title} ").bold()).title_alignment(Alignment::Left).padding(Padding::uniform(1));
         f.render_widget(Clear, r);
-        f.render_widget(Paragraph::new(lines).block(block), r);
+        let inner = block.inner(r);
+        f.render_widget(block, r);
+        let [text, foot] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+        let last = lines.len();
+        f.render_widget(Paragraph::new(lines), text);
+        if form_rows > 0 {
+            // The known servers stand two lines below the fields.
+            let at = |n: usize| if n < form_rows { n } else { n - 2 };
+            let rows = (0..last).filter(|n| *n < form_rows || *n >= form_rows + 2);
+            self.form_areas = rows.filter(|n| *n < text.height as usize).map(|n| (Rect { y: text.y + n as u16, height: 1, ..text }, at(n))).collect();
+        }
+        let mut x = foot.x;
+        self.buttons.clear();
+        for (i, (t, key)) in ends.into_iter().enumerate() {
+            let label = format!("[ {t} ]");
+            let b = Rect { x, width: (label.len() as u16).min(foot.right().saturating_sub(x)), ..foot };
+            let color = if key == KeyCode::Char('y') { BAD } else if i == 0 { ACCENT } else { DIM };
+            f.render_widget(Span::styled(label, Style::new().fg(color).bold()), b);
+            self.buttons.push((b, KeyEvent::from(key)));
+            x = b.right() + 2;
+        }
+        self.popup_area = r;
     }
 }
 
@@ -1270,7 +1617,7 @@ pub fn run(cfg: hub::Config) -> Result<(), Error> {
     std::thread::spawn(move || poll(&client, &tx, &woken));
 
     let mut term = ratatui::try_init()?;
-    let _ = execute!(std::io::stdout(), event::EnableMouseCapture);
+    let _ = execute!(std::io::stdout(), event::EnableMouseCapture, event::EnableBracketedPaste);
     let mut r = Ok(());
     while !app.quit && r.is_ok() {
         r = term.draw(|f| app.draw(f)).map(|_| ());
@@ -1279,9 +1626,19 @@ pub fn run(cfg: hub::Config) -> Result<(), Error> {
         if app.toast.as_ref().is_some_and(|t| t.2.elapsed() >= Duration::from_secs(5)) {
             app.toast = None;
         }
-        first.into_iter().chain(rx.try_iter()).for_each(|m| app.take(m));
+        let mut next = first;
+        // A mouse that only moves inside one row changes nothing on screen.
+        while let Some(Msg::Input(Event::Mouse(m))) = &next && m.kind == MouseEventKind::Moved {
+            let before = app.hovered();
+            app.mouse = Position::new(m.column, m.row);
+            if app.hovered() != before || app.toast.is_some() {
+                break;
+            }
+            next = rx.recv().ok();
+        }
+        next.into_iter().chain(rx.try_iter()).for_each(|m| app.take(m));
     }
-    let _ = execute!(std::io::stdout(), event::DisableMouseCapture);
+    let _ = execute!(std::io::stdout(), event::DisableMouseCapture, event::DisableBracketedPaste);
     ratatui::restore();
     r
 }
@@ -1376,6 +1733,106 @@ mod tests {
         assert!(a.basket.is_empty());
         press(&mut a, "3g ");
         assert_eq!(a.basket.values().next().unwrap().path, "/home");
+    }
+
+    fn click(a: &mut App, kind: MouseEventKind, x: u16, y: u16) {
+        a.take(Msg::Input(Event::Mouse(MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE })));
+        screen(a, 100, 30);
+    }
+    /// Column and row of the first `text` on a 100x30 screen.
+    fn spot(a: &mut App, text: &str) -> (u16, u16) {
+        let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        t.draw(|f| a.draw(f)).unwrap();
+        let b = t.backend().buffer();
+        let row = |y: u16| (0..100).map(|x| b[(x, y)].symbol().chars().next().unwrap_or(' ')).collect::<Vec<_>>();
+        let want: Vec<char> = text.chars().collect();
+        (0..30).find_map(|y| row(y).windows(want.len()).position(|w| w == want).map(|x| (x as u16, y))).unwrap_or_else(|| panic!("no {text}"))
+    }
+
+    #[test]
+    fn the_mouse_reaches_everything() {
+        let left = MouseEventKind::Down(MouseButton::Left);
+        let (mut a, _rx) = app();
+        let (x, y) = spot(&mut a, "2 Clean");
+        click(&mut a, left, x, y);
+        assert_eq!(a.tab, CLEAN);
+        // One click on the arrow opens a group.
+        let (x, y) = spot(&mut a, "▸");
+        click(&mut a, left, x, y);
+        assert_eq!(a.open.len(), 1);
+        a.basket.clear();
+        let (x, y) = spot(&mut a, "□");
+        click(&mut a, left, x, y);
+        click(&mut a, MouseEventKind::Drag(MouseButton::Left), x, y + 2);
+        assert_eq!(a.basket.len(), 2, "dragging over boxes selects every row passed");
+        click(&mut a, MouseEventKind::Up(MouseButton::Left), x, y + 2);
+        click(&mut a, MouseEventKind::Down(MouseButton::Right), x + 20, y);
+        assert_eq!(a.basket.len(), 1);
+        let (x, y) = spot(&mut a, "[ Clean ]");
+        click(&mut a, left, x, y);
+        assert!(matches!(a.popup, Some(Popup::Confirm)));
+        let (x, y) = spot(&mut a, "[ esc go back ]");
+        click(&mut a, left, x, y);
+        assert!(a.popup.is_none());
+        press(&mut a, "3\n");
+        let (x, y) = spot(&mut a, "/home");
+        click(&mut a, left, x, y);
+        assert!(a.at.is_empty(), "a click on the first path part goes to the top");
+        press(&mut a, "n");
+        a.take(Msg::Hosts(vec![json!({"name": "lab", "host": "lab", "from": "SSH config"})]));
+        let (x, y) = spot(&mut a, "lab");
+        click(&mut a, left, x, y);
+        assert!(matches!(&a.popup, Some(Popup::Add(f)) if f.text[1] == "lab"));
+    }
+
+    #[test]
+    fn filters_and_selects_a_whole_list() {
+        let (mut a, _rx) = app();
+        press(&mut a, "2/npm");
+        assert!(a.build_rows().iter().any(|r| r.name.ends_with(".npm")) && a.build_rows().len() == 1);
+        press(&mut a, "\nx");
+        a.rows = a.build_rows();
+        a.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(a.basket.len(), 1);
+        a.key(KeyEvent::from(KeyCode::Esc));
+        assert!(a.filter.is_empty() && a.basket.len() == 1);
+        a.state["servers"][0]["gone"] = json!(["/home/u/.npm"]);
+        assert!(a.smart_picks().is_empty(), "what was cleaned is not offered again");
+    }
+
+    #[test]
+    fn random_input_never_crashes_it() {
+        let (mut a, _rx) = app();
+        let mut seed = 7u64;
+        let mut roll = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let codes = [KeyCode::Up, KeyCode::Down, KeyCode::Left, KeyCode::Right, KeyCode::Enter, KeyCode::Esc, KeyCode::Tab, KeyCode::BackTab, KeyCode::Backspace, KeyCode::Home, KeyCode::End, KeyCode::PageUp, KeyCode::PageDown];
+        for _ in 0..4_000 {
+            let (w, h) = [(100, 30), (40, 12), (70, 18), (5, 3)][roll(12).min(3) as usize];
+            let mods = [KeyModifiers::NONE, KeyModifiers::SHIFT, KeyModifiers::CONTROL][roll(8).min(2) as usize];
+            let e = match roll(4) {
+                0 => Event::Key(KeyEvent::new(codes[roll(13) as usize], mods)),
+                1 => match char::from(32 + roll(95) as u8) {
+                    // Both would start real requests or end the program.
+                    'y' | 'Y' | 'q' | 's' | 'S' | 'f' | 'p' | 'n' => Event::Key(KeyEvent::from(KeyCode::Down)),
+                    c => Event::Key(KeyEvent::new(KeyCode::Char(c), if c == 'c' { KeyModifiers::NONE } else { mods })),
+                },
+                _ => {
+                    let left = MouseButton::Left;
+                    let kind = [MouseEventKind::Down(left), MouseEventKind::Drag(left), MouseEventKind::Up(left), MouseEventKind::Down(MouseButton::Right), MouseEventKind::ScrollDown, MouseEventKind::ScrollUp][roll(6) as usize];
+                    let (x, y) = (roll(110) as u16, roll(35) as u16);
+                    // The delete button is left out for the same reason.
+                    if a.buttons.iter().any(|b| b.0.contains(Position::new(x, y)) && matches!(b.1.code, KeyCode::Char('y' | 's' | 'p' | 'q' | 'n'))) {
+                        continue;
+                    }
+                    Event::Mouse(MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE })
+                }
+            };
+            a.take(Msg::Input(e));
+            screen(&mut a, w, h);
+        }
     }
 
     #[test]

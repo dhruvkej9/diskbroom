@@ -1,3 +1,4 @@
+mod cache;
 mod clean;
 mod hub;
 mod remote;
@@ -21,6 +22,7 @@ diskbroom - see what fills your servers' disks and clean it from a web page or t
   diskbroom tui            the same in this terminal
   diskbroom token          print the access token
   diskbroom agent scan     scan this machine, JSON to stdout
+  diskbroom agent scan full  the same, but reads every file again
   diskbroom --version
 ";
 
@@ -39,7 +41,16 @@ fn agent(args: &[String]) {
         Some("scan") => {
             system::be_nice();
             let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-            scan::run(cpus.min(2), emit);
+            scan::run(cpus.min(2), args.get(1).is_some_and(|a| a == "full"), emit);
+        }
+        Some("folder") => {
+            system::be_nice();
+            let line = std::io::stdin().lock().lines().map_while(Result::ok).find(|l| l.starts_with('{'));
+            let req: serde_json::Value = line.and_then(|l| serde_json::from_str(&l).ok()).unwrap_or_default();
+            let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+            if let Err(e) = scan::folder(cpus.min(2), std::path::Path::new(req["path"].as_str().unwrap_or("")), emit) {
+                emit(&serde_json::json!({"t": "folder", "error": e}));
+            }
         }
         Some("clean") => {
             system::be_nice();

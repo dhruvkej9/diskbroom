@@ -22,6 +22,7 @@ flowchart LR
 | `src/smart.rs` | Suggestions, growth and forecast |
 | `src/tui.rs` | Terminal screen |
 | `src/scan.rs` | Walks the disks and builds the result |
+| `src/cache.rs` | Remembers quiet folders, so the next scan is quick |
 | `src/rules.rs` | All cleanup rules and the protected paths |
 | `src/clean.rs` | Deletes, with every check done again |
 | `src/system.rs` | Mounts, open files, Docker, apt, snap, git |
@@ -45,7 +46,7 @@ sequenceDiagram
 
 - The agent file name is its SHA-256, so a new version replaces the old one by itself.
 - Two threads at most, `SCHED_IDLE`, idle I/O class.
-- Memory stays low because files are only added to totals. Folders below 0.01% of the used space (at least 1 MB) are folded into "Smaller items".
+- Memory stays low because files are only added to totals. Folders below 0.01% of the used space (at least 1 MB) with fewer than 3,000 files are folded into "Smaller items".
 - The age of a file is the later of its modify and change time. Unpacked archives keep modify times from years ago.
 - Hard links count once. Mount points are skipped before they are touched, each disk is walked on its own. Windows drives in WSL (9p, drvfs, virtiofs) and network folders are not in the list of disks at all.
 
@@ -76,4 +77,5 @@ Both modes need the `X-Diskbroom` header on every change, which other websites c
 
 - Secrets for password and pasted-key logins are stored unencrypted, readable by the owner only.
 - File names that are not valid UTF-8 are shown but cannot be cleaned by hand.
-- Each rule lists its 300 largest matches.
+- Each rule lists its 300 largest matches, loose home files 2,000.
+- See [quick scans and last use](quick-scan-and-last-use.md) for the limits of both.

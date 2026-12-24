@@ -22,6 +22,7 @@ pub struct Mount {
     fs: String,
     source: String,
     whole: bool,
+    noatime: bool,
 }
 
 #[derive(Serialize)]
@@ -55,6 +56,7 @@ fn parse_mounts(text: &str) -> Vec<Mount> {
                 path: unescape(a.get(4)?).into(),
                 dev: a.get(2)?.to_string(),
                 whole: *a.get(3)? == "/",
+                noatime: a.get(5)?.split(',').any(|o| o == "noatime"),
                 fs: b.first()?.to_string(),
                 source: b.get(1)?.to_string(),
             })
@@ -91,6 +93,11 @@ fn real(mounts: &[Mount]) -> Vec<&Mount> {
     picked
 }
 
+/// Linux notes when a file is read, at most once a day, unless a disk is mounted with `noatime`.
+pub fn tracks_use(mounts: &[Mount]) -> bool {
+    real(mounts).iter().all(|m| !m.noatime)
+}
+
 pub fn disks(mounts: &[Mount]) -> Vec<Disk> {
     real(mounts)
         .iter()
@@ -125,6 +132,22 @@ pub fn os_name() -> String {
     format!("{} · {}", name.trim_matches('"'), std::env::consts::ARCH)
 }
 
+/// Service files and cron tables. What they start may not run right now. Each comes with its owner's home.
+fn planned() -> Vec<(String, String)> {
+    let mut files = vec![(String::new(), PathBuf::from("/etc/crontab"))];
+    let mut add = |home: &str, dir: PathBuf| {
+        files.extend(std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| (home.to_string(), e.path())));
+    };
+    for d in ["/etc/systemd/system", "/etc/cron.d", "/var/spool/cron/crontabs"] {
+        add("", d.into());
+    }
+    for h in crate::rules::Matcher::load().homes {
+        add(&h, Path::new(&h).join(".config/systemd/user"));
+    }
+    let small = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() < 1 << 20);
+    files.into_iter().filter(|(_, p)| small(p)).filter_map(|(h, p)| Some((h, std::fs::read_to_string(p).ok()?))).collect()
+}
+
 /// Paths that running programs hold, plus deleted files that still take space.
 #[derive(Default)]
 pub struct OpenFiles {
@@ -142,6 +165,14 @@ impl OpenFiles {
                 o.paths.insert(p.into(), "swap".into());
             }
         }
+        for (home, text) in planned() {
+            for t in text.replace("%h", &home).split(|c: char| c.is_whitespace() || "\"'=;,:|&<>()`".contains(c)) {
+                let t = t.trim_end_matches('/');
+                if t.starts_with('/') && t.matches('/').count() >= 2 {
+                    o.paths.entry(t.into()).or_insert_with(|| "a service or cron job".into());
+                }
+            }
+        }
         for p in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
             let pid = p.file_name().to_string_lossy().into_owned();
             if !pid.bytes().all(|b| b.is_ascii_digit()) || pid == me {
@@ -153,6 +184,11 @@ impl OpenFiles {
                 if let Ok(t) = std::fs::read_link(dir.join(l)) {
                     o.paths.entry(t).or_insert_with(|| name.clone());
                 }
+            }
+            // A script is closed once it is loaded, so its path is taken from the command line.
+            let args = std::fs::read_to_string(dir.join("cmdline")).unwrap_or_default();
+            for a in args.split('\0').filter(|a| a.starts_with('/') && a.len() < 400 && !a.contains([' ', '\n'])) {
+                o.paths.entry(a.into()).or_insert_with(|| name.clone());
             }
             // Loaded libraries show up here, not among the open files.
             for line in std::fs::read_to_string(dir.join("maps")).unwrap_or_default().lines() {

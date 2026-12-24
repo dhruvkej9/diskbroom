@@ -90,6 +90,10 @@ impl Sweep<'_> {
         let s = stat(parent, name)?;
         let bytes = s.st_blocks as u64 * 512;
         if s.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            // Claude Code keeps its long-term notes next to old chats.
+            if self.before.is_some() && name == "memory" {
+                return Ok(false);
+            }
             let fd = open_dir(parent, name)?;
             if !self.sweep(&fd, path, s.st_dev)? {
                 return Ok(false);
@@ -272,7 +276,7 @@ mod tests {
         let tmp = fs::canonicalize(std::env::temp_dir()).unwrap();
         let home = tmp.join(format!("diskbroom-clean-{name}-{}", std::process::id()));
         fs::create_dir_all(&home).unwrap();
-        let matcher = Matcher { homes: vec![home.to_str().unwrap().into()] };
+        let matcher = Matcher::new(vec![home.to_str().unwrap().into()]);
         (home, Cleaner { matcher, mounts: vec![], foreign: vec![], open: OpenFiles::default(), now: 0 })
     }
     fn item(rule: &str, path: PathBuf, days: i64) -> Item {
@@ -313,6 +317,8 @@ mod tests {
         let (home, mut c) = setup("older");
         let dir = home.join(".claude/projects");
         fs::create_dir_all(dir.join("p/empty")).unwrap();
+        fs::create_dir_all(dir.join("p/memory")).unwrap();
+        fs::write(dir.join("p/memory/MEMORY.md"), "x").unwrap();
         fs::write(dir.join("p/chat.jsonl"), "x").unwrap();
         let now = fs::metadata(dir.join("p/chat.jsonl")).unwrap().ctime();
         c.now = now + 5 * DAY;
@@ -322,6 +328,7 @@ mod tests {
         c.now = now + 8 * DAY;
         assert!(c.clean(&item("ai-sessions", dir.clone(), 7)).unwrap().0 > 0);
         assert!(!dir.join("p/chat.jsonl").exists() && dir.join("p/empty").exists());
+        assert!(dir.join("p/memory/MEMORY.md").exists());
         fs::remove_dir_all(&home).unwrap();
     }
 }

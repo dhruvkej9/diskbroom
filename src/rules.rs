@@ -69,19 +69,39 @@ pub static RULES: &[Rule] = &[
     Rule {
         id: "ai-worktrees", cat: "ai", title: "Agent git worktrees", safe: false, how: How::Remove, worktree: true,
         why: "Full repo copies agents made for parallel tasks. Only offered when git shows no uncommitted or unreachable work. Ignored files such as .env go too.",
-        pats: &["**/.claude/worktrees/*", "**/.worktrees/*", "~/.codex/worktrees/*/*", "~/.cursor/worktrees/*/*", "~/.t3/worktrees/*/*"],
+        pats: &["**/.claude/worktrees/*", "**/.worktrees/*", "~/.codex/worktrees/*/*", "~/.cursor/worktrees/*/*", "~/.t3/worktrees/*/*",
+            "~/.superset/worktrees/*/*", "~/.paseo/worktrees/*/*", "~/.claude-squad/worktrees/*", "~/conductor/workspaces/*/*", "**/.vibe-kanban-workspaces/*/*"],
         ..BASE
     },
     Rule {
         id: "ai-sessions", cat: "ai", title: "Agent chat transcripts", safe: false, how: How::Older,
         why: "Saved conversations and undo history. Old chats can no longer be resumed or searched once removed.",
         pats: &[
-            "~/.claude/projects", "~/.claude/file-history", "~/.codex/sessions", "~/.codex/archived_sessions",
+            "~/.claude/projects", "~/.claude/file-history", "~/.claude/uploads", "~/.t3/userdata/attachments", "~/.codex/sessions", "~/.codex/archived_sessions",
             "~/.gemini/tmp", "~/.gemini/antigravity/browser_recordings", "~/.qwen/tmp", "~/.cursor/projects",
-            "~/.copilot/session-state", "~/.factory/sessions", "~/.hermes/sessions", "~/.openclaw/agents/*/sessions",
+            "~/.copilot/session-state", "~/.factory/sessions", "~/.openclaw/agents/*/sessions",
             "~/.pi/agent/sessions", "~/.omp/agent/sessions", "~/.continue/sessions", "~/.local/share/amp/threads",
             "~/.local/share/goose/sessions", "~/.local/share/opencode/storage", "~/.local/share/opencode/tool-output",
+            "~/.claude/transcripts", "~/.openclaude/projects", "~/.qwen/projects", "~/.cline/data/sessions", "~/.cursor/chats",
+            "~/.kimi/sessions", "~/.grok/sessions", "~/.grok/agent-host/sessions", "~/.kiro/sessions", "~/.iflow/projects",
+            "~/.junie/sessions", "~/.vibe/logs/session", "~/.openhands/conversations", "~/.codebuddy/projects", "~/.qoder/projects",
+            "~/.trae/cli/sessions", "~/.trae/cli/archived_sessions", "~/.zencoder/sessions", "~/.mux/sessions", "~/.fx/sessions",
+            "~/.prime/agent/sessions", "~/.omo/agent/sessions", "~/.senpi/agent/sessions", "~/.deepseek/sessions", "~/.codewhale/sessions",
+            "~/.openinterpreter/sessions", "~/.openinterpreter/archived_sessions", "~/.snowflake/cortex/conversations",
+            "~/.local/share/gptme/logs", "~/.local/share/muse/sessions",
+            "~/.vscode-server/data/User/globalStorage/rooveterinaryinc.roo-cline/tasks",
+            "~/.vscode-server/data/User/globalStorage/kilocode.kilo-code/tasks",
+            "~/.vscode-server/data/User/globalStorage/saoudrizwan.claude-dev/tasks",
+            "~/.config/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks",
+            "~/.config/Code/User/globalStorage/kilocode.kilo-code/tasks",
+            "~/.config/Code/User/globalStorage/saoudrizwan.claude-dev/tasks",
         ],
+        ..BASE
+    },
+    Rule {
+        id: "ai-hermes", cat: "ai", title: "Hermes request dumps", safe: false, how: How::Older,
+        why: "Debug copies of failed model requests, and chat files of old Hermes versions. Current chats are in state.db and stay.",
+        pats: &["~/.hermes/sessions", "~/.hermes/profiles/*/sessions"],
         ..BASE
     },
     Rule {
@@ -91,7 +111,9 @@ pub static RULES: &[Rule] = &[
             "~/.claude/debug", "~/.claude/shell-snapshots", "~/.claude/paste-cache", "~/.claude/image-cache",
             "~/.claude/telemetry", "~/.claude/statsig", "~/.codex/log", "~/.codex/tmp", "~/.codex/.tmp",
             "~/.cache/claude-cli-nodejs", "~/.local/share/opencode/log", "~/.cursor-server/data/logs",
-            "~/.vscode-server/data/logs", "~/.hermes/logs", "/tmp/claude-*", "/tmp/codex-*", "/tmp/cursor-*",
+            "~/.vscode-server/data/logs", "~/.hermes/logs", "~/.hermes/profiles/*/logs", "~/.hermes/cache/scratch",
+            "~/.hermes/cache/terminal-output", "~/.openclaw/logs", "~/.t3/userdata/logs", "~/.t3/dev/logs",
+            "~/.codex/shell_snapshots", "~/.claude/child-logs", "~/.claude/logs", "/tmp/claude-*", "/tmp/codex-*", "/tmp/cursor-*",
         ],
         ..BASE
     },
@@ -106,6 +128,24 @@ pub static RULES: &[Rule] = &[
         ..BASE
     },
     Rule {
+        id: "ai-t3-versions", cat: "ai", title: "Old T3 Code versions", safe: false, how: How::Remove, keep_newest: true,
+        why: "Server versions left by updates. The newest one stays, and so does one that is running.",
+        pats: &["~/.t3/runtime/versions/*"],
+        ..BASE
+    },
+    Rule {
+        id: "ai-jobs", cat: "ai", title: "Files of old Claude Code background jobs", safe: false, how: How::Older,
+        why: "Working files of past background sessions. Results such as builds or PDFs can be among them, so look first.",
+        pats: &["~/.claude/jobs/*/tmp"],
+        ..BASE
+    },
+    Rule {
+        id: "ai-build", cat: "ai", title: "Hermes app build files", safe: false, how: How::Remove,
+        why: "Packages and output from building the Hermes app. The next build downloads them again.",
+        pats: &["~/.hermes/hermes-agent/.build"],
+        ..BASE
+    },
+    Rule {
         id: "ai-snapshots", cat: "ai", title: "OpenCode undo snapshots", safe: false, how: How::Remove,
         why: "Hidden git copies used to undo agent edits. Removing them only disables undo for past sessions.",
         pats: &["~/.local/share/opencode/snapshot/*"],
@@ -114,13 +154,24 @@ pub static RULES: &[Rule] = &[
     Rule {
         id: "ai-backups", cat: "ai", title: "Old agent state backups", safe: false, how: How::Remove, keep_newest: true,
         why: "Copies of an agent's memory and settings made before each update. The newest one stays.",
-        pats: &["~/.hermes/state-snapshots/*"],
+        pats: &["~/.hermes/state-snapshots/*", "~/.hermes/profiles/*/state-snapshots/*"],
         ..BASE
     },
     Rule {
         id: "ai-browsers", cat: "ai", title: "Automation browsers", safe: false,
         why: "Chromium and Firefox builds for Playwright and Puppeteer. Reinstall with npx playwright install when needed.",
-        pats: &["~/.cache/ms-playwright", "~/.cache/ms-playwright-go", "~/.cache/puppeteer", "~/.agent-browser/browsers"],
+        pats: &["~/.cache/ms-playwright", "~/.cache/ms-playwright-go", "~/.cache/puppeteer", "~/.agent-browser/browsers", "~/.t3/tools/chrome-headless-shell"],
+        ..BASE
+    },
+    // ---- Downloads ----
+    Rule {
+        id: "sys-apps", cat: "system", title: "Downloaded apps and installers", safe: false, how: How::Remove, min: 10 * MB,
+        why: "AppImages, installers and disk images someone put there by hand. Installers have no use after the install. An AppImage is the app itself.",
+        pats: &[
+            "~/*.AppImage", "~/Applications/*.AppImage", "~/Apps/*.AppImage", "~/Downloads/*.AppImage", "~/Desktop/*.AppImage",
+            "~/.local/bin/*.AppImage", "/opt/*.AppImage", "~/*.deb", "~/Downloads/*.deb", "~/*.rpm", "~/Downloads/*.rpm",
+            "~/*.iso", "~/Downloads/*.iso", "~/*.run", "~/Downloads/*.run", "~/Downloads/*.dmg", "~/Downloads/*.exe", "~/Downloads/*.msi",
+        ],
         ..BASE
     },
     // ---- Models ----
@@ -177,6 +228,7 @@ pub static RULES: &[Rule] = &[
             "~/.gradle/caches", "~/.nuget/packages", "~/.local/share/NuGet/v3-cache", "~/.cache/deno", "~/.cache/node-gyp",
             "~/.cache/electron", "~/.cache/electron-builder", "~/.cache/typescript", "~/.cache/ccache", "~/.cache/sccache",
             "~/.cache/composer", "~/.cache/pre-commit", "~/.cache/node/corepack", "~/.cache/zig",
+            "~/.cache/t3code/compile-cache", "~/.hermes/cache/uv", "~/.hermes/cache/pnpm",
         ],
         ..BASE
     },
@@ -274,6 +326,13 @@ pub static RULES: &[Rule] = &[
         pats: &["/tmp/*", "/var/tmp/*"],
         ..BASE
     },
+    // Last, so files with a rule of their own are listed there.
+    Rule {
+        id: "home-loose", cat: "system", title: "Loose files in the home folder", safe: false, how: How::Remove, min: 0,
+        why: "Screenshots, scripts, logs and downloads lying directly in the home folder, not in any subfolder. Hidden files are left out.",
+        pats: &["~/*"],
+        ..BASE
+    },
 ];
 
 pub fn find(id: &str) -> Option<&'static Rule> {
@@ -281,7 +340,7 @@ pub fn find(id: &str) -> Option<&'static Rule> {
 }
 
 /// `*` wildcard match for one path component.
-fn glob(pat: &str, s: &str) -> bool {
+pub fn glob(pat: &str, s: &str) -> bool {
     let Some((head, rest)) = pat.split_once('*') else { return pat == s };
     let Some(mut s) = s.strip_prefix(head) else { return false };
     if !rest.contains('*') {
@@ -312,13 +371,20 @@ fn tail_match(pat: &str, path: &str) -> Option<usize> {
     Some(end)
 }
 
-const WORKTREE_DIRS: &[&str] = &["/.claude/worktrees/", "/.worktrees/", "/.codex/worktrees/", "/.cursor/worktrees/", "/.t3/worktrees/"];
+/// Hidden folders in which agents keep whole projects.
+const PROJECT_DIRS: &[&str] = &["/.claude/worktrees/", "/.worktrees/", "/.codex/worktrees/", "/.cursor/worktrees/", "/.t3/worktrees/",
+    "/.superset/worktrees/", "/.paseo/worktrees/", "/.claude-squad/worktrees/", "/.vibe-kanban-workspaces/", "/.t3/scratch/", "/.openclaw/workspace/"];
 
 pub struct Matcher {
     pub homes: Vec<String>,
+    pub loose: &'static Rule,
 }
 
 impl Matcher {
+    pub fn new(homes: Vec<String>) -> Self {
+        Matcher { homes, loose: find("home-loose").expect("rule is in the table") }
+    }
+
     /// Homes of root and of people (uid 1000 and up), from /etc/passwd.
     pub fn load() -> Self {
         let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
@@ -334,7 +400,7 @@ impl Matcher {
             .collect();
         homes.sort();
         homes.dedup();
-        Matcher { homes }
+        Self::new(homes)
     }
 
     fn pat_matches(&self, pat: &str, path: &str) -> bool {
@@ -355,7 +421,7 @@ impl Matcher {
             return false;
         };
         let mut rel = &path[root.len()..];
-        for w in WORKTREE_DIRS {
+        for w in PROJECT_DIRS {
             if let Some(i) = rel.find(w) {
                 rel = &rel[i + w.len() - 1..];
             }
@@ -368,6 +434,7 @@ impl Matcher {
         let Some(s) = path.to_str() else { return false };
         rule.pats.iter().any(|p| self.pat_matches(p, s))
             && !(rule.id == "sys-tmp" && s.contains("/systemd-private-"))
+            && (rule.id != "home-loose" || !s.contains("/.") && path.symlink_metadata().is_ok_and(|m| m.is_file()))
             && (rule.beside.is_empty()
                 || self.in_project_area(s)
                     && path.parent().is_some_and(|d| rule.beside.iter().any(|b| d.join(b).is_file())))
@@ -411,12 +478,20 @@ pub fn protected(path: &Path, homes: &[String]) -> Option<&'static str> {
     None
 }
 
+/// Program folders and hidden app folders. The web page has the same rule in `PROGRAM`.
+pub fn program(path: &str) -> bool {
+    let path = format!("{path}/");
+    ["/opt/", "/usr/", "/var/lib/", "/snap/"].iter().any(|p| path.starts_with(p))
+        || path.contains("/node_modules/")
+        || path.split('/').any(|n| n.starts_with('.') && n != ".cache" && !n.starts_with(".Trash"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn m() -> Matcher {
-        Matcher { homes: vec!["/home/u".into(), "/root".into()] }
+        Matcher::new(vec!["/home/u".into(), "/root".into()])
     }
     fn id(p: &str) -> Option<&'static str> {
         m().find(Path::new(p)).map(|r| r.id)
@@ -425,6 +500,16 @@ mod tests {
     #[test]
     fn patterns_hit_only_what_they_name() {
         assert_eq!(id("/home/u/.claude/projects"), Some("ai-sessions"));
+        assert_eq!(id("/home/u/.hermes/sessions"), Some("ai-hermes"));
+        assert_eq!(id("/home/u/.hermes/profiles/chat/logs"), Some("ai-logs"));
+        assert_eq!(id("/home/u/.superset/worktrees/app/fix"), Some("ai-worktrees"));
+        assert_eq!(id("/home/u/.kimi/sessions"), Some("ai-sessions"));
+        assert_eq!(id("/home/u/.hermes/node"), None);
+        assert_eq!(id("/home/u/.t3/runtime/versions/0.1.2"), Some("ai-t3-versions"));
+        assert_eq!(id("/home/u/.t3/scratch/idea"), None);
+        assert_eq!(id("/home/u/.openclaw/workspace"), None);
+        assert_eq!(id("/home/u/Applications/Tool.AppImage"), Some("sys-apps"));
+        assert_eq!(id("/home/u/work/Tool.AppImage"), None);
         assert_eq!(id("/root/.cache/pip"), Some("dev-caches"));
         assert_eq!(id("/srv/x/.cache/pip"), None);
         assert_eq!(id("/home/u/work/.cache/pip"), None);
@@ -443,12 +528,15 @@ mod tests {
     fn app_internals_are_not_projects() {
         assert!(m().in_project_area("/home/u/work/app/node_modules"));
         assert!(m().in_project_area("/home/u/app/.claude/worktrees/x/node_modules"));
+        assert!(m().in_project_area("/home/u/.t3/scratch/idea/app/target"));
+        assert!(!m().in_project_area("/home/u/.t3/runtime/app/node_modules"));
         assert!(!m().in_project_area("/home/u/.vscode-server/extensions/x/node_modules"));
         assert!(!m().in_project_area("/usr/lib/app/node_modules"));
     }
 
     #[test]
     fn protects_system_and_homes() {
+        assert!(program("/opt/x") && program("/home/u/.rustup/toolchains/a.so") && !program("/home/u/.cache/x") && !program("/home/u/video.mp4"));
         let h = m().homes;
         for p in ["/", "/etc/passwd", "/usr", "/home", "/home/u", "/home/u/.ssh/id", "/var", "/var/lib/docker/x", "/home/u/../v/a", "rel/x", "/home/u/x/", "/home/u/.config"] {
             assert!(protected(Path::new(p), &h).is_some(), "{p}");

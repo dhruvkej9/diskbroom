@@ -39,7 +39,7 @@ Open it from your other devices with Tailscale:
 sudo tailscale serve --bg --https=7373 http://127.0.0.1:7373
 ```
 
-Then press **Add server**. Machines from your tailnet and SSH config are listed for one-click adding. The page connects as the user who ran the installer, so if `ssh myserver` works for that user, it works here.
+Then press **Add server**. Machines from your SSH config (with its `Include` files) and your tailnet are listed for one-tap adding. You can also paste an SSH config from another computer. The page connects as the user who ran the installer, so if `ssh myserver` works for that user, it works here.
 
 <details>
 <summary>Behind a reverse proxy, Cloudflare Tunnel, or without systemd</summary>
@@ -76,7 +76,15 @@ ssh -t myserver diskbroom tui     # or over SSH
 
 ![The terminal screen with the smart pick for one server](docs/img/tui.png)
 
-It shows the same servers, scans and suggestions as the web page, because both use the same local API. If the service is not running, it starts one for as long as the screen is open. Keyboard and mouse both work, `?` lists the keys.
+It shows the same servers, scans and suggestions as the web page, because both use the same local API. If the service is not running, it starts one for as long as the screen is open. 
+
+| Mouse | Keyboard |
+|---|---|
+| Click tabs, servers, path parts, key hints and dialog buttons | `tab`, `1`-`6`, `[` `]` |
+| Click a box to select, drag over boxes to select many, right click anywhere on a row | `space`, `shift`+arrows for a range, `ctrl+a` for the whole list |
+| Click the arrow, or a selected row again, to open it | `enter`, `backspace` goes up |
+| Wheel, or drag the scrollbar | arrows, `j` `k`, page keys, `ctrl+d` `ctrl+u` |
+| | `/` filters the list, `o` orders folders by size or number of files, `?` lists all keys |
 
 ## Smart pick
 
@@ -85,7 +93,8 @@ Each suggestion has a score and says why it is there:
 | Signal | Effect |
 |---|---|
 | Disk fullness | Below 70% only clear cases are selected, above 85% everything safe |
-| Last use | The longer nobody touched it, the higher. Used today counts against it |
+| Last use | The longer nobody opened it, the higher. Used today counts against it. When a backup or search has read a whole folder, its last change counts instead |
+| No rule fits | Big folders and files that were not opened for 30 days are listed too, never preselected |
 | Tools in use | Data of a tool that was idle for a month ranks higher than data of one you use daily |
 | Your past cleanups | What you clean often ranks higher, what you keep leaving out ranks lower |
 | Growing back | A cache that refilled within a week ranks lower, because cleaning it gains little |
@@ -97,17 +106,20 @@ It also shows how fast the disk fills and when it will be full. Everything is co
 
 | Group | Examples |
 |---|---|
-| **AI agents** | Git worktrees, chat transcripts and debug logs of Claude Code, Codex, Cursor, Gemini, OpenCode, Copilot, Hermes and others, old agent and editor versions, Playwright and Puppeteer browsers |
+| **AI agents** | Git worktrees, chat transcripts, logs, background jobs and old versions of Claude Code, Codex, Cursor, Gemini, OpenCode, OpenClaw, Hermes, T3 Code, Copilot, Qwen, Cline, Roo, Kilo, Kimi, Grok, Kiro, Goose, Amp, OpenHands, Droid and about 30 more, build output inside agent scratch folders, Playwright and Puppeteer browsers |
 | **AI models** | Hugging Face, Ollama, LM Studio, Whisper, Torch, llama.cpp |
 | **Developer** | npm, pnpm, yarn, Bun, pip, uv, Go, Cargo, Gradle, Maven, NuGet caches, `node_modules`, virtual environments, `target`, `.next` and similar |
 | **Containers** | Docker build cache, untagged and unused images, stopped containers, container logs. Volumes are never touched |
-| **System** | Journal, rotated and oversized logs, APT cache, old kernels, old snaps, crash dumps, old temp files, trash |
+| **System** | Journal, rotated and oversized logs, APT cache, old kernels, old snaps, crash dumps, old temp files, trash, AppImages and installers |
+| **Too many files** | Loose screenshots, scripts and logs lying in a home folder, picked by kind or age, and the folders with the most files |
 
-It also shows a folder map colored by age, the 200 largest files, big folders nobody touched for 90 days, deleted files that a program still holds open, and warnings for disks that run out of space or file slots.
+The rules name the folders each tool uses on every machine, so nothing has to be set up for yours.
+
+Charts and the folder map work for **any folder**: tap to zoom in, tap the middle to zoom out, or type a path. Opening a folder reads everything in it, however small. Both can measure size or number of files. There are also the 200 largest files, deleted files that a program still holds open, and warnings for disks that run out of space or file slots.
 
 | Folder map | Charts | Phone |
 |---|---|---|
-| ![Folder map colored by age](docs/img/folders.png) | ![Charts](docs/img/charts.png) | ![Phone layout](docs/img/phone.png) |
+| ![Folder map](docs/img/folders.png) | ![Charts](docs/img/charts.png) | ![Phone layout](docs/img/phone.png) |
 
 ## WSL
 
@@ -120,7 +132,8 @@ Linux reuses the space you free. Windows only gets it back when the virtual disk
 - A scan only reads. Nothing is deleted until you select it and confirm.
 - **Safe** means the data comes back by itself or has no further use. Everything else is marked **Check first**.
 - The server checks every item again right before deleting. Paths that no longer match their rule are refused.
-- Files and projects used by a running program are left alone.
+- Files and projects used by a running program, a systemd service or a cron job are left alone.
+- Folders that may belong to an installed program carry a warning.
 - Agent worktrees are only offered if git shows no uncommitted changes and no commits outside a branch.
 - Symlinks are never followed. Each disk is scanned on its own, and Windows and network drives not at all.
 - System folders, home folders, SSH and GPG keys cannot be deleted, not even by hand.
