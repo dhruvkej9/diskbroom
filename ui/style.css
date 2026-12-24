@@ -10,11 +10,11 @@
   color-scheme: light;
 }
 :root[data-theme="dark"] {
-  --bg: #14172d; --panel: #1f2445; --sunk: #2c3360; --line: #383f70; --ink: #f4f5ff; --dim: #b1b8da;
-  --act: #a99bff; --act-ink: #160f3d; --glow: #8b7bff40; --focus: #c5bcff; --use: #7c9cff;
+  --bg: #0a0a0a; --panel: #141414; --sunk: #282828; --line: #282828; --ink: #ededed; --dim: #a0a0a0;
+  --act: #fab283; --act-ink: #0a0a0a; --glow: #fab28314; --focus: #fab283; --use: #a0a0a0;
   --ai: #338ced; --dev: #e76624; --docker: #00a888; --models: #d28e05; --system: #e24d8b; --custom: #9887ef;
   --good: #6fd79a; --warn: #f0b95a; --bad: #ff8f8a; --good-fill: #35b56e; --warn-fill: #d28e05; --bad-fill: #e5605e;
-  --good-bg: #17352a; --warn-bg: #3a2d12; --bad-bg: #40201f;
+  --good-bg: #1e1e1e; --warn-bg: #1e1e1e; --bad-bg: #2c1614;
   --a0: #0e3d7e; --a1: #1757ac; --a2: #2370cd; --a3: #519ced; --a4: #9dc8f7;
   color-scheme: dark;
 }
