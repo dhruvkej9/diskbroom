@@ -85,6 +85,9 @@ It shows the same servers, scans and suggestions as the web page, because both u
 | Click the arrow, or a selected row again, to open it | `enter`, `backspace` goes up |
 | Wheel, or drag the scrollbar | arrows, `j` `k`, page keys, `ctrl+d` `ctrl+u` |
 | | `/` filters the list, `o` orders folders by size or number of files, `?` lists all keys |
+| | `n` adds a server, `R` takes one off the list, `ctrl+z` goes back to the shell until `fg` |
+
+Nothing is deleted without a `y` to a question that was on screen for a moment, so a typed or pasted word cannot answer it. After a cleanup the screen says what was freed and why something stayed.
 
 ## Smart pick
 
@@ -131,7 +134,7 @@ Linux reuses the space you free. Windows only gets it back when the virtual disk
 
 - A scan only reads. Nothing is deleted until you select it and confirm.
 - **Safe** means the data comes back by itself or has no further use. Everything else is marked **Check first**.
-- The server checks every item again right before deleting. Paths that no longer match their rule are refused.
+- The server checks every item again right before deleting. Paths that no longer match their rule are refused, and so are files and folders that changed or became a symlink since the scan.
 - Files and projects used by a running program, a systemd service or a cron job are left alone.
 - Folders that may belong to an installed program carry a warning.
 - Agent worktrees are only offered if git shows no uncommitted changes and no commits outside a branch.
@@ -209,6 +212,7 @@ The kernel does nearly all of the work, so four of the five are within 10%. Rust
 
 ```sh
 cargo test
+sudo python3 tests/e2e.py target/x86_64-unknown-linux-musl/release/diskbroom   # static build, about 10 s
 cargo run -- --data /tmp/diskbroom   # then: cargo run -- token --data /tmp/diskbroom
 ```
 

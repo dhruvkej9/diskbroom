@@ -2,27 +2,33 @@
 
 use crate::{hub, rules, smart};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{self, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Axis, Block, BorderType, Chart, Clear, Dataset, GraphType, Padding, Paragraph, Wrap};
-use ratatui::Frame;
+use ratatui::{Frame, Terminal};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Error, Read, Write};
+use std::io::{Error, IsTerminal, Read, Write};
+use std::mem::ManuallyDrop;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // The 256-color palette works over ssh, where a terminal seldom says that it can do more.
-const ACCENT: Color = Color::Indexed(79);
+// These read on dark and on light backgrounds.
+const ACCENT: Color = Color::Indexed(36);
 const DIM: Color = Color::Indexed(245);
-const FAINT: Color = Color::Indexed(240);
+const FAINT: Color = Color::Indexed(243);
 const GOOD: Color = Color::Indexed(35);
-const WARN: Color = Color::Indexed(214);
+const WARN: Color = Color::Indexed(172);
 const BAD: Color = Color::Indexed(203);
 const CURSOR: Style = Style::new().bg(Color::Indexed(236)).fg(Color::Indexed(255));
 const AGES: [(Color, &str); 5] = [
@@ -79,17 +85,54 @@ fn ago(t: u64) -> String {
     match s {
         0..90 => "just now".into(),
         90..5400 => format!("{} min ago", s / 60),
-        5400..129_600 => format!("{} h ago", s / 3600),
+        5400..172_800 => format!("{} h ago", s / 3600),
         _ if s < 60 * 86400 => format!("{} days ago", s / 86400),
         _ if s < 730 * 86400 => format!("{} months ago", s / (30 * 86400)),
         _ => format!("{} years ago", s / (365 * 86400)),
     }
 }
 
+/// Columns a text takes on screen. Chinese letters and emoji take two.
+fn width(s: &str) -> usize {
+    if s.is_ascii() { s.len() } else { Span::raw(s).width() }
+}
+
+/// Control characters never reach the terminal, and nothing may turn the direction of a name.
+fn plain(s: &str) -> Cow<'_, str> {
+    let odd = |c: char| c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    // Terminals disagree on the width of joined emoji, so their parts stand side by side.
+    let joint = |c: char| matches!(c, '\u{200d}' | '\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}');
+    if s.contains(|c| odd(c) || joint(c)) { s.replace(joint, "").replace(odd, "?").into() } else { s.into() }
+}
+
+fn cut(s: &str, room: usize, keep_end: bool) -> String {
+    let s = plain(s);
+    if width(&s) <= room {
+        return s.into_owned();
+    }
+    let span = Span::raw(&*s);
+    let parts: Vec<&str> = span.styled_graphemes(Style::new()).map(|g| g.symbol).collect();
+    let mut used = 1;
+    let mut fits = |g: &&&str| {
+        used += width(g);
+        used <= room
+    };
+    match keep_end {
+        _ if room == 0 => String::new(),
+        true => {
+            let n = parts.iter().rev().take_while(&mut fits).count();
+            format!("…{}", parts[parts.len() - n..].concat())
+        }
+        false => {
+            let n = parts.iter().take_while(&mut fits).count();
+            format!("{}…", parts[..n].concat())
+        }
+    }
+}
+
 /// Cuts from the left, because the end of a path says the most.
-fn tail(s: &str, width: usize) -> String {
-    let n = s.chars().count();
-    if n <= width { s.into() } else { std::iter::once('…').chain(s.chars().skip(n + 1 - width.max(1))).collect() }
+fn tail(s: &str, room: usize) -> String {
+    cut(s, room, true)
 }
 
 fn level(pct: f64) -> Color {
@@ -97,17 +140,14 @@ fn level(pct: f64) -> Color {
 }
 
 /// Cuts from the right, or shortens the path when `s` is "title  /path".
-fn fit(s: &str, width: usize) -> String {
-    if s.chars().count() <= width {
-        return s.into();
-    }
+fn fit(s: &str, room: usize) -> String {
     if let Some((title, path)) = s.split_once("  /") {
-        let used = title.chars().count() + 2;
-        if used + 8 < width {
-            return format!("{title}  {}", tail(&format!("/{path}"), width - used));
+        let used = width(title) + 2;
+        if used + 8 < room {
+            return format!("{title}  {}", tail(&format!("/{path}"), room - used));
         }
     }
-    s.chars().take(width.saturating_sub(1)).chain(std::iter::once('…')).collect()
+    cut(s, room, false)
 }
 
 /// A bar with eighth-block steps, so small shares stay visible.
@@ -124,7 +164,7 @@ fn bar(share: f64, width: usize, color: Color) -> Vec<Span<'static>> {
 
 fn meter(pct: f64, width: usize) -> Vec<Span<'static>> {
     let on = ((pct / 100.0 * width as f64).round() as usize).min(width);
-    vec![Span::styled("━".repeat(on), level(pct)), Span::styled("━".repeat(width - on), Color::Indexed(238))]
+    vec![Span::styled("━".repeat(on), level(pct)), Span::styled("─".repeat(width - on), Color::Indexed(238))]
 }
 
 /* ---- Talking to the hub ---- */
@@ -137,13 +177,13 @@ struct Client {
 
 impl Client {
     fn call(&self, path: &str, body: Option<&Value>) -> Result<Vec<u8>, String> {
-        self.call_timeout(path, body, 20)
+        self.ask(if body.is_some() { "POST" } else { "GET" }, path, body, 20)
     }
-    fn call_timeout(&self, path: &str, body: Option<&Value>, timeout_secs: u64) -> Result<Vec<u8>, String> {
+    fn ask(&self, method: &str, path: &str, body: Option<&Value>, timeout_secs: u64) -> Result<Vec<u8>, String> {
         let run = || -> Result<Vec<u8>, Error> {
             let mut c = TcpStream::connect_timeout(&self.addr, Duration::from_secs(3))?;
             c.set_read_timeout(Some(Duration::from_secs(timeout_secs)))?;
-            let (method, body) = body.map_or(("GET", String::new()), |b| ("POST", b.to_string()));
+            let body = body.map_or(String::new(), Value::to_string);
             write!(
                 c,
                 "{method} /api/{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nX-Diskbroom: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -168,7 +208,7 @@ impl Client {
         serde_json::from_slice(&self.call(path, None)?).map_err(|e| e.to_string())
     }
     fn get_timeout(&self, path: &str, timeout_secs: u64) -> Result<Value, String> {
-        serde_json::from_slice(&self.call_timeout(path, None, timeout_secs)?).map_err(|e| e.to_string())
+        serde_json::from_slice(&self.ask("GET", path, None, timeout_secs)?).map_err(|e| e.to_string())
     }
 }
 
@@ -187,8 +227,11 @@ fn connect(cfg: hub::Config) -> Result<(Client, bool), Error> {
     }
     let (tx, rx) = channel();
     let own = hub::Config { listen: "127.0.0.1:0".into(), login: true, ..cfg };
-    std::thread::spawn(move || hub::serve(own, Some(tx)));
-    let addr = rx.recv_timeout(Duration::from_secs(10)).map_err(|_| Error::other("could not start the hub"))?;
+    let hub = std::thread::spawn(move || hub::serve(own, Some(tx)));
+    let Ok(addr) = rx.recv_timeout(Duration::from_secs(10)) else {
+        let why = if hub.is_finished() { hub.join().ok().and_then(Result::err) } else { None };
+        return Err(why.unwrap_or_else(|| Error::other("could not start the hub")));
+    };
     Ok((Client { addr, token }, true))
 }
 
@@ -249,11 +292,17 @@ enum Msg {
     Input(Event),
     State(Result<Value, String>),
     Loaded(Result<Box<Loaded>, String>),
-    Plan(Value),
-    /// A close look at one folder.
-    Look(String, Result<Vec<Tree>, String>),
+    /// Suggestions of one server, by its id.
+    Plan(String, Value),
+    /// A close look at one folder: server id, path, content.
+    Look(String, String, Result<Vec<Tree>, String>),
     Hosts(Vec<Value>),
+    /// The id of a new server.
+    Added(Result<String, String>),
+    /// The history of a server after a cleanup.
+    Cleaned(String, Vec<Value>),
     Done(Result<String, String>),
+    Signal(i32),
 }
 
 /// One thing in the basket.
@@ -305,6 +354,9 @@ struct Form {
     text: [String; 7],
     /// Servers from the SSH config and Tailscale that are not added yet.
     hosts: Vec<Value>,
+    /// Sent and not answered yet.
+    sent: bool,
+    error: String,
 }
 const FIELDS: [&str; 7] = ["Name", "Host", "User", "Port", "Key file", "Password", "Sudo password"];
 const AUTHS: [(&str, &str); 4] = [
@@ -317,6 +369,11 @@ impl Form {
     /// Rows the cursor can stand on: the login type, the text fields, the known servers.
     fn len(&self) -> usize {
         1 + self.fields().len() + self.hosts.len()
+    }
+    /// The text the cursor is in.
+    fn field(&mut self) -> Option<&mut String> {
+        let n = *self.fields().get(self.at.checked_sub(1)?)?;
+        Some(&mut self.text[n])
     }
     /// Fills the form when the cursor is on a known server.
     fn take_host(&mut self) -> bool {
@@ -355,7 +412,15 @@ enum Popup {
     Confirm,
     Add(Box<Form>),
     Leave,
+    /// Id and name of the server to take off the list.
+    Remove(String, String),
 }
+
+/// A yes counts only after the question was on screen this long, so typed or pasted text such as "cycle" never answers it.
+const READ: Duration = Duration::from_millis(400);
+
+/// Everything the rows depend on: tab, filter, folder order, age, open folder and a counter for the data.
+type View = (usize, String, bool, usize, Vec<String>, u64);
 
 struct App {
     client: Client,
@@ -370,16 +435,34 @@ struct App {
     tab: usize,
     cursor: [usize; 6],
     offset: usize,
-    open: HashSet<String>,
+    opened: HashSet<String>,
     at: Vec<String>,
     days: usize,
     basket: BTreeMap<(String, String), Pick>,
     popup: Option<Popup>,
+    /// When the popup was first on screen, and how far it is scrolled.
+    shown: Option<Instant>,
+    scroll: usize,
+    /// A message, whether it is good news, and when it goes away.
     toast: Option<(String, bool, Instant)>,
     rows: Vec<Row>,
+    view: Option<View>,
+    data: u64,
+    /// Paths cleaned since the last scan of this server.
+    gone: HashSet<String>,
+    kept: Vec<String>,
+    /// The server to go to once it is in the list.
+    want: Option<String>,
+    /// Server and time of a cleanup whose result was not shown yet.
+    cleaning: Option<(String, u64)>,
+    /// The window is too small to show anything.
+    hidden: bool,
+    suspend: bool,
     list_area: Rect,
     tab_areas: Vec<Rect>,
     server_areas: Vec<Rect>,
+    /// The server at the top of the side list.
+    first_server: usize,
     /// Places that act like a key when clicked.
     buttons: Vec<(Rect, KeyEvent)>,
     /// Rows of the form, and the frame of the open popup.
@@ -409,10 +492,10 @@ fn join(path: &str, name: &str) -> String {
 }
 
 /// A folder and something inside it count once.
-fn without_nested(basket: &BTreeMap<(String, String), Pick>) -> Vec<Pick> {
+fn without_nested(basket: &BTreeMap<(String, String), Pick>) -> Vec<&Pick> {
     let whole: HashSet<&str> = basket.values().filter(|p| p.days == 0 && !p.path.is_empty()).map(|p| p.path.as_str()).collect();
     let inside = |p: &str| p.match_indices('/').any(|(i, _)| i > 0 && whole.contains(&p[..i]));
-    basket.values().filter(|p| !inside(&p.path)).cloned().collect()
+    basket.values().filter(|p| !inside(&p.path)).collect()
 }
 
 impl App {
@@ -429,16 +512,27 @@ impl App {
             tab: SMART,
             cursor: [0; 6],
             offset: 0,
-            open: HashSet::new(),
+            opened: HashSet::new(),
             at: vec![],
             days: 1,
             basket: BTreeMap::new(),
             popup: None,
+            shown: None,
+            scroll: 0,
             toast: None,
             rows: vec![],
+            view: None,
+            data: 0,
+            gone: HashSet::new(),
+            kept: vec![],
+            want: None,
+            cleaning: None,
+            hidden: false,
+            suspend: false,
             list_area: Rect::default(),
             tab_areas: vec![],
             server_areas: vec![],
+            first_server: 0,
             buttons: vec![],
             form_areas: vec![],
             popup_area: Rect::default(),
@@ -467,7 +561,10 @@ impl App {
         self.current()["status"]["phase"].as_str().is_some_and(|p| p != "idle")
     }
     fn say(&mut self, text: impl Into<String>, ok: bool) {
-        self.toast = Some((text.into(), ok, Instant::now()));
+        self.toast = Some((text.into(), ok, Instant::now() + Duration::from_secs(if ok { 5 } else { 10 })));
+    }
+    fn open(&mut self, p: Popup) {
+        (self.popup, self.shown, self.scroll) = (Some(p), None, 0);
     }
 
     /// Runs a request on its own thread, so the screen never waits.
@@ -489,8 +586,20 @@ impl App {
         if self.loaded.as_ref().is_some_and(|l| l.key.0 != id) {
             (self.loaded, self.at, self.cursor, self.offset) = (None, vec![], [0; 6], 0);
             self.basket.clear();
-            self.open.clear();
+            self.opened.clear();
             self.filter.clear();
+            self.looks.clear();
+            (self.kept, self.looking) = (vec![], None);
+            self.data += 1;
+            // The question was about the other server.
+            if matches!(self.popup, Some(Popup::Confirm)) {
+                self.popup = None;
+            }
+        }
+        let gone: HashSet<String> = self.current()["gone"].as_array().into_iter().flatten().filter_map(|g| Some(g.as_str()?.to_string())).collect();
+        if gone != self.gone {
+            self.gone = gone;
+            self.data += 1;
         }
         let key = (id, time);
         if time == 0 || self.loaded.as_ref().is_some_and(|l| l.key == key) || self.loading.as_ref() == Some(&key) {
@@ -513,16 +622,22 @@ impl App {
         match m {
             Msg::Input(Event::Key(k)) if k.kind != KeyEventKind::Release => self.key(k),
             Msg::Input(Event::Mouse(m)) => self.mouse(m),
-            Msg::Input(Event::Paste(t)) => t.chars().filter(|c| !c.is_control()).for_each(|c| {
-                if self.typing || matches!(self.popup, Some(Popup::Add(_))) {
-                    self.key(KeyEvent::from(KeyCode::Char(c)));
+            Msg::Input(Event::Paste(t)) => {
+                let t = t.chars().filter(|c| !c.is_control());
+                match &mut self.popup {
+                    Some(Popup::Add(f)) => f.field().into_iter().for_each(|s| s.extend(t.clone())),
+                    None if self.typing => self.filter.extend(t),
+                    _ => {}
                 }
-            }),
+            }
             Msg::Input(_) => {}
-            Msg::Look(path, r) => {
+            // The same path exists on other servers too.
+            Msg::Look(id, ..) if id != self.id() => {}
+            Msg::Look(_, path, r) => {
                 if self.looking.as_ref() == Some(&path) {
                     self.looking = None;
                 }
+                self.data += 1;
                 match r {
                     Ok(kids) => {
                         self.looks.insert(path, kids);
@@ -537,17 +652,36 @@ impl App {
             Msg::Hosts(all) => {
                 let known: Vec<String> = self.servers().iter().filter_map(|s| Some(s["host"].as_str()?.to_string())).collect();
                 if let Some(Popup::Add(f)) = &mut self.popup {
-                    f.hosts = all.into_iter().filter(|h| !known.iter().any(|k| h["host"] == k.as_str())).take(12).collect();
+                    f.hosts = all.into_iter().filter(|h| !known.iter().any(|k| h["host"] == k.as_str())).collect();
                 }
             }
+            Msg::Added(r) => match (r, &mut self.popup) {
+                (Ok(id), p) => {
+                    if matches!(p, Some(Popup::Add(_))) {
+                        *p = None;
+                    }
+                    self.want = Some(id);
+                    self.find_server(&self.id());
+                    self.say("Server added, first scan started.", true);
+                }
+                // What was typed stays, to be corrected.
+                (Err(e), Some(Popup::Add(f))) => (f.sent, f.error) = (false, e),
+                (Err(e), _) => self.say(e, false),
+            },
+            Msg::Cleaned(id, history) => self.cleaned(&id, history),
             Msg::State(Ok(v)) => {
                 let id = self.id();
                 self.state = v;
-                if let Some(i) = self.servers().iter().position(|s| s["id"] == id.as_str()) {
-                    self.server = i;
+                self.find_server(&id);
+                if let Some((id, _)) = &self.cleaning
+                    && self.servers().iter().any(|s| s["id"] == id.as_str() && s["status"]["phase"] != "clean")
+                {
+                    let id = id.clone();
+                    self.spawn(move |c| {
+                        let h = c.get(&format!("servers/{id}/history")).ok().and_then(|h| h.as_array().cloned());
+                        Msg::Cleaned(id, h.unwrap_or_default())
+                    });
                 }
-                self.server = self.server.min(self.servers().len().saturating_sub(1));
-                self.load();
             }
             Msg::State(Err(e)) => self.say(e, false),
             Msg::Loaded(r) => {
@@ -557,28 +691,60 @@ impl App {
                         // A new scan of the same server keeps what was selected by hand.
                         let again = self.loaded.replace(l).is_some();
                         self.looks.clear();
+                        self.keep();
                         if again { self.refresh_basket() } else { self.pick_smart() }
+                        // The open folder can be gone. What the scan left out is read again.
+                        while self.here().is_none() && self.at.pop().is_some() {}
+                        self.look();
                     }
                     Ok(_) => self.load(),
                     Err(e) => self.say(e, false),
                 }
             }
-            Msg::Plan(p) => {
-                if let Some(l) = &mut self.loaded {
+            Msg::Plan(id, p) => {
+                if let Some(l) = self.loaded.as_mut().filter(|l| l.key.0 == id) {
                     l.plan = p;
+                    self.keep();
+                    self.basket.retain(|_, p| !smart::is_kept(&self.kept, &p.rule, &p.path));
                 }
-                let kept = self.keep();
-                self.basket.retain(|_, p| !smart::is_kept(&kept, &p.rule, &p.path));
             }
+            Msg::Signal(_) => {}
             Msg::Done(Ok(t)) if t.is_empty() => {}
             Msg::Done(Ok(t)) => self.say(t, true),
             Msg::Done(Err(e)) => self.say(e, false),
         }
     }
 
-    fn keep(&self) -> Vec<String> {
+    /// Goes to the wanted server once it is in the list. Until then `now` stays open, or what takes its place.
+    fn find_server(&mut self, now: &str) {
+        let at = |id: &str| self.servers().iter().position(|s| s["id"] == id);
+        let wanted = self.want.as_deref().and_then(at);
+        self.server = wanted.or_else(|| at(now)).unwrap_or(self.server.min(self.servers().len().saturating_sub(1)));
+        if wanted.is_some() {
+            self.want = None;
+        }
+        self.load();
+    }
+
+    /// Says what a cleanup did, and why something stayed.
+    fn cleaned(&mut self, id: &str, history: Vec<Value>) {
+        let Some(start) = self.cleaning.as_ref().filter(|c| c.0 == id).map(|c| c.1) else { return };
+        // Without an entry the cleanup still runs, and the next change of state asks again.
+        let Some(h) = history.iter().rev().find(|h| h["t"] == "clean" && h["time"].as_u64() >= Some(start)) else { return };
+        self.cleaning = None;
+        let (text, ok) = outcome(h);
+        self.say(text, ok);
+        if let Some(l) = self.loaded.as_mut().filter(|l| l.key.0 == id) {
+            l.history = history;
+            self.data += 1;
+        }
+    }
+
+    /// Reads the "always keep" list out of new suggestions.
+    fn keep(&mut self) {
         let list = self.loaded.as_ref().and_then(|l| l.plan["keep"].as_array());
-        list.into_iter().flatten().filter_map(|k| Some(k.as_str()?.to_string())).collect()
+        self.kept = list.into_iter().flatten().filter_map(|k| Some(k.as_str()?.to_string())).collect();
+        self.data += 1;
     }
     fn smart_picks(&self) -> Vec<(Pick, &Value)> {
         let Some(l) = &self.loaded else { return vec![] };
@@ -603,32 +769,37 @@ impl App {
         self.basket.extend(on.into_iter().map(|p| ((p.rule.clone(), p.path.clone()), p)));
     }
 
-    /// Drops what a new scan no longer offers and updates the sizes of the rest.
+    /// Drops what a new scan no longer offers and updates the sizes of the rest. The age limit somebody chose stays.
     fn refresh_basket(&mut self) {
         let old = std::mem::take(&mut self.basket);
-        let kept = self.keep();
         let l = self.loaded.as_ref().unwrap();
-        let mut now: BTreeMap<_, _> = l.scan.groups.iter().flat_map(|g| g.items.iter().filter_map(|i| self.item_pick_with(&kept, g, i)))
-            .map(|p| ((p.rule.clone(), p.path.clone()), p)).collect();
-        now.extend(self.smart_picks().into_iter().map(|(p, _)| ((p.rule.clone(), p.path.clone()), p)));
-        self.basket = old.into_iter().filter_map(|(k, p)| if k.0 == "custom" { Some((k, p)) } else { now.remove(&k).map(|p| (k, p)) }).collect();
+        let mut now: HashMap<(&str, &str), (&smart::Group, &smart::Item)> = HashMap::new();
+        now.extend(l.scan.groups.iter().flat_map(|g| g.items.iter().map(move |i| ((g.id.as_str(), i.path.as_str()), (g, i)))));
+        let smart: HashMap<_, _> = self.smart_picks().into_iter().map(|(p, _)| ((p.rule.clone(), p.path.clone()), p)).collect();
+        self.basket = old.into_iter().filter_map(|(k, p)| {
+            let fresh = match now.get(&(k.0.as_str(), k.1.as_str())) {
+                _ if k.0 == "custom" => Some(p),
+                Some((g, i)) => self.item_pick(g, i, DAYS.iter().position(|d| *d == p.days).unwrap_or(self.days)),
+                None => smart.get(&k).cloned(),
+            };
+            Some((k, fresh?))
+        }).collect();
     }
 
     /// Cleaned since the last scan.
     fn gone(&self, rule: &str, path: &str) -> bool {
-        let list = self.current()["gone"].as_array();
-        list.into_iter().flatten().filter_map(Value::as_str).any(|g| {
-            if path.is_empty() { g.strip_prefix("rule:") == Some(rule) } else { path.strip_prefix(g).is_some_and(|r| r.is_empty() || r.starts_with('/')) }
-        })
+        if self.gone.is_empty() {
+            return false;
+        }
+        if path.is_empty() {
+            return self.gone.contains(&format!("rule:{rule}"));
+        }
+        self.gone.contains(path) || path.match_indices('/').any(|(i, _)| self.gone.contains(&path[..i]))
     }
 
-    fn item_pick(&self, g: &smart::Group, i: &smart::Item) -> Option<Pick> {
-        self.item_pick_with(&self.keep(), g, i)
-    }
-
-    fn item_pick_with(&self, kept: &[String], g: &smart::Group, i: &smart::Item) -> Option<Pick> {
-        let (size, days) = i.older.map_or((i.size, 0), |o| (o[self.days], DAYS[self.days]));
-        (i.blocked.is_none() && size > 0 && !self.gone(&g.id, &i.path) && !smart::is_kept(kept, &g.id, &i.path)).then(|| Pick {
+    fn item_pick(&self, g: &smart::Group, i: &smart::Item, age: usize) -> Option<Pick> {
+        let (size, days) = i.older.map_or((i.size, 0), |o| (o[age], DAYS[age]));
+        (i.blocked.is_none() && size > 0 && !self.gone(&g.id, &i.path) && !smart::is_kept(&self.kept, &g.id, &i.path)).then(|| Pick {
             rule: g.id.clone(),
             path: i.path.clone(),
             title: g.title.clone(),
@@ -636,6 +807,16 @@ impl App {
             days,
             size,
         })
+    }
+
+    /// Makes the rows fit the current view. Moving the cursor alone builds nothing.
+    fn sync(&mut self) {
+        let view = (self.tab, self.filter.clone(), self.by_count, self.days, self.at.clone(), self.data);
+        if self.view.as_ref() != Some(&view) {
+            self.rows = self.build_rows();
+            self.view = Some(view);
+        }
+        self.cursor[self.tab] = self.cursor[self.tab].min(self.rows.len().saturating_sub(1));
     }
 
     fn build_rows(&self) -> Vec<Row> {
@@ -667,15 +848,14 @@ impl App {
                 }
             }
             CLEAN => {
-                let kept = self.keep();
                 let mut groups: Vec<(usize, u64)> = l.scan.groups.iter().enumerate()
-                    .map(|(n, g)| (n, g.items.iter().filter_map(|i| self.item_pick_with(&kept, g, i)).map(|p| p.size).sum())).collect();
+                    .map(|(n, g)| (n, g.items.iter().filter_map(|i| self.item_pick(g, i, self.days)).map(|p| p.size).sum())).collect();
                 groups.sort_unstable_by_key(|(n, s)| (!l.scan.groups[*n].safe, std::cmp::Reverse(*s)));
                 let top = groups.iter().map(|g| g.1).max().unwrap_or(1).max(1);
                 for (n, total) in groups {
                     let g = &l.scan.groups[n];
                     let single = g.items.iter().all(|i| i.path.is_empty());
-                    let open = self.open.contains(&g.id);
+                    let open = self.opened.contains(&g.id);
                     rows.push(Row {
                         open: (!single).then_some(open),
                         dot: Some(cat(&g.cat).0),
@@ -689,13 +869,14 @@ impl App {
                     }
                     let mut items: Vec<(&smart::Item, Option<Pick>)> = g.items.iter()
                         .filter(|i| !self.gone(&g.id, &i.path))
-                        .map(|i| (i, self.item_pick_with(&kept, g, i)))
+                        .map(|i| (i, self.item_pick(g, i, self.days)))
                         .collect();
                     items.sort_unstable_by_key(|(_, p)| std::cmp::Reverse(p.as_ref().map_or(0, |x| x.size)));
                     for (i, pick) in items {
                         let note = match &i.blocked {
                             Some(b) => format!("kept: {b}"),
-                            None if smart::is_kept(&kept, &g.id, &i.path) => "you always keep this".into(),
+                            None if smart::is_kept(&self.kept, &g.id, &i.path) => "you always keep this".into(),
+                            None if i.older.is_some() && pick.is_none() => format!("nothing older than {} days", DAYS[self.days]),
                             None => used(i.last, i.swept),
                         };
                         let size = pick.as_ref().map_or(i.size, |p| p.size);
@@ -721,7 +902,7 @@ impl App {
                     rows.push(Row {
                         open: k.c.as_ref().map(|_| false),
                         dot: Some(AGES[k.a.min(4)].0),
-                        note: [if k.f > 0 { format!("{} files  ", count(k.f)) } else { String::new() }, used(if k.u > 0 { k.u } else { k.m }, k.u == 0)].concat(),
+                        note: [if k.f > 0 { format!("{} {}  ", count(k.f), if k.f == 1 { "file" } else { "files" }) } else { String::new() }, used(if k.u > 0 { k.u } else { k.m }, k.u == 0)].concat(),
                         share: weight(k) as f64 / top as f64,
                         ..Row::new(act, &k.n, k.s)
                     });
@@ -739,7 +920,8 @@ impl App {
                     if h["t"] == "clean" {
                         let items = h["items"].as_array().map_or(0, Vec::len);
                         let row = Row::new(Act::None, format!("Cleaned {items} {}", if items == 1 { "item" } else { "items" }), h["freed"].as_u64().unwrap_or(0));
-                        rows.push(Row { dot: Some(GOOD), note: h["error"].as_str().map_or(when, String::from), ..row });
+                        let (text, ok) = outcome(h);
+                        rows.push(Row { dot: Some(if ok { GOOD } else { WARN }), note: if ok { when } else { format!("{when}. {text}") }, ..row });
                     } else {
                         let row = Row::new(Act::None, format!("Scan, {} files", count(h["files"].as_u64().unwrap_or(0))), h["used"].as_u64().unwrap_or(0));
                         rows.push(Row { dot: Some(FAINT), note: when, ..row });
@@ -780,13 +962,14 @@ impl App {
         }
         self.looking = Some(path.clone());
         let id = self.id();
+        self.data += 1;
         self.spawn(move |c| {
             let run = || {
                 let raw = c.call(&format!("servers/{id}/folder"), Some(&json!({"path": path})))?;
                 let f: Found = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
                 f.node.and_then(|n| n.c).ok_or(f.error.unwrap_or_default())
             };
-            Msg::Look(path.clone(), run())
+            Msg::Look(id.clone(), path.clone(), run())
         });
     }
 
@@ -795,7 +978,7 @@ impl App {
             Act::Pick(p) => vec![p.clone()],
             Act::Group(n) => {
                 let g = &self.loaded.as_ref().unwrap().scan.groups[*n];
-                g.items.iter().filter_map(|i| self.item_pick(g, i)).collect()
+                g.items.iter().filter_map(|i| self.item_pick(g, i, self.days)).collect()
             }
             Act::Dir(name) => {
                 let Some((path, kids)) = self.here() else { return vec![] };
@@ -816,14 +999,16 @@ impl App {
         }
     }
     fn toggle(&mut self) {
-        let on = self.rows.get(self.cursor[self.tab]).is_some_and(|r| self.marked(&r.act) != Some('■'));
-        self.mark(self.cursor[self.tab], on);
+        let Some(row) = self.rows.get(self.cursor[self.tab]) else { return };
+        match self.marked(&row.act) {
+            None if !row.note.is_empty() && self.tab == CLEAN => self.say(format!("Not selected, {}.", row.note), false),
+            m => self.mark(self.cursor[self.tab], m != Some('■')),
+        }
     }
     fn mark(&mut self, row: usize, on: bool) {
         let Some(row) = self.rows.get(row) else { return };
         let picks = self.row_picks(&row.act);
-        let kept = self.keep();
-        if picks.iter().any(|p| p.rule == "custom" && smart::is_kept(&kept, "custom", &p.path)) {
+        if picks.iter().any(|p| p.rule == "custom" && smart::is_kept(&self.kept, "custom", &p.path)) {
             return self.say("You always keep something in there.", false);
         }
         for p in picks {
@@ -836,9 +1021,10 @@ impl App {
         match row.act.clone() {
             Act::Group(n) if row.open.is_some() => {
                 let id = self.loaded.as_ref().unwrap().scan.groups[n].id.clone();
-                if !self.open.remove(&id) {
-                    self.open.insert(id);
+                if !self.opened.remove(&id) {
+                    self.opened.insert(id);
                 }
+                self.data += 1;
             }
             Act::Dir(n) => {
                 self.at.push(n);
@@ -853,8 +1039,8 @@ impl App {
     fn up(&mut self) {
         if let Some(from) = self.at.pop() {
             self.filter.clear();
-            let i = self.here().and_then(|(_, k)| k.iter().position(|k| k.n == from)).unwrap_or(0);
-            self.cursor[FOLDERS] = i + usize::from(!self.at.is_empty());
+            self.sync();
+            self.cursor[FOLDERS] = self.rows.iter().position(|r| matches!(&r.act, Act::Dir(n) if *n == from)).unwrap_or(0);
         }
     }
     fn go(&mut self, by: isize) {
@@ -872,11 +1058,26 @@ impl App {
         self.load();
     }
 
-    fn key(&mut self, k: KeyEvent) {
-        if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
+    /// A cleanup runs inside the hub. Leaving would cut it off when the hub is ours.
+    fn leave(&mut self) {
+        if self.own_hub && self.servers().iter().any(|s| s["status"]["phase"].as_str().is_some_and(|p| p != "idle")) {
+            self.open(Popup::Leave);
+        } else {
             self.quit = true;
-            return;
         }
+    }
+
+    fn key(&mut self, k: KeyEvent) {
+        let (ctrl, shift) = (k.modifiers.contains(KeyModifiers::CONTROL), k.modifiers.contains(KeyModifiers::SHIFT));
+        match k.code {
+            KeyCode::Char('c') if ctrl && matches!(self.popup, Some(Popup::Leave)) => return self.quit = true,
+            KeyCode::Char('c') if ctrl => return self.leave(),
+            KeyCode::Char('z') if ctrl => return self.suspend = true,
+            KeyCode::Char('q') if self.hidden => return self.quit = true,
+            _ if self.hidden => return,
+            _ => {}
+        }
+        self.sync();
         if self.popup.is_some() {
             return self.popup_key(k);
         }
@@ -889,12 +1090,12 @@ impl App {
                     self.typing = false;
                     self.go(if k.code == KeyCode::Down { 1 } else { -1 });
                 }
-                KeyCode::Char(c) => self.filter.push(c),
+                KeyCode::Char('u') if ctrl => self.filter.clear(),
+                KeyCode::Char(c) if !ctrl => self.filter.push(c),
                 _ => {}
             }
             return;
         }
-        let (ctrl, shift) = (k.modifiers.contains(KeyModifiers::CONTROL), k.modifiers.contains(KeyModifiers::SHIFT));
         let half = self.list_area.height as isize / 2;
         match k.code {
             KeyCode::Char('d') if ctrl => self.go(half),
@@ -905,6 +1106,8 @@ impl App {
                 let on = marks.iter().any(|m| m.is_some_and(|m| m != '■'));
                 marks.iter().enumerate().filter(|(_, m)| m.is_some()).for_each(|(i, _)| self.mark(i, on));
             }
+            // Other shortcuts are not the plain letter.
+            KeyCode::Char(_) if ctrl || k.modifiers.contains(KeyModifiers::ALT) => {}
             KeyCode::Down | KeyCode::Up if shift => {
                 self.mark(self.cursor[self.tab], true);
                 self.go(if k.code == KeyCode::Down { 1 } else { -1 });
@@ -913,15 +1116,8 @@ impl App {
             KeyCode::Char('/') => self.typing = true,
             KeyCode::Esc if !self.filter.is_empty() => self.filter.clear(),
             KeyCode::Char('o') if self.tab == FOLDERS => self.by_count = !self.by_count,
-            KeyCode::Char('q') => {
-                // A cleanup runs inside the hub. Leaving would cut it off when the hub is ours.
-                if self.own_hub && self.servers().iter().any(|s| s["status"]["phase"].as_str().is_some_and(|p| p != "idle")) {
-                    self.popup = Some(Popup::Leave);
-                } else {
-                    self.quit = true;
-                }
-            }
-            KeyCode::Char('?') | KeyCode::F(1) => self.popup = Some(Popup::Help),
+            KeyCode::Char('q') => self.leave(),
+            KeyCode::Char('?') | KeyCode::F(1) => self.open(Popup::Help),
             KeyCode::Down | KeyCode::Char('j') => self.go(1),
             KeyCode::Up | KeyCode::Char('k') => self.go(-1),
             KeyCode::PageDown => self.go(self.list_area.height as isize - 1),
@@ -941,7 +1137,7 @@ impl App {
             }
             KeyCode::Char('a') => {
                 let Some(l) = &self.loaded else { return };
-                let safe: Vec<Pick> = l.scan.groups.iter().filter(|g| g.safe).flat_map(|g| g.items.iter().filter_map(|i| self.item_pick(g, i))).collect();
+                let safe: Vec<Pick> = l.scan.groups.iter().filter(|g| g.safe).flat_map(|g| g.items.iter().filter_map(|i| self.item_pick(g, i, self.days))).collect();
                 self.basket.extend(safe.into_iter().map(|p| ((p.rule.clone(), p.path.clone()), p)));
             }
             KeyCode::Char('r') => {
@@ -953,8 +1149,11 @@ impl App {
             KeyCode::Char('d') => self.next_age(),
             KeyCode::Char('p') => self.protect(),
             KeyCode::Char('n') => {
-                self.popup = Some(Popup::Add(Box::default()));
+                self.open(Popup::Add(Box::default()));
                 self.spawn(|c| Msg::Hosts(c.get("discover").ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()));
+            }
+            KeyCode::Char('R') if !self.current().is_null() => {
+                self.open(Popup::Remove(self.id(), self.current()["name"].as_str().unwrap_or("").into()));
             }
             KeyCode::Char('s') if !self.current().is_null() => {
                 if self.busy() {
@@ -973,7 +1172,7 @@ impl App {
             }
             KeyCode::Char('c') if self.current()["status"]["phase"] == "clean" => self.say("A cleanup is already running.", false),
             KeyCode::Char('c') if self.basket.is_empty() => self.say("Nothing selected. Use space to select.", false),
-            KeyCode::Char('c') => self.popup = Some(Popup::Confirm),
+            KeyCode::Char('c') => self.open(Popup::Confirm),
             _ => {}
         }
     }
@@ -984,7 +1183,7 @@ impl App {
         let Some(l) = &self.loaded else { return };
         let fresh: Vec<Pick> = l.scan.groups.iter().flat_map(|g| g.items.iter().filter(|i| i.older.is_some()).map(move |i| (g, i)))
             .filter(|(g, i)| self.basket.contains_key(&(g.id.clone(), i.path.clone())))
-            .filter_map(|(g, i)| self.item_pick(g, i)).collect();
+            .filter_map(|(g, i)| self.item_pick(g, i, self.days)).collect();
         self.basket.retain(|_, p| p.days == 0);
         self.basket.extend(fresh.into_iter().map(|p| ((p.rule.clone(), p.path.clone()), p)));
         self.say(format!("Chats, logs and temp files count as old after {} days.", DAYS[self.days]), true);
@@ -1001,21 +1200,34 @@ impl App {
                 _ => return self.say("Pick a single item to keep.", false),
             },
         };
-        let on = !self.keep().contains(&smart::keep_key(&rule, &path));
+        let on = !self.kept.contains(&smart::keep_key(&rule, &path));
         let id = self.id();
         self.say(if on { "Kept. It will not be suggested or deleted here." } else { "It can be cleaned again." }, true);
         self.spawn(move |c| match c.call(&format!("servers/{id}/keep"), Some(&json!({"rule": rule, "path": path, "on": on}))).and_then(|_| c.get(&format!("servers/{id}/plan"))) {
-            Ok(p) => Msg::Plan(p),
+            Ok(p) => Msg::Plan(id, p),
             Err(e) => Msg::Done(Err(e)),
         });
     }
 
     fn popup_key(&mut self, k: KeyEvent) {
-        let yes = matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y'));
+        let yes = matches!(k.code, KeyCode::Char('y' | 'Y')) && (k.modifiers - KeyModifiers::SHIFT).is_empty();
+        if yes && self.shown.is_none_or(|t| t.elapsed() < READ) && !matches!(self.popup, Some(Popup::Add(_))) {
+            return;
+        }
+        let page = self.popup_area.height.saturating_sub(6).max(1) as usize;
+        match (self.popup.as_mut().unwrap(), k.code) {
+            (Popup::Add(_), _) => {}
+            (_, KeyCode::Down | KeyCode::Char('j')) => return self.scroll += 1,
+            (_, KeyCode::Up | KeyCode::Char('k')) => return self.scroll = self.scroll.saturating_sub(1),
+            (_, KeyCode::PageDown) => return self.scroll += page,
+            (_, KeyCode::PageUp) => return self.scroll = self.scroll.saturating_sub(page),
+            _ => {}
+        }
         match self.popup.as_mut().unwrap() {
             Popup::Confirm => {
-                if yes {
+                if yes && !self.basket.is_empty() {
                     let items: Vec<Value> = without_nested(&self.basket).iter().map(|p| json!({"rule": p.rule, "path": p.path, "days": p.days})).collect();
+                    self.cleaning = Some((self.id(), now()));
                     self.post(format!("servers/{}/clean", self.id()), json!({"items": items}), "Cleaning started.");
                     self.basket.clear();
                 }
@@ -1025,33 +1237,47 @@ impl App {
                 self.quit = yes;
                 self.popup = None;
             }
+            Popup::Remove(id, name) => {
+                if yes {
+                    let (path, done) = (format!("servers/{id}"), format!("{name} is off the list."));
+                    self.spawn(move |c| Msg::Done(c.ask("DELETE", &path, None, 20).map(|_| done)));
+                }
+                self.popup = None;
+            }
             Popup::Help => self.popup = None,
             Popup::Add(f) => {
-                let fields = f.fields();
+                if k.code == KeyCode::Esc {
+                    self.popup = None;
+                    return;
+                }
+                if f.sent {
+                    return;
+                }
+                let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
                 // Row 0 is the login type, the text fields follow.
                 match k.code {
-                    KeyCode::Esc => self.popup = None,
                     KeyCode::Down | KeyCode::Tab => f.at = (f.at + 1) % f.len(),
                     KeyCode::Up | KeyCode::BackTab => f.at = (f.at + f.len() - 1) % f.len(),
                     KeyCode::Left if f.at == 0 => f.auth = (f.auth + AUTHS.len() - 1) % AUTHS.len(),
                     KeyCode::Right | KeyCode::Char(' ') if f.at == 0 => f.auth = (f.auth + 1) % AUTHS.len(),
-                    KeyCode::Backspace if (1..=fields.len()).contains(&f.at) => {
-                        f.text[fields[f.at - 1]].pop();
-                    }
-                    KeyCode::Char(c) if (1..=fields.len()).contains(&f.at) && !k.modifiers.contains(KeyModifiers::CONTROL) => f.text[fields[f.at - 1]].push(c),
-                    KeyCode::Char('u') if (1..=fields.len()).contains(&f.at) => f.text[fields[f.at - 1]].clear(),
+                    KeyCode::Backspace => _ = f.field().and_then(String::pop),
+                    KeyCode::Char('u') if ctrl => f.field().into_iter().for_each(String::clear),
+                    KeyCode::Char(c) if !ctrl => f.field().into_iter().for_each(|s| s.push(c)),
                     KeyCode::Enter if f.take_host() => {}
                     KeyCode::Enter => match f.body() {
-                        Err(e) => self.say(e, false),
+                        Err(e) => f.error = e,
                         Ok(body) => {
+                            (f.sent, f.error) = (true, String::new());
                             self.spawn(move |c| {
                                 let run = || {
                                     let v: Value = serde_json::from_slice(&c.call("servers", Some(&body))?).unwrap_or_default();
-                                    c.call(&format!("servers/{}/scan", v["id"].as_str().unwrap_or("")), Some(&json!({})))
+                                    let id = v["id"].as_str().unwrap_or("").to_string();
+                                    // The server is saved by now. Trouble with the scan shows up as its state.
+                                    let _ = c.call(&format!("servers/{id}/scan"), Some(&json!({})));
+                                    Ok(id)
                                 };
-                                Msg::Done(run().map(|_| "Server added, first scan started.".into()))
+                                Msg::Added(run())
                             });
-                            self.popup = None;
                         }
                     },
                     _ => {}
@@ -1063,14 +1289,18 @@ impl App {
     fn mouse(&mut self, m: MouseEvent) {
         let at = Position::new(m.column, m.row);
         self.mouse = at;
+        self.sync();
         let button = self.buttons.iter().find(|b| b.0.contains(at)).map(|b| b.1);
         let left = m.kind == MouseEventKind::Down(MouseButton::Left);
         if self.popup.is_some() {
             let row = self.form_areas.iter().find(|a| a.0.contains(at)).map(|a| a.1);
             match (&mut self.popup, row) {
+                (Some(Popup::Add(_)), _) if !left => {}
+                _ if m.kind == MouseEventKind::ScrollDown => self.scroll += 3,
+                _ if m.kind == MouseEventKind::ScrollUp => self.scroll = self.scroll.saturating_sub(3),
                 _ if !left => {}
                 (_, _) if button.is_some() => self.key(button.unwrap()),
-                (Some(Popup::Add(f)), Some(row)) => {
+                (Some(Popup::Add(f)), Some(row)) if !f.sent => {
                     let again = f.at == row;
                     f.at = row;
                     if row == 0 && again {
@@ -1106,16 +1336,19 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(k) = button {
+                    // The button means its key, not a letter of the filter.
+                    self.typing = false;
                     self.key(k);
                 } else if let Some(t) = self.tab_areas.iter().position(|a| a.contains(at)) {
                     self.set_tab(t);
                 } else if let Some(s) = self.server_areas.iter().position(|a| a.contains(at)) {
-                    self.server = s;
+                    self.server = self.first_server + s;
                     self.load();
                 } else if let Some((_, n)) = self.crumbs.iter().find(|c| c.0.contains(at)) {
                     self.at.truncate(*n);
+                    self.filter.clear();
                     (self.cursor[FOLDERS], self.offset) = (0, 0);
-                } else if at.x >= self.list_area.right() && (self.list_area.y..self.list_area.bottom()).contains(&at.y) {
+                } else if at.x >= self.list_area.right() && self.rows.len() > self.list_area.height as usize && (self.list_area.y..self.list_area.bottom()).contains(&at.y) {
                     self.drag = Some(Drag::Scrollbar);
                     self.scroll_to(at.y);
                 } else if on_row {
@@ -1157,29 +1390,27 @@ impl App {
     /* ---- Drawing ---- */
 
     fn draw(&mut self, f: &mut Frame) {
-        self.rows = self.build_rows();
+        self.sync();
         (self.buttons, self.form_areas, self.crumbs) = (vec![], vec![], vec![]);
-        (self.tab_areas, self.list_area) = (vec![], Rect::default());
-        let last = self.rows.len().saturating_sub(1);
-        self.cursor[self.tab] = self.cursor[self.tab].min(last);
+        (self.tab_areas, self.server_areas, self.list_area) = (vec![], vec![], Rect::default());
         let area = f.area();
-        if area.width < 40 || area.height < 12 {
-            return f.render_widget(Paragraph::new("Please make the window larger.").centered(), area);
+        self.hidden = area.width < 40 || area.height < 12;
+        if self.hidden {
+            self.shown = None;
+            return f.render_widget(Paragraph::new("Please make the window larger.").centered().wrap(Wrap { trim: true }), area);
         }
         let [body, foot] = Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(area);
         let wide = area.width >= 96;
         let [side, main] = Layout::horizontal([Constraint::Length(if wide { 28 } else { 0 }), Constraint::Min(0)]).areas(body);
         if wide {
             self.draw_side(f, side);
-        } else {
-            self.server_areas.clear();
         }
-        let [head, tabs, list] = Layout::vertical([Constraint::Length(6), Constraint::Length(2), Constraint::Min(0)])
+        let [head, tabs, list] = Layout::vertical([Constraint::Length(if area.height < 20 { 4 } else { 6 }), Constraint::Length(2), Constraint::Min(0)])
             .horizontal_margin(1).areas(main);
         self.draw_head(f, head, wide);
         self.draw_tabs(f, tabs);
         if self.loaded.is_none() {
-            let text = if self.state.is_null() || self.loading.is_some() { "Loading" } else if self.busy() { "The first scan is running." } else { "Not scanned yet. Press s to scan. A scan changes nothing." };
+            let text = if self.state["servers"].as_array().is_some_and(Vec::is_empty) { "No servers. Press n to add one." } else if self.state.is_null() || self.loading.is_some() { "Loading" } else if self.busy() { "The first scan is running." } else { "Not scanned yet. Press s to scan. A scan changes nothing." };
             f.render_widget(Paragraph::new(text).fg(DIM), list);
         } else if self.tab == CHARTS {
             self.draw_charts(f, list);
@@ -1189,7 +1420,15 @@ impl App {
         self.draw_foot(f, foot);
         self.draw_popup(f);
         if let Some(r) = self.hovered() {
-            f.buffer_mut().set_style(r, Style::new().bg(Color::Indexed(237)));
+            let buf = f.buffer_mut();
+            for p in r.intersection(buf.area).positions() {
+                let c = &mut buf[p];
+                c.bg = Color::Indexed(237);
+                // The terminal's own text color can be black.
+                if c.fg == Color::Reset {
+                    c.fg = Color::Indexed(255);
+                }
+            }
         }
     }
 
@@ -1199,17 +1438,16 @@ impl App {
         f.render_widget(block, area);
         f.render_widget(Line::from(vec!["▟▙ ".fg(ACCENT), "diskbroom".bold()]), Rect { height: 1, ..inner });
         let mut areas = vec![];
-        for (i, s) in self.servers().iter().enumerate() {
-            let r = Rect { y: inner.y + 2 + 3 * i as u16, height: 2, ..inner };
-            if r.bottom() > inner.bottom() {
-                break;
-            }
+        let fit = (inner.height as usize).saturating_sub(1) / 3;
+        self.first_server = self.first_server.min(self.server).max((self.server + 1).saturating_sub(fit));
+        for (i, s) in self.servers().iter().enumerate().skip(self.first_server).take(fit) {
+            let r = Rect { y: inner.y + 2 + 3 * (i - self.first_server) as u16, height: 2, ..inner };
             let pct = fullest(&s["summary"]).map(|d| d.0);
             let on = i == self.server;
             let right = if s["status"]["phase"] != "idle" { "busy".into() } else { pct.map_or(String::new(), |p| format!("{p:.0}%")) };
             let w = r.width as usize;
-            let name: String = s["name"].as_str().unwrap_or("").chars().take(w - right.len() - 3).collect();
-            let gap = " ".repeat(w - 2 - name.chars().count() - right.len());
+            let name = cut(s["name"].as_str().unwrap_or(""), w - right.len() - 3, false);
+            let gap = " ".repeat(w - 2 - width(&name) - right.len());
             let style = if on { Style::new().bold() } else { Style::new().fg(DIM) };
             let mut lines = vec![Line::from(vec![Span::styled(if on { "▌ " } else { "  " }, ACCENT), Span::styled(name, style), gap.into(), Span::styled(right, DIM)])];
             if let Some(p) = pct {
@@ -1228,7 +1466,7 @@ impl App {
         if !wide && self.servers().len() > 1 {
             title.push(Span::styled(format!("[{}/{}] ", self.server + 1, self.servers().len()), ACCENT));
         }
-        title.push(s["name"].as_str().unwrap_or("diskbroom").to_string().bold());
+        title.push(plain(s["name"].as_str().unwrap_or("diskbroom")).into_owned().bold());
         if let Some(t) = m["time"].as_u64() {
             title.push(Span::styled(format!("  {} · {} files, scanned {}", m["os"].as_str().unwrap_or(""), count(m["files"].as_u64().unwrap_or(0)), ago(t)), DIM));
         }
@@ -1236,12 +1474,14 @@ impl App {
         if let Some((pct, d)) = fullest(m) {
             let n = |k: &str| d[k].as_u64().unwrap_or(0);
             let text = format!(" {pct:.0}% of {}, {} free", size(n("total")), size(n("avail")));
-            let mount = format!("{} ", d["mount"].as_str().unwrap_or(""));
-            let w = (area.width as usize).saturating_sub(text.chars().count() + mount.chars().count()).min(60);
+            let mount = format!("{} ", tail(d["mount"].as_str().unwrap_or(""), 20));
+            let w = (area.width as usize).saturating_sub(width(&text) + width(&mount)).min(60);
             lines.push(Line::from([vec![Span::styled(mount, DIM)], meter(pct, w), vec![text.into()]].concat()));
             let (safe, check) = (m["safe"].as_u64().unwrap_or(0), m["review"].as_u64().unwrap_or(0));
             lines.push(Line::from(vec!["You can free ".into(), size(safe + check).bold().fg(ACCENT), Span::styled(format!(", {} of it is safe", size(safe)), DIM)]));
         }
+        let top = area.height.min(lines.len() as u16);
+        f.render_widget(Text::from(std::mem::take(&mut lines)), area);
         let st = &s["status"];
         if self.busy() {
             let (b, used) = (st["bytes"].as_u64().unwrap_or(0), st["used"].as_u64().unwrap_or(0));
@@ -1251,7 +1491,7 @@ impl App {
             let share = if used > 0 && !clean { b as f64 / used as f64 } else { 0.0 };
             lines.push(Line::from([vec![Span::styled(if clean { "Cleaning " } else { "Scanning " }, Style::new().bold().fg(ACCENT))], bar(share, 24, ACCENT), vec![Span::styled(text, DIM)]].concat()));
         } else if let Some(e) = st["error"].as_str() {
-            lines.push(Line::styled(e.to_string(), BAD));
+            lines.push(Line::styled(plain(e).into_owned(), BAD));
         } else if let Some(l) = &self.loaded {
             let mut facts = vec![];
             if let Some(d) = l.plan["full_in_days"].as_u64().filter(|d| *d < 730) {
@@ -1274,13 +1514,13 @@ impl App {
             }
             lines.push(Line::styled(facts.join(" · "), DIM));
         }
-        f.render_widget(Text::from(lines), area);
+        // This one may be long, such as an error of ssh.
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), Rect { y: area.y + top, height: area.height - top, ..area });
     }
 
     fn draw_tabs(&mut self, f: &mut Frame, area: Rect) {
         let short = area.width < 72;
         let mut x = area.x;
-        self.tab_areas.clear();
         for (i, t) in TABS.iter().enumerate() {
             let t = if short { t.split(' ').next().unwrap() } else { t };
             let text = format!("{} {t}", i + 1);
@@ -1297,7 +1537,7 @@ impl App {
         if self.typing || !self.filter.is_empty() {
             let [top, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
             let hint = format!("  {} found, esc ends the filter", self.rows.len());
-            f.render_widget(Line::from(vec!["Filter ".fg(ACCENT).bold(), self.filter.clone().into(), if self.typing { "█" } else { "" }.fg(ACCENT), hint.fg(DIM)]), top);
+            f.render_widget(Line::from(vec!["Filter ".fg(ACCENT).bold(), plain(&self.filter).into_owned().into(), if self.typing { "█" } else { "" }.fg(ACCENT), hint.fg(DIM)]), top);
             self.buttons.push((top, KeyEvent::from(KeyCode::Char('/'))));
             area = rest;
         }
@@ -1309,7 +1549,24 @@ impl App {
                 _ => "All disks".into(),
             };
             let (mut line, mut x) = (Vec::<Span>::new(), top.x);
+            // Of a deep path only the end is shown, as much as leaves room for the order.
+            let mut room = (top.width as usize).saturating_sub(20);
+            let deep = self.at.iter().rev().take_while(|p| {
+                let w = width(p) + 1;
+                let ok = w <= room;
+                room = room.saturating_sub(w);
+                ok
+            }).count().max(1);
+            let hide = self.at.len().saturating_sub(deep);
             for (n, part) in std::iter::once(root).chain(self.at.iter().cloned()).enumerate() {
+                if n > 0 && n <= hide {
+                    if n == hide {
+                        line.push("/…".fg(DIM));
+                        x += 2;
+                    }
+                    continue;
+                }
+                let part = cut(&part, (top.width as usize).saturating_sub(24), false);
                 // A disk such as "/" already ends with the slash.
                 let text = match line.last() {
                     None => part,
@@ -1317,7 +1574,8 @@ impl App {
                     Some(s) if s.content.ends_with('/') => part,
                     Some(_) => format!("/{part}"),
                 };
-                let w = text.chars().count() as u16;
+                let text = plain(&text).into_owned();
+                let w = width(&text) as u16;
                 self.crumbs.push((Rect { x, width: w.min(top.right().saturating_sub(x)), ..top }, n));
                 x = x.saturating_add(w);
                 line.push(Span::styled(text, Style::new().bold()));
@@ -1339,7 +1597,10 @@ impl App {
             area = rest;
         }
         // The full reasons of the current row, which the list itself may cut.
-        let note = self.rows.get(self.cursor[self.tab]).filter(|_| self.tab <= CLEAN).map(|r| if r.path || r.note.is_empty() { r.name.clone() } else { format!("{}\n{}", r.name, r.note) });
+        let note = self.rows.get(self.cursor[self.tab]).filter(|_| self.tab <= CLEAN || self.tab == HISTORY).map(|r| {
+            let name = cut(&r.name, 2 * area.width.saturating_sub(4) as usize, true);
+            if r.path && !matches!(r.act, Act::None) || r.note.is_empty() { name } else { format!("{}\n{}", tail(&name, area.width as usize), plain(&r.note)) }
+        });
         if let Some(note) = note.filter(|_| area.height > 9) {
             let [rest, info] = Layout::vertical([Constraint::Min(0), Constraint::Length(3)]).areas(area);
             let block = Block::new().borders(ratatui::widgets::Borders::TOP).border_style(Color::Indexed(238));
@@ -1373,15 +1634,15 @@ impl App {
                 Some(false) => ("check ", WARN),
                 None => ("", DIM),
             };
-            let left: usize = l.iter().map(|s| s.content.chars().count()).sum();
+            let left: usize = l.iter().map(Span::width).sum();
             let room = w.saturating_sub(left + right.len() + tag.0.len() + if barw > 0 { barw + 3 } else { 2 });
             let name = if r.path { tail(&r.name, room) } else { fit(&r.name, room) };
-            let used = name.chars().count();
+            let used = width(&name);
             l.push(Span::styled(name, if matches!(r.act, Act::None) && marks { Style::new().fg(DIM) } else if on { Style::new().bold() } else { Style::new() }));
             // Notes fill whatever room the name leaves.
             let free = room - used;
             let note: String = if free > 8 { fit(&format!("  {}", r.note), free) } else { String::new() };
-            let pad = free - note.chars().count();
+            let pad = free - width(&note);
             l.push(Span::styled(note, if on { Color::Indexed(250) } else { FAINT }));
             l.push(" ".repeat(pad + 1).into());
             l.push(Span::styled(tag.0, tag.1));
@@ -1402,7 +1663,7 @@ impl App {
 
     fn draw_charts(&self, f: &mut Frame, area: Rect) {
         let l = self.loaded.as_ref().unwrap();
-        let [top, bottom] = Layout::vertical([Constraint::Length(12), Constraint::Min(6)]).areas(area);
+        let [top, bottom] = Layout::vertical([Constraint::Length(12), Constraint::Min(if area.height < 18 { 0 } else { 6 })]).areas(area);
         let [left, right] = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).spacing(3).areas(top);
         let bars = |title: &str, rows: Vec<(String, u64, Color)>, width: u16| -> Text<'static> {
             let max = rows.iter().map(|r| r.1).max().unwrap_or(1).max(1) as f64;
@@ -1420,10 +1681,11 @@ impl App {
         f.render_widget(bars("File types on disk", k, right.width), right);
         // One bar for everything, split by how long ago it changed.
         let a = &l.scan.ages;
-        let steps = [a.total - a.older[0].min(a.total), a.older[0] - a.older[1], a.older[1] - a.older[2], a.older[2] - a.older[3], a.older[3]];
+        let less = |x: u64, y: u64| x.saturating_sub(y);
+        let steps = [less(a.total, a.older[0]), less(a.older[0], a.older[1]), less(a.older[1], a.older[2]), less(a.older[2], a.older[3]), a.older[3]];
         let [_, title, strip, key] = Layout::vertical([Constraint::Min(0), Constraint::Length(1), Constraint::Length(1), Constraint::Length(1)]).areas(left);
         f.render_widget("When files last changed".bold(), title);
-        let spans: Vec<Span> = steps.iter().zip(AGES).map(|(v, (c, _))| Span::styled("█".repeat((v * strip.width as u64 / a.total.max(1)) as usize), c)).collect();
+        let spans: Vec<Span> = steps.iter().zip(AGES).map(|(v, (c, _))| Span::styled("█".repeat((*v as f64 / a.total.max(1) as f64 * f64::from(strip.width)) as usize), c)).collect();
         f.render_widget(Line::from(spans), strip);
         let legend = AGES.iter().flat_map(|(c, n)| [Span::styled("■", *c), Span::styled(format!("{} ", n.replace("last ", "").replace("over a year", "older").replace("90 days-1 year", "90 d-1 y").replace(" days", " d")), DIM)]);
         f.render_widget(Line::from(legend.collect::<Vec<_>>()), key);
@@ -1448,8 +1710,8 @@ impl App {
 
     fn draw_foot(&mut self, f: &mut Frame, area: Rect) {
         let [status, keys] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).horizontal_margin(1).areas(area);
-        if let Some((t, ok, at)) = &self.toast && at.elapsed() < Duration::from_secs(5) {
-            f.render_widget(Line::styled(t.clone(), Style::new().fg(if *ok { GOOD } else { BAD }).bold()), status);
+        if let Some((t, ok, at)) = &self.toast && *at > Instant::now() {
+            f.render_widget(Line::styled(cut(t, status.width as usize, false), Style::new().fg(if *ok { GOOD } else { BAD }).bold()), status);
         } else if !self.basket.is_empty() {
             let sel = without_nested(&self.basket);
             let total: u64 = sel.iter().map(|p| p.size).sum();
@@ -1457,9 +1719,9 @@ impl App {
             self.buttons.push((status, KeyEvent::from(KeyCode::Char('c'))));
         }
         let hints: &[(&str, &str)] = match self.tab {
-            FOLDERS => &[("space", "select"), ("enter", "open"), ("←", "back"), ("o", "order"), ("c", "clean"), ("p", "keep"), ("s", "scan"), ("/", "filter"), ("tab", "next"), ("?", "help"), ("q", "quit")],
-            CLEAN => &[("space", "select"), ("enter", "expand"), ("a", "all safe"), ("d", "age"), ("c", "clean"), ("p", "keep"), ("s", "scan"), ("/", "filter"), ("tab", "next"), ("?", "help"), ("q", "quit")],
-            _ => &[("space", "select"), ("c", "clean"), ("p", "keep"), ("s", "scan"), ("n", "add server"), ("[ ]", "server"), ("tab", "next"), ("?", "help"), ("q", "quit")],
+            FOLDERS => &[("space", "select"), ("enter", "open"), ("←", "back"), ("c", "clean"), ("?", "help"), ("q", "quit"), ("s", "scan"), ("/", "filter"), ("o", "order"), ("p", "keep"), ("tab", "next")],
+            CLEAN => &[("space", "select"), ("enter", "expand"), ("c", "clean"), ("?", "help"), ("q", "quit"), ("s", "scan"), ("/", "filter"), ("a", "all safe"), ("d", "age"), ("p", "keep"), ("tab", "next")],
+            _ => &[("space", "select"), ("c", "clean"), ("?", "help"), ("q", "quit"), ("s", "scan"), ("n", "add server"), ("[ ]", "server"), ("p", "keep"), ("tab", "next")],
         };
         let mut l = vec![];
         let mut used = 0;
@@ -1474,7 +1736,7 @@ impl App {
             };
             let x = keys.x + used as u16;
             used += k.chars().count() + t.len() + 3;
-            if used > keys.width as usize {
+            if used > keys.width as usize + 2 {
                 break;
             }
             self.buttons.push((Rect { x, width: keys.x + used as u16 - x - 2, ..keys }, KeyEvent::from(key)));
@@ -1489,13 +1751,14 @@ impl App {
         // Buttons on the last line, as (text, key).
         let mut ends: Vec<(&str, KeyCode)> = vec![("esc close", KeyCode::Esc)];
         let mut form_rows = 0;
+        let mut problem = (String::new(), BAD);
         let (title, lines, width): (&str, Vec<Line>, u16) = match p {
             Popup::Help => {
                 let keys = [
                     ("↑ ↓  j k", "move"), ("space", "select or unselect"), ("enter  →", "open a group or folder"), ("←  backspace", "folder up"),
                     ("tab  1-6", "switch view"), ("[  ]", "switch server"), ("a", "select everything safe"), ("r", "back to the smart selection"), ("x  esc", "clear the selection"),
                     ("d", "age limit: 7, 30 or 90 days"), ("p", "always keep this, or allow it again"), ("c", "clean what is selected"),
-                    ("s", "scan this server, or stop the scan"), ("f", "full scan, reads every file again"), ("S", "scan every server"), ("n", "add a server"), ("q", "quit"), ("shift ↑ ↓", "select a range"), ("ctrl+a", "select the whole list"), ("/", "filter the list"), ("o", "folders by size or number of files"),
+                    ("s", "scan this server, or stop the scan"), ("f", "full scan, reads every file again"), ("S", "scan every server"), ("n", "add a server"), ("R", "take this server off the list"), ("q", "quit"), ("ctrl+z", "back to the shell, fg returns"), ("shift ↑ ↓", "select a range"), ("ctrl+a", "select the whole list"), ("/", "filter the list"), ("o", "folders by size or number of files"),
                     ("mouse", "click, drag over boxes, right click selects"),
                 ];
                 ("Keys", keys.iter().map(|(k, t)| Line::from(vec![Span::styled(format!("{k:<15}"), Style::new().fg(ACCENT).bold()), Span::raw(*t)])).collect(), 58)
@@ -1504,34 +1767,35 @@ impl App {
                 ends = vec![("y leave", KeyCode::Char('y')), ("esc stay", KeyCode::Esc)];
                 vec!["A scan or cleanup is still running and would stop.".into()]
             }, 56),
+            Popup::Remove(_, name) => {
+                ends = vec![("y take off", KeyCode::Char('y')), ("esc go back", KeyCode::Esc)];
+                ("Take a server off the list", vec![vec![cut(name, 54, false).bold()].into(), "Its scans, history and saved login are forgotten here.".into(), "Nothing on the server itself changes.".into()], 56)
+            }
             Popup::Confirm => {
                 let sel = without_nested(&self.basket);
-                let mut groups: BTreeMap<(&str, u64), (usize, u64, bool)> = BTreeMap::new();
+                // Title or path, age limit; then number, size, safe, and the path of the first.
+                let mut groups: BTreeMap<(&str, u64), (usize, u64, bool, &str)> = BTreeMap::new();
                 for p in &sel {
                     let title = if p.rule == "custom" { p.path.as_str() } else { p.title.as_str() };
-                    let e = groups.entry((title, p.days)).or_insert((0, 0, p.safe));
+                    let e = groups.entry((title, p.days)).or_insert((0, 0, p.safe, if p.rule == "custom" { "" } else { &p.path }));
                     (e.0, e.1) = (e.0 + 1, e.1 + p.size);
                 }
                 let mut g: Vec<_> = groups.into_iter().collect();
                 g.sort_by_key(|x| std::cmp::Reverse(x.1.1));
                 let total: u64 = sel.iter().map(|p| p.size).sum();
-                let room = (f.area().height as usize).saturating_sub(12).max(1);
-                let mut l = vec![Line::from(vec!["Free ".into(), size(total).bold().fg(ACCENT), format!(" on {}? ", self.current()["name"].as_str().unwrap_or("")).into(), "There is no trash to restore from.".fg(DIM)]), "".into()];
-                let more = g.len().saturating_sub(room);
-                for ((t, days), (n, v, safe)) in g.into_iter().take(room) {
-                    let extra = if days > 0 { format!(", older than {days} days") } else if n > 1 { format!(", {n} items") } else { String::new() };
-                    l.push(Line::from(vec![format!("{:>8}  ", size(v)).bold(), Span::styled(if safe { "safe  " } else { "check " }, if safe { GOOD } else { WARN }), tail(t, 44).into(), Span::styled(extra, DIM)]));
-                }
-                if more > 0 {
-                    l.push(Line::styled(format!("and {more} more"), DIM));
-                }
+                let mut l = vec![Line::from(vec!["Free ".into(), size(total).bold().fg(ACCENT), format!(" on {}?", plain(self.current()["name"].as_str().unwrap_or(""))).into()]), "There is no trash to restore from.".fg(DIM).into()];
                 if sel.iter().any(|p| p.rule == "custom" && rules::program(&p.path)) {
-                    l.push("".into());
-                    l.push(Line::styled("Some of these belong to an installed program and may break it.", BAD));
+                    l.push(Line::styled("Some of these belong to a program and may break it.", BAD));
                 }
                 if sel.iter().any(|p| !p.safe) {
-                    l.push("".into());
-                    l.push(Line::styled("Items marked check may not come back by themselves.", WARN));
+                    l.push(Line::styled("What is marked check may not come back.", WARN));
+                }
+                l.push("".into());
+                let room = (f.area().width.min(96) as usize).saturating_sub(20);
+                for ((t, days), (n, v, safe, path)) in g {
+                    let extra = if days > 0 { format!(", older than {days} days") } else if n > 1 { format!(", {n} items") } else { String::new() };
+                    let name = if n == 1 && !path.is_empty() { fit(&format!("{t}  {path}"), room.saturating_sub(extra.len())) } else { tail(t, room.saturating_sub(extra.len())) };
+                    l.push(Line::from(vec![format!("{:>8}  ", size(v)).bold(), Span::styled(if safe { "safe  " } else { "check " }, if safe { GOOD } else { WARN }), name.into(), Span::styled(extra, DIM)]));
                 }
                 ends = vec![("y delete", KeyCode::Char('y')), ("esc go back", KeyCode::Esc)];
                 ("Clean up", l, 92)
@@ -1562,26 +1826,37 @@ impl App {
                     let t = |k: &str| h[k].as_str().unwrap_or("");
                     l.push(Line::from(vec![mark(form.at == form_rows + i), tail(t("name"), 30).bold(), Span::styled(format!("  {}", t("from")), DIM)]));
                 }
+                problem = if form.sent { ("Saving".into(), DIM) } else { (form.error.clone(), BAD) };
                 ends = vec![("enter save and scan", KeyCode::Enter), ("esc cancel", KeyCode::Esc)];
                 ("Add a server", l, 66)
             }
         };
-        let area = f.area();
-        let (w, h) = ((width + 4).min(area.width), (lines.len() as u16 + 6).min(area.height));
+        // The message line below stays readable.
+        let area = Rect { height: f.area().height - 2, ..f.area() };
+        let (w, h) = ((width + 4).min(area.width), (lines.len() as u16).saturating_add(6).min(area.height));
         let r = Rect { x: (area.width - w) / 2, y: (area.height - h) / 2, width: w, height: h };
-        let block = Block::bordered().border_type(BorderType::Rounded).border_style(ACCENT).title(format!(" {title} ").bold()).title_alignment(Alignment::Left).padding(Padding::uniform(1));
+        let space = if h < area.height { Padding::uniform(1) } else { Padding::horizontal(1) };
+        let block = Block::bordered().border_type(BorderType::Rounded).border_style(ACCENT).title(format!(" {title} ").bold()).title_alignment(Alignment::Left).padding(space);
         f.render_widget(Clear, r);
         let inner = block.inner(r);
         f.render_widget(block, r);
-        let [text, foot] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
-        let last = lines.len();
-        f.render_widget(Paragraph::new(lines), text);
-        if form_rows > 0 {
-            // The known servers stand two lines below the fields.
+        let [text, note, foot] = Layout::vertical([Constraint::Min(0), Constraint::Length(1), Constraint::Length(1)]).areas(inner);
+        let (all, room) = (lines.len(), text.height as usize);
+        if let Popup::Add(form) = p {
+            // The known servers stand two lines below the fields. The cursor stays in view.
+            let line = if form.at < form_rows { form.at } else { form.at + 2 };
+            self.scroll = self.scroll.min(line).max((line + 1).saturating_sub(room));
             let at = |n: usize| if n < form_rows { n } else { n - 2 };
-            let rows = (0..last).filter(|n| *n < form_rows || *n >= form_rows + 2);
-            self.form_areas = rows.filter(|n| *n < text.height as usize).map(|n| (Rect { y: text.y + n as u16, height: 1, ..text }, at(n))).collect();
+            let rows = (self.scroll..all).take(room).enumerate().filter(|(_, n)| *n < form_rows || *n >= form_rows + 2);
+            self.form_areas = rows.map(|(y, n)| (Rect { y: text.y + y as u16, height: 1, ..text }, at(n))).collect();
         }
+        self.scroll = self.scroll.min(all.saturating_sub(room));
+        f.render_widget(Paragraph::new(lines).scroll((self.scroll as u16, 0)), text);
+        if problem.0.is_empty() && all > room {
+            problem = (format!("↑ ↓ lines {}-{} of {all}", self.scroll + 1, self.scroll + room), DIM);
+        }
+        f.render_widget(Span::styled(cut(&problem.0, note.width as usize, false), problem.1), note);
+        self.shown.get_or_insert_with(Instant::now);
         let mut x = foot.x;
         self.buttons.clear();
         for (i, (t, key)) in ends.into_iter().enumerate() {
@@ -1594,6 +1869,21 @@ impl App {
         }
         self.popup_area = r;
     }
+}
+
+/// What a cleanup did, for its entry in the history, and whether all of it went well.
+fn outcome(h: &Value) -> (String, bool) {
+    let items = h["items"].as_array().map_or(&[][..], |v| v);
+    let left: Vec<&Value> = items.iter().filter(|i| !i["error"].is_null()).collect();
+    let mut text = format!("Freed {}.", size(h["freed"].as_u64().unwrap_or(0)));
+    if let Some(i) = left.first() {
+        let name = i["path"].as_str().filter(|p| !p.is_empty()).or(i["rule"].as_str()).unwrap_or("");
+        text += &format!(" {} of {} not fully removed: {}, {name}", left.len(), items.len(), i["error"].as_str().unwrap_or(""));
+    }
+    if let Some(e) = h["error"].as_str() {
+        text += &format!(" {e}");
+    }
+    (text, left.is_empty() && h["error"].is_null())
 }
 
 fn hand(path: &str, size: u64) -> Pick {
@@ -1612,10 +1902,48 @@ fn fullest(summary: &Value) -> Option<(f64, &Value)> {
     list.into_iter().map(|d| (pct(d), d)).max_by(|a, b| a.0.total_cmp(&b.0))
 }
 
+fn enter() -> Result<(), Error> {
+    enable_raw_mode()?;
+    execute!(std::io::stdout(), EnterAlternateScreen, terminal::Clear(ClearType::All), event::EnableMouseCapture, event::EnableBracketedPaste)
+}
+/// Gives the terminal back as it was.
+fn restore() {
+    let _ = execute!(std::io::stdout(), event::DisableBracketedPaste, event::DisableMouseCapture, LeaveAlternateScreen, Show);
+    let _ = disable_raw_mode();
+}
+
+fn signals(list: &[i32]) -> libc::sigset_t {
+    // SAFETY: `set` is made valid by sigemptyset before it is used.
+    unsafe {
+        let mut set = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        list.iter().for_each(|s| _ = libc::sigaddset(&mut set, *s));
+        set
+    }
+}
+
+/// Stops this program like any other in the shell. Where no shell could wake it again, the kernel ignores the stop.
+fn suspend() {
+    let stop = signals(&[libc::SIGTSTP]);
+    // SAFETY: the set is valid, and the signal goes to this thread only.
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &stop, std::ptr::null_mut());
+        libc::raise(libc::SIGTSTP);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &stop, std::ptr::null_mut());
+    }
+}
+
 pub fn run(cfg: hub::Config) -> Result<(), Error> {
-    if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+    if !std::io::stdout().is_terminal() {
         return Err(Error::other("the terminal screen needs a terminal, for example: ssh -t host diskbroom tui"));
     }
+    if std::env::var("TERM").is_ok_and(|t| t == "dumb") {
+        return Err(Error::other("this terminal (TERM=dumb) cannot show a screen, the web page can: diskbroom serve"));
+    }
+    // Blocked here and so in every thread, these signals arrive as messages, and the terminal is given back first.
+    let caught = signals(&[libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTSTP, libc::SIGCONT]);
+    // SAFETY: the set is valid, and no other thread runs yet.
+    unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &caught, std::ptr::null_mut()) };
     let (client, own) = connect(cfg)?;
     let (tx, rx) = channel();
     let (wake, woken) = channel();
@@ -1627,34 +1955,92 @@ pub fn run(cfg: hub::Config) -> Result<(), Error> {
                 return;
             }
         }
+        // The terminal is gone.
+        let _ = keys.send(Msg::Signal(libc::SIGHUP));
+    });
+    let sent = tx.clone();
+    std::thread::spawn(move || {
+        loop {
+            let mut n = 0;
+            // SAFETY: both pointers are valid.
+            unsafe { libc::sigwait(&caught, &mut n) };
+            let _ = sent.send(Msg::Signal(n));
+            if ![libc::SIGTSTP, libc::SIGCONT].contains(&n) {
+                // A terminal that takes no output must not keep the program alive.
+                std::thread::sleep(Duration::from_secs(2));
+                std::process::exit(128 + n);
+            }
+        }
     });
     std::thread::spawn(move || poll(&client, &tx, &woken));
 
-    let mut term = ratatui::try_init()?;
-    let _ = execute!(std::io::stdout(), event::EnableMouseCapture, event::EnableBracketedPaste);
-    let mut r = Ok(());
-    while !app.quit && r.is_ok() {
-        r = term.draw(|f| app.draw(f)).map(|_| ());
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore();
+        hook(info);
+    }));
+    let r = enter().and_then(|()| screen(&mut app, &rx));
+    restore();
+    if let Ok(Some(n)) = r {
+        std::process::exit(128 + n);
+    }
+    r.map(|_| ())
+}
+
+/// Draws and waits until somebody leaves. Returns the signal that ended it, if one did.
+fn screen(app: &mut App, rx: &Receiver<Msg>) -> Result<Option<i32>, Error> {
+    // A new one draws everything. Its own `clear` would ask the terminal for the cursor, and wait for the answer in vain.
+    // It is never dropped either: that prints an error when the terminal is gone, which would crash. `restore` shows the cursor.
+    let new = || Terminal::new(CrosstermBackend::new(std::io::stdout())).map(ManuallyDrop::new);
+    let mut term = new()?;
+    let mut held = None;
+    while !app.quit {
+        term.draw(|f| app.draw(f))?;
         // Nothing is drawn until something happens. A message on screen needs one more frame to go away.
-        let first = if app.toast.is_some() { rx.recv_timeout(Duration::from_secs(5)).ok() } else { rx.recv().ok() };
-        if app.toast.as_ref().is_some_and(|t| t.2.elapsed() >= Duration::from_secs(5)) {
-            app.toast = None;
-        }
-        let mut next = first;
+        let wait = |app: &App| match &app.toast {
+            Some(t) => rx.recv_timeout(t.2.saturating_duration_since(Instant::now())).ok(),
+            None => rx.recv().ok(),
+        };
+        let mut next = held.take().or_else(|| wait(app));
         // A mouse that only moves inside one row changes nothing on screen.
         while let Some(Msg::Input(Event::Mouse(m))) = &next && m.kind == MouseEventKind::Moved {
             let before = app.hovered();
             app.mouse = Position::new(m.column, m.row);
-            if app.hovered() != before || app.toast.is_some() {
+            if app.hovered() != before {
                 break;
             }
-            next = rx.recv().ok();
+            next = wait(app);
         }
-        next.into_iter().chain(rx.try_iter()).for_each(|m| app.take(m));
+        app.toast.take_if(|t| t.2 <= Instant::now());
+        let mut first = true;
+        while let Some(m) = next {
+            // A click means what is on screen, so what came before it is drawn first.
+            if !first && matches!(&m, Msg::Input(Event::Mouse(e)) if matches!(e.kind, MouseEventKind::Down(_))) {
+                held = Some(m);
+                break;
+            }
+            first = false;
+            match m {
+                Msg::Signal(libc::SIGTSTP) => app.suspend = true,
+                Msg::Signal(libc::SIGCONT) => {
+                    // The shell may have changed the terminal meanwhile.
+                    restore();
+                    enter()?;
+                    term = new()?;
+                }
+                Msg::Signal(n) => return Ok(Some(n)),
+                m => app.take(m),
+            }
+            next = rx.try_recv().ok();
+        }
+        if std::mem::take(&mut app.suspend) {
+            restore();
+            suspend();
+            enter()?;
+            term = new()?;
+        }
     }
-    let _ = execute!(std::io::stdout(), event::DisableMouseCapture, event::DisableBracketedPaste);
-    ratatui::restore();
-    r
+    Ok(None)
 }
 
 /// Waits on /api/events for instant push updates with zero idle polling, falling back to timers on error.
@@ -1683,7 +2069,6 @@ fn poll(client: &Client, tx: &Sender<Msg>, woken: &Receiver<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
     fn app() -> (App, Receiver<Msg>) {
@@ -1709,7 +2094,6 @@ mod tests {
     }
     fn press(a: &mut App, keys: &str) {
         for c in keys.chars() {
-            a.rows = a.build_rows();
             a.take(Msg::Input(Event::Key(KeyEvent::new(if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) }, KeyModifiers::NONE))));
         }
     }
@@ -1779,7 +2163,7 @@ mod tests {
         // One click on the arrow opens a group.
         let (x, y) = spot(&mut a, "▸");
         click(&mut a, left, x, y);
-        assert_eq!(a.open.len(), 1);
+        assert_eq!(a.opened.len(), 1);
         a.basket.clear();
         let (x, y) = spot(&mut a, "□");
         click(&mut a, left, x, y);
@@ -1811,12 +2195,12 @@ mod tests {
         press(&mut a, "2/npm");
         assert!(a.build_rows().iter().any(|r| r.name.ends_with(".npm")) && a.build_rows().len() == 1);
         press(&mut a, "\nx");
-        a.rows = a.build_rows();
         a.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
         assert_eq!(a.basket.len(), 1);
         a.key(KeyEvent::from(KeyCode::Esc));
         assert!(a.filter.is_empty() && a.basket.len() == 1);
         a.state["servers"][0]["gone"] = json!(["/home/u/.npm"]);
+        a.load();
         assert!(a.smart_picks().is_empty(), "what was cleaned is not offered again");
     }
 
@@ -1860,15 +2244,46 @@ mod tests {
         let (mut a, rx) = app();
         press(&mut a, "c\n");
         assert!(a.popup.is_none() && !a.basket.is_empty());
+        // A fast "cy" is typed text, not an answer.
         press(&mut a, "cy");
+        assert!(a.popup.is_some() && !a.basket.is_empty());
+        a.shown = Instant::now().checked_sub(READ);
+        press(&mut a, "y");
         // Nobody listens on that port, so the request fails, which shows that one was sent.
         assert!(a.basket.is_empty() && matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(Msg::Done(Err(_)))));
     }
 
     #[test]
+    fn names_fit_their_column_and_hide_nothing() {
+        assert_eq!((fit("文件夹", 5), tail("文件夹", 5), fit("文件夹", 6)), ("文件…".into(), "…件夹".into(), "文件夹".into()));
+        assert_eq!(fit("a\u{202e}gpj\u{1b}[2J\nb", 50), "a?gpj?[2J?b");
+    }
+
+    #[test]
+    fn answers_about_another_server_change_nothing() {
+        let (mut a, _rx) = app();
+        a.take(Msg::Look("b".into(), "/home".into(), Ok(vec![])));
+        a.take(Msg::Plan("b".into(), json!({"picks": [], "keep": ["/home/u/.npm"]})));
+        assert!(a.looks.is_empty() && a.kept.is_empty() && a.basket.len() == 1);
+    }
+
+    #[test]
+    fn a_new_scan_keeps_the_age_somebody_chose() {
+        let (mut a, _rx) = app();
+        let (mut b, _rx) = app();
+        press(&mut a, "xdda");
+        let days = |a: &App| a.basket.values().find(|p| p.rule == "ai-logs").map(|p| (p.days, p.size));
+        assert_eq!(days(&a), Some((7, 8)));
+        let mut l = b.loaded.take().unwrap();
+        l.plan["picks"] = json!([{"rule": "ai-logs", "cat": "ai", "path": "/tmp/claude-1", "title": "Logs", "safe": true, "days": 30, "size": 6, "on": true, "reasons": []}]);
+        a.take(Msg::Loaded(Ok(l)));
+        assert_eq!(days(&a), Some((7, 8)));
+    }
+
+    #[test]
     fn a_folder_and_its_content_count_once() {
-        let b = ["/a", "/a/b", "/ab"].map(|p| (("custom".to_string(), p.to_string()), hand(p, 1)));
-        assert_eq!(without_nested(&b.into()).iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), ["/a", "/ab"]);
+        let b = ["/a", "/a/b", "/ab"].map(|p| (("custom".to_string(), p.to_string()), hand(p, 1))).into();
+        assert_eq!(without_nested(&b).iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), ["/a", "/ab"]);
     }
 
     #[test]

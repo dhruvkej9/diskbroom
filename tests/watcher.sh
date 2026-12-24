@@ -41,6 +41,32 @@ same "nothing changed" quick
 echo more >> "$root/data/d0/f1"; truncate -s 90000 "$root/disk/x/d0/f1"; ln "$root/disk/x/d100/f1" "$root/disk/x/d200/link"
 same "grown, truncated and linked files" quick
 
+# The watcher stops listening to a file that changes all the time, but only until the next scan.
+often() { python3 -c 'import os, sys, time
+for i in range(int(sys.argv[2])): os.truncate(sys.argv[1], int(sys.argv[3]) + i * 5000); time.sleep(.04)' "$@"; }
+often "$root/disk/x/d300/f2" 10 10000
+same "a file that changes all the time" quick
+often "$root/disk/x/d300/f2" 1 200000
+same "the same file after the scan" quick
+often "$root/disk/x/d300/f2" 10 300000
+
+# A write through a mapping tells the watcher nothing, and a container knows the file under another path.
+truncate -s 500000 "$root/data/d1000/map"; touch -d "200 days ago" "$root/data/d1000/map"; sync "$root/data/d1000"
+mkdir "$tmp/inside" "$tmp/turn"
+unshare --mount sh -c 'mount --bind "$1" "$2" && exec python3 -c "$4" "$2/map" "$3"' _ "$root/data/d1000" "$tmp/inside" "$tmp/turn" '
+import mmap, os, sys, time
+with open(sys.argv[1], "r+b") as f: m = mmap.mmap(f.fileno(), 0)
+open(sys.argv[2] + "/ready", "w").close()
+while not os.path.exists(sys.argv[2] + "/go"): time.sleep(.02)
+m[:] = b"x" * len(m); m.flush()
+open(sys.argv[2] + "/done", "w").close()
+time.sleep(60)' & mapper=$!
+turn() { for _ in $(seq 200); do [ -e "$tmp/turn/$1" ] && return; sleep .05; done; echo "FAILED: no $1"; exit 1; }
+turn ready; sleep 3; scan full > /dev/null
+touch "$tmp/turn/go"; turn done
+same "a mapped file written from inside a container" quick
+kill "$mapper"; wait "$mapper" 2> /dev/null || true
+
 before=$(session)
 echo x > "$root/disk/x/d300/f1"
 umount "$root/disk" || { echo "FAILED: a watched disk cannot be unmounted"; exit 1; }

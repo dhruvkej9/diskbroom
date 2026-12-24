@@ -33,13 +33,40 @@ flowchart TD
 
 Every save of the watcher has a number, and every change carries the number of its save. The cache keeps the number it was made at, so the next scan looks only at later changes.
 
+## Whole folders at once
+
+Most of a disk does not change between two scans. For a folder with subfolders the cache also holds one record for everything below it, made during the last scan that wrote the cache. When nothing below can have changed, the scan takes that record and does not look at the subfolders.
+
+```mermaid
+flowchart TD
+  A[Folder] --> B{Changed itself, or anything below it?}
+  B -->|yes| W[Go through it, subfolder by subfolder]
+  B -->|no| C{Leads to a mount point, a container's upper folder<br/>or a file open for writing?}
+  C -->|yes| W
+  C -->|no| D{Same path, same rules, same home folders,<br/>nothing inside large enough for the list?}
+  D -->|no| W
+  D -->|yes| E[Take the record for all of it]
+```
+
+| Question | Answer |
+|---|---|
+| How does the scan know that nothing below changed? | Each saved folder knows its parent. Before the walk, the scan goes up from every changed folder and marks all folders on the way |
+| A moved folder | The kernel reports the moved folder itself, and both folders around it |
+| Files of 1 MB and more | They are asked about in every scan, so a folder with one is never taken as a whole. The folders beside it are |
+| Ages ("not used for 30 days") | Saved as they were, as in the records of single folders. They can lag by a day at most, because everything is read anew once a day |
+| Files with several names | The record lists them, up to 4,096. Which name counts is decided anew in every scan. If one of them changed, the folder is gone through |
+| Cleanup rules | A folder in which a rule matches is not taken as a whole. Records made with other rules or other home folders do not count |
+| Btrfs subvolumes | A subfolder on another device is always asked about |
+| Damaged records | Every record has a check. When a damaged one lies on the way up from a change, no record of a whole folder is used |
+
 ## Where a change could hide
 
 | Case | What catches it |
 |---|---|
 | A program holds a file open and writes | The kernel reports each write; files open for writing are also read from `/proc` |
 | `truncate` by name, never opened | The watcher listens for `FAN_MODIFY` |
-| Memory-mapped writes | Shared writable maps in `/proc/*/maps` |
+| Memory-mapped writes | Shared writable maps in `/proc/*/maps`. The folder is looked up through `/proc/PID/root`, because a container knows it under another path |
+| A project file such as `Cargo.toml` that is a symlink, and its target comes or goes | Only real files mark a project |
 | File changed through its other hard link | The event names the file itself, so folders with its other names are read again |
 | Second name made, used and deleted between two scans | The event has no folder. The scan must meet the file, or it reads everything |
 | Moved file with several names | The event names the moved file (`FAN_REPORT_TARGET_FID`) |
@@ -51,7 +78,11 @@ Every save of the watcher has a number, and every change carries the number of i
 | Damaged cache file | Each record has a check. A bad record is read from the disk, a bad header means a full scan |
 | Disk unmounted, mounted, or swapped for another | New session: the scan compares dates (see below) |
 
-Known limit: opening a file only to read it is not reported, so the "used" date of a small file can be up to a day old, until the next full scan. Quick scans always had this limit for older files.
+Known limits:
+
+- Opening a file only to read it is not reported, so the "used" date of a small file can be up to a day old, until the next full scan. Quick scans always had this limit for older files.
+- A scan that compares dates (see the table) misses a file with an older date that grew in place while nobody watched. That lasts until the file changes again or the next full scan, at most a day.
+- ext4 reports too few blocks, often 0, for a new file in the instant in which it writes it to the disk. `du` sees the same. A scan asks a second time when a new file seems to have no blocks, which leaves very little of this. What is left lasts until the file changes or the next full scan.
 
 ## Disks that come and go
 
@@ -81,7 +112,7 @@ cargo test --release --no-run
 sudo DISKBROOM_FUZZ_DIR=/mnt/test DISKBROOM_FUZZ_ROUNDS=300 DISKBROOM_FUZZ_SEED=1 target/release/.../diskbroom-... --ignored random_changes
 ```
 
-Result: 6 seeds, each on tmpfs and ext4, 3,600 rounds and 54,980 random changes: no difference. In 91% to 93% of the rounds nothing had to fall back. The rest were the damaged caches and changes that the scan could not place, which it noticed.
+@@FUZZ@@
 
 It found five faults while this was built: a stale record after a change through another name, a name that came and went between two scans, writes through a deleted name, moves of a file with several names, and a watcher that answered a scan before it read the newest events. The last one was in earlier versions too.
 
@@ -95,20 +126,22 @@ ARM server, 2.2 million files, 280,000 folders, warm, incremental mode on, 12 sc
 |---|---|---|---|
 | 0.7.2 | 0.50 s | 0.58 s | 0.76 s |
 | 0.8.0 | 0.37 s | 0.46 s | 0.68 s |
+| 1.0.0 | 0.20 s | 0.21 s | 0.36 s |
 
 ### Where the time goes
 
-One quick scan of 0.36 s:
+One quick scan of 0.20 s:
 
 | Step | Time |
 |---|---|
-| Load rules, mounts and the cache, ask the watcher | 2 ms |
-| Find files that programs have open (`/proc`) | 100 ms |
-| Go through 280,000 saved folders, ask about 15,000 large files | 260 ms |
+| Load rules, mounts and the cache, ask the watcher | 4 ms |
+| Find files that programs have open (`/proc`) | 72 ms |
+| Mark the folders above every change | 1 ms |
+| Go through what is left, ask about 15,000 large files | 125 ms |
 | Write the cache | 0 ms with fewer than 2,000 changes, else about 30 ms |
-| Build the suggestions | 1 ms |
+| Build the suggestions | 2 ms |
 
-Saved totals for whole subtrees could shorten the third step. They are left out: ages depend on today's date, each large file still has to be asked about, and one wrong total would stay unnoticed.
+Programs that ask Docker, snap and APT run next to the walk. Reading `/proc/PID/maps` is most of the second step. The newer `PROCMAP_QUERY` call was tried and saved 4 ms of 63.
 
 ### Where the memory goes
 

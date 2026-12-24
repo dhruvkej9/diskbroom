@@ -38,8 +38,8 @@ thread_local! {
     static LOCAL: UnsafeCell<Local> = const { UnsafeCell::new(EMPTY) };
 }
 
-/// Blocks of ended threads. More than this many never wait here, because a scan runs at most four threads.
-static LEFT_BEHIND: Mutex<[Option<Local>; 8]> = Mutex::new([const { None }; 8]);
+/// Blocks of ended threads. More than this many hardly ever wait here: a scan runs four threads, and a few more that only wait.
+static LEFT_BEHIND: Mutex<[Option<Local>; 16]> = Mutex::new([const { None }; 16]);
 
 /// # Safety
 /// Call it before the first extra thread starts. A thread that does not see the switch yet would hand a piece of a
@@ -53,6 +53,10 @@ pub fn leave() {
     LOCAL.with(|p| {
         // SAFETY: only this thread reaches its own `LOCAL`, and nothing below allocates.
         let p = unsafe { &mut *p.get() };
+        // An empty list would only take the place of a full one.
+        if p.next.is_null() && p.free.iter().all(|b| b.is_null()) {
+            return;
+        }
         if let Some(slot) = LEFT_BEHIND.lock().unwrap().iter_mut().find(|s| s.is_none()) {
             *slot = Some(std::mem::replace(p, Local { asked: true, ..EMPTY }));
         }

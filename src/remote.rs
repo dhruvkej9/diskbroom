@@ -12,6 +12,7 @@ use tokio::process::Command;
 
 pub const ASKPASS_ENV: &str = "DISKBROOM_ASKPASS";
 const RELEASES: &str = "https://github.com/dhruvkej9/diskbroom/releases/download";
+const CANNOT_RUN: &str = "The agent was copied but cannot run there. Is the home folder mounted noexec?";
 const NEED_AGENT: i32 = 97;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Default, Debug)]
@@ -266,10 +267,12 @@ pub async fn run(
         match code {
             Some(0) => return Ok(()),
             Some(NEED_AGENT) if attempt == 0 => upload(s, data, &agents.fetch(first.trim()).await?).await?,
+            // Still not there after the copy.
+            Some(NEED_AGENT) => break,
             _ => return Err(explain(&err, code)),
         }
     }
-    Err("The agent was copied but cannot run there. Is the home folder mounted noexec?".into())
+    Err(CANNOT_RUN.into())
 }
 
 async fn upload(s: &Server, data: &Path, bin: &Path) -> Result<(), String> {
@@ -292,17 +295,20 @@ fn explain(err: &str, code: Option<i32>) -> String {
     let hint = [
         ("REMOTE HOST IDENTIFICATION", "The server's host key changed. If you expected that, remove the old key with ssh-keygen -R."),
         ("Host key verification failed", "The server's host key is not the known one. If you expected that, remove the old key with ssh-keygen -R."),
-        ("Permission denied", "The server did not accept this login."),
+        ("Permission denied", "The server did not accept this login. Check the user and the password, or the key and its passphrase."),
         ("incorrect password", "sudo did not accept the password."),
         ("Could not resolve", "This host name does not exist from here."),
         ("timed out", "The server did not answer in time."),
         ("Connection refused", "Nothing listens on that SSH port."),
         ("No route to host", "The server cannot be reached."),
     ];
-    let hint = hint.iter().find(|(k, _)| err.contains(k)).map(|x| x.1);
+    // Only ssh itself ends with 255. Later the same words are about files on the server.
+    let hint = hint.iter().find(|(k, _)| err.contains(k) && (*k != "Permission denied" || code == Some(255))).map(|x| x.1);
+    let hint = hint.or((code == Some(126) || err.contains("unable to execute")).then_some(CANNOT_RUN));
     match (hint, raw.is_empty()) {
         (Some(h), _) => format!("{h} ({raw})"),
         (None, false) => raw,
+        (None, true) if code == Some(255) => "The connection to the server was lost.".into(),
         (None, true) => format!("The connection ended early (exit code {}).", code.map_or("none".into(), |c| c.to_string())),
     }
 }

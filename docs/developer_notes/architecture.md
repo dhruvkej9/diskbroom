@@ -25,6 +25,8 @@ flowchart LR
 | `src/scan.rs` | Walks the disks and builds the result |
 | `src/cache.rs` | Remembers quiet folders, so the next scan is quick |
 | `src/watch.rs` | Optional: notes which folders change, so a quick scan can skip the rest |
+| `src/ids.rs` | Fast sets of file numbers, and which name of a file counts |
+| `src/pool.rs` | Memory for short scans, by thread |
 | `src/rules.rs` | All cleanup rules and the protected paths |
 | `src/clean.rs` | Deletes, with every check done again |
 | `src/system.rs` | Mounts, open files, Docker, apt, snap, git |
@@ -65,6 +67,10 @@ sequenceDiagram
 
 The browser sends only a rule name, a path and a number of days. The agent decides what the rule does. It opens each parent folder step by step with `O_NOFOLLOW` and deletes relative to that open folder, so swapping a folder for a symlink cannot redirect a cleanup.
 
+Refused as well: a path that is itself a symlink, one that is not written plainly (`..`, `//`), and, for `Remove`, a file or folder that changed after the scan it was picked from. The hub adds the time of that scan to each item. For a folder, only a change of its own list of names or permissions counts, not one deeper inside.
+
+While a cleanup runs, the hub writes each finished item to `scans/<id>.cleaning`. When it was stopped in between, the next start moves these to the history.
+
 A new scan starts after each cleanup, so the page always shows measured numbers.
 
 ## Login
@@ -73,6 +79,8 @@ A new scan starts after each cleanup, so the page always shows measured numbers.
 |---|---|
 | Default | Random 128-bit token, then an `HttpOnly`, `SameSite=Strict` cookie |
 | `--no-login` | Loopback address only, `Host` must be listed with `--public-host` |
+
+A connection on which nothing moves for 150 seconds is closed. An empty token file is replaced by a new token, a damaged server list or list of kept things stops the hub or the cleanup instead of counting as empty.
 
 Both modes need the `X-Diskbroom` header on every change, which other websites cannot send.
 

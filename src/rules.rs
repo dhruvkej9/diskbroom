@@ -1,7 +1,8 @@
 //! The list of known space hogs. A path can only be cleaned "by rule" if it matches a pattern here.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::hash::{Hash, Hasher};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum How {
@@ -388,6 +389,8 @@ pub struct Matcher {
     by_folder: HashMap<String, Vec<(usize, usize)>>,
     /// Rules without any plain name.
     wild: Vec<usize>,
+    /// Changes when a new version or a new home could match other paths.
+    pub mark: u64,
 }
 
 impl Matcher {
@@ -419,7 +422,9 @@ impl Matcher {
                 }
             }
         }
-        Matcher { homes, loose: find("home-loose").expect("rule is in the table"), by_name, by_folder, wild }
+        let mut mark = crate::ids::Quick::default();
+        (env!("CARGO_PKG_VERSION"), &homes).hash(&mut mark);
+        Matcher { mark: mark.finish(), homes, loose: find("home-loose").expect("rule is in the table"), by_name, by_folder, wild }
     }
 
     /// Homes of root and of people (uid 1000 and up), from /etc/passwd.
@@ -476,7 +481,7 @@ impl Matcher {
                     && is_file.unwrap_or_else(|| path.symlink_metadata().is_ok_and(|m| m.is_file())))
             && (rule.beside.is_empty()
                 || self.in_project_area(s)
-                    && path.parent().is_some_and(|d| rule.beside.iter().any(|b| d.join(b).is_file())))
+                    && path.parent().is_some_and(|d| rule.beside.iter().any(|b| d.join(b).symlink_metadata().is_ok_and(|m| m.is_file()))))
     }
 
     pub fn check(&self, rule: &Rule, path: &Path) -> bool {
@@ -514,10 +519,15 @@ const ROOTS: &[&str] = &[
     "/var/www", "/var/spool",
 ];
 
+/// Absolute, without `..`, `.`, double slashes or one at the end.
+pub fn plain(path: &Path) -> bool {
+    let clean: PathBuf = path.components().filter(|c| *c != Component::ParentDir).collect();
+    path.is_absolute() && clean.as_os_str() == path.as_os_str()
+}
+
 /// Why a hand-picked path must not be deleted, or None if it may be.
 pub fn protected(path: &Path, homes: &[String]) -> Option<&'static str> {
-    let clean: PathBuf = path.components().collect();
-    if !path.is_absolute() || clean.as_os_str() != path.as_os_str() || path.components().any(|c| c.as_os_str() == "..") {
+    if !plain(path) {
         return Some("not a plain absolute path");
     }
     if SYSTEM.iter().any(|s| path.starts_with(s)) || SYSTEM.iter().any(|s| Path::new(s).starts_with(path)) {

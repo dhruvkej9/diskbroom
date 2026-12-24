@@ -1,6 +1,7 @@
 mod cache;
 mod clean;
 mod hub;
+mod ids;
 mod pool;
 mod remote;
 mod rules;

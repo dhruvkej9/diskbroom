@@ -20,6 +20,9 @@ pub struct Item {
     path: PathBuf,
     #[serde(default)]
     days: i64,
+    /// When the scan ran in which this was picked.
+    #[serde(default)]
+    seen: i64,
 }
 
 #[derive(Deserialize)]
@@ -171,7 +174,7 @@ impl Cleaner {
             }
         } else {
             let r = rule.ok_or("unknown rule")?;
-            if path.components().any(|c| c == Component::ParentDir) || !self.matcher.check(r, path) {
+            if !rules::plain(path) || !self.matcher.check(r, path) {
                 return Err("this path no longer matches its rule".into());
             }
             if !matches!(r.how, How::Older | How::Truncate) && let Some(why) = self.open.blocks(r, path) {
@@ -194,9 +197,19 @@ impl Cleaner {
         let name = path.file_name().ok_or("bad path")?;
         let explain = |e: Error| match e.raw_os_error() {
             Some(libc::ELOOP | libc::ENOTDIR) => "a symlink is in the way".to_string(),
+            Some(libc::ENOENT) if path.to_string_lossy().contains('\u{fffd}') => "its name is not valid text, so it can only be deleted by hand".to_string(),
+            Some(libc::ENOENT) => "already gone".to_string(),
             _ => e.to_string(),
         };
         let parent = open_parent(path).map_err(explain)?;
+        let top = stat(parent.as_raw_fd(), name).map_err(explain)?;
+        if top.st_mode & libc::S_IFMT == libc::S_IFLNK {
+            return Err("this is a symlink".into());
+        }
+        // A time ahead of the clock says nothing about before or after.
+        if how == How::Remove && it.seen > 0 && top.st_ctime > it.seen && top.st_ctime <= self.now {
+            return Err("changed after the scan, scan again to see what it is now".into());
+        }
         let mut s = Sweep { before: None, open: None, freed: 0, error: None };
         match how {
             How::Truncate => {
@@ -209,7 +222,6 @@ impl Cleaner {
                 s.freed = m.blocks() * 512;
             }
             How::Remove => {
-                stat(parent.as_raw_fd(), name).map_err(explain)?;
                 s.remove(parent.as_raw_fd(), name, path);
             }
             How::Empty | How::Older => {
@@ -220,10 +232,9 @@ impl Cleaner {
                     s.before = Some(self.now - it.days * DAY);
                     s.open = Some(&self.open);
                 }
-                let st = stat(parent.as_raw_fd(), name).map_err(explain)?;
-                if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                if top.st_mode & libc::S_IFMT == libc::S_IFDIR {
                     let fd = open_dir(parent.as_raw_fd(), name).map_err(explain)?;
-                    s.sweep(&fd, path, st.st_dev).map_err(explain)?;
+                    s.sweep(&fd, path, top.st_dev).map_err(explain)?;
                 } else {
                     s.remove(parent.as_raw_fd(), name, path);
                 }
@@ -247,11 +258,11 @@ impl Cleaner {
 
 pub fn run(req: Request, emit: impl Fn(&Value)) {
     let mounts = system::mounts();
-    let c = Cleaner {
+    let mut c = Cleaner {
         matcher: Matcher::load(),
         foreign: mounts.iter().filter(|m| m.foreign()).map(|m| m.path.clone()).collect(),
         mounts: mounts.into_iter().map(|m| m.path).collect(),
-        open: OpenFiles::load(),
+        open: OpenFiles::load(false),
         now: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64),
     };
     let mut total = 0;
@@ -262,6 +273,10 @@ pub fn run(req: Request, emit: impl Fn(&Value)) {
             Err(e) => (0, Some(e)),
         };
         total += freed;
+        // A command can run for minutes. What is in use may be different by then.
+        if it.path.as_os_str().is_empty() && i + 1 < req.items.len() {
+            c.open = OpenFiles::load(false);
+        }
         emit(&json!({"t": "item", "rule": it.rule, "path": it.path.to_string_lossy(), "freed": freed, "error": error}));
     }
     if !req.items.is_empty() {
@@ -283,7 +298,7 @@ mod tests {
         (home, Cleaner { matcher, mounts: vec![], foreign: vec![], open: OpenFiles::default(), now: 0 })
     }
     fn item(rule: &str, path: PathBuf, days: i64) -> Item {
-        Item { rule: rule.into(), path, days }
+        Item { rule: rule.into(), path, days, seen: 0 }
     }
 
     #[test]

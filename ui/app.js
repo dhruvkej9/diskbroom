@@ -1,5 +1,7 @@
 'use strict';
 /* Small DOM helper. Text always goes in as text nodes, because file names can contain anything. */
+/* A line break or a sign that turns the reading direction around could make a name look like another one. */
+const visible = t => typeof t === 'string' ? t.replace(/[\n\r]/g, '↵').replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '�') : t;
 function h(tag, props, ...kids) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(props || {})) {
@@ -9,7 +11,7 @@ function h(tag, props, ...kids) {
     else if (k in el && k !== 'list' && !k.includes('-')) el[k] = v;
     else el.setAttribute(k, v === true ? '' : v);
   }
-  el.append(...kids.flat(9).filter(k => k != null && k !== false));
+  el.append(...kids.flat(9).filter(k => k != null && k !== false).map(visible));
   return el;
 }
 function s(tag, attrs, ...kids) {
@@ -79,9 +81,13 @@ function toast(msg) {
 const attempt = f => async (...a) => { try { await f(...a); } catch (e) { toast(e.message); } };
 
 function route() {
-  const [, id, tab] = location.hash.split('/');
-  return { id: id || null, tab: tab || 'clean' };
+  const [, id, tab, ...at] = location.hash.split('/');
+  let place = [];
+  try { place = at.map(decodeURIComponent); } catch { /* a damaged link opens the first folder */ }
+  return { id: id || null, tab: tab || 'clean', at: place };
 }
+/* The open folder is part of the address, so the back button and a reload work inside folders too. */
+const ZOOM = ['folders', 'charts'], linkTo = (tab, at = ui.at) => ['#', view.id, tab, ...(ZOOM.includes(tab) ? at.map(encodeURIComponent) : [])].join('/');
 const current = () => state?.servers.find(x => x.id === view.id);
 
 /* Which scan the page was last drawn with. */
@@ -163,6 +169,7 @@ async function loadScan() {
     if (item) pick(group, item, true);
   }
   if (key) markKept();
+  if (same && history.at(-2)?.t === 'clean') toast(`Cleanup done, freed ${size(history.at(-2).freed)}`);
 }
 async function warm() {
   for (const sv of state.servers) if (keyFor(sv)) try { await fetchScan(sv); } catch { return; }
@@ -339,6 +346,7 @@ function confirmClean(sel, total) {
 function dialog(build) {
   const d = h('dialog', { onclose: () => d.remove() });
   d.append(...build(() => d.close()).filter(Boolean));
+  d.setAttribute('aria-label', d.querySelector('h2').textContent);
   document.body.append(d);
   d.showModal();
   return d;
@@ -350,17 +358,30 @@ const main = d => [...d.disks].sort((a, b) => pct(b) - pct(a))[0];
 
 function render() {
   view = route();
+  if (ZOOM.includes(view.tab)) ui.at = view.at;
   shown = scanKey;
   untip();
-  if (needLogin) { bar.hidden = true; return app.replaceChildren(loginPage()); }
+  if (needLogin) {
+    bar.hidden = true;
+    /* Coming back from a password manager must not empty the field. */
+    if (!app.querySelector('.login form')) app.replaceChildren(loginPage());
+    return;
+  }
   if (!state) return;
-  const keep = document.activeElement?.dataset?.k, sv = current();
+  const was = document.activeElement, inside = app.contains(was), sv = current();
   document.title = sv ? `${sv.name} · diskbroom` : 'diskbroom';
-  app.replaceChildren(h('div', { className: 'shell' }, sidebar(), h('main', {}, sv ? serverPage(sv) : homePage())));
+  app.replaceChildren(h('div', { className: 'shell' }, sidebar(), h('main', { tabIndex: -1 }, sv ? serverPage(sv) : homePage())));
   drawBar();
-  if (keep) app.querySelector(`[data-k="${CSS.escape(keep)}"]`)?.focus({ preventScroll: true });
+  if (inside) refocus(was);
   if (sv && view.tab === 'folders' && scan) drawMap();
   tick();
+}
+/* Everything is drawn anew, so the keyboard has to be put back where it was, with what was typed. */
+function refocus(was) {
+  const k = was.dataset.k, like = e => e.textContent === was.textContent && e.ariaLabel === was.ariaLabel;
+  const now = k ? app.querySelector(`[data-k="${CSS.escape(k)}"]`) : [...app.querySelectorAll(was.tagName)].find(like);
+  (now && !now.disabled ? now : app.querySelector('main')).focus({ preventScroll: true });
+  if (now?.classList.contains('find') && now.tagName === 'INPUT') { now.value = was.value; now.setSelectionRange(was.selectionStart, was.selectionEnd); }
 }
 /* Updates running jobs in place, so open lists and scroll position stay as they are. */
 function tick() {
@@ -388,7 +409,8 @@ function sidebar() {
     h('button', { className: 'btn flat add', 'aria-label': 'Add server', onclick: () => serverForm() }, icon('plus'), h('span', {}, 'Add server')),
     h('div', { className: 'foot' },
       h('button', { className: 'btn flat icon', title: 'Light or dark', 'aria-label': 'Switch light or dark', onclick: () => { localStorage.theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; theme(); } }, icon('sun')),
-      h('a', { className: 'dim small grow', href: 'https://github.com/dhruvkej9/diskbroom', target: '_blank', rel: 'noopener' }, 'v' + state.version)));
+      h('a', { className: 'dim small grow', href: 'https://github.com/dhruvkej9/diskbroom', target: '_blank', rel: 'noopener' }, 'v' + state.version),
+      state.login && h('button', { className: 'btn flat small', onclick: attempt(async () => { await api('logout', {}); stopWatch(); location.hash = '#/'; location.reload(); }) }, 'Sign out')));
 }
 function theme() {
   document.documentElement.dataset.theme = localStorage.theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
@@ -456,7 +478,7 @@ function serverPage(sv) {
     m && ready && scan.wsl && h('div', { className: 'note' }, 'This is WSL. Windows drives such as /mnt/c are never scanned. Linux reuses the space you free. To give it back to Windows, run ', h('span', { className: 'mono' }, 'wsl --shutdown'), ' and then compact the virtual disk.'),
     m && !ready ? h('p', { className: 'dim' }, 'Loading the last scan') : !m ? !busy && h('div', { className: 'panel empty' }, h('h2', {}, 'Not scanned yet'), h('p', { className: 'dim' }, 'A scan reads file sizes at the lowest priority. It changes nothing.'), h('button', { className: 'btn main', onclick: startScan(sv) }, icon('scan'), 'Scan now'))
       : [summaryPanel(),
-        h('div', { className: 'tabs' }, Object.entries(TABS).map(([k, t]) => h('a', { href: `#/${sv.id}/${k}`, className: view.tab === k ? 'on' : '', 'aria-current': view.tab === k && 'page' }, t))),
+        h('div', { className: 'tabs' }, Object.entries(TABS).map(([k, t]) => h('a', { href: linkTo(k), className: view.tab === k ? 'on' : '', 'aria-current': view.tab === k && 'page' }, t))),
         ({ clean: cleanTab, folders: folderTab, files: filesTab, charts: chartsTab, log: logTab }[view.tab] || cleanTab)()]];
 }
 function cleaned(c) {
@@ -495,15 +517,16 @@ function smartPanel() {
     return { on, total: on.reduce((a, p) => a + p.size, 0) };
   };
   let cur = calc();
+  const goText = () => cur.on.length ? `Clean ${size(cur.total)}` : 'Nothing selected';
   const goBtn = all.length > 0 && h('button', { className: 'btn main', 'data-k': 'smartgo', disabled: !cur.on.length || busy,
-    onclick: () => confirmClean(cur.on.map(p => ({ g: { id: p.rule, title: p.title, safe: p.safe }, it: { path: p.path }, v: p.size, days: p.days })), cur.total) }, icon('trash'), `Clean ${size(cur.total)}`);
+    onclick: () => confirmClean(cur.on.map(p => ({ g: { id: p.rule, title: p.title, safe: p.safe }, it: { path: p.path }, v: p.size, days: p.days })), cur.total) }, icon('trash'), goText());
   const facts = [
     plan.full_in_days != null && plan.full_in_days < 730 ? [h('b', {}, plan.full_in_days < 1 ? 'Full within a day' : `Full in about ${plan.full_in_days} ${plan.full_in_days === 1 ? 'day' : 'days'}`), ` at ${size(plan.per_day)} a day`] : plan.per_day != null && ['Used space is steady'],
     plan.growing[0] && [h('b', {}, plan.growing[0].title), ` grows ${size(plan.growing[0].per_day)} a day`],
     [plan.cleanups ? `Learned from ${plan.cleanups} past ${plan.cleanups === 1 ? 'cleanup' : 'cleanups'}` : 'Learns from what you clean and what you skip'],
   ].filter(Boolean);
   return h('section', { className: 'panel smart' },
-    h('div', { className: 'smhead' }, h('div', { className: 'grow' }, h('h2', {}, 'Smart pick for this server'), h('p', { className: 'dim small' }, all.length ? FULL[plan.level] : 'Nothing worth cleaning right now.')), goBtn),
+    h('div', { className: 'smhead' }, h('div', { className: 'grow' }, h('h2', {}, 'Smart pick for this server'), h('p', { className: 'dim small' }, !all.length ? 'Nothing worth cleaning right now.' : all.some(p => p.on) ? FULL[plan.level] : 'Nothing is selected for you, because all of it was used lately or needs a look first.')), goBtn),
     h('ul', {}, show.map(p => {
       const k = keyOf(p.rule, p.path);
       const li = h('li', { className: isOn(p) ? '' : 'off' }, h('label', {},
@@ -511,7 +534,7 @@ function smartPanel() {
           ui.smart.set(k, e.target.checked);
           li.className = e.target.checked ? '' : 'off';
           cur = calc();
-          if (goBtn) { goBtn.disabled = !cur.on.length || busy; goBtn.lastChild.textContent = `Clean ${size(cur.total)}`; }
+          if (goBtn) { goBtn.disabled = !cur.on.length || busy; goBtn.lastChild.textContent = goText(); }
         } }),
         h('span', { className: 'body' }, h('span', { className: 'ttl' }, h('span', { className: 'dot', style: { background: `var(--${p.cat})` } }), p.title, tag(p.safe)),
           p.path && h('span', { className: 'mono small' }, p.path), h('span', { className: 'dim small' }, p.reasons.join(' · '))),
@@ -562,7 +585,7 @@ function crowdPanel() {
         const kept = it?.blocked, part = it?.older;
         return h('label', { className: 'line' }, kept ? h('input', { type: 'checkbox', disabled: true, 'aria-label': `${path} is kept` }) : g ? h('input', { type: 'checkbox', 'data-k': 'c' + path, 'aria-label': `Select ${path}`, checked: ui.picked.has(keyOf(g.id, path)), disabled: !value(it), onchange: e => { pick(g, it, e.target.checked); render(); } }) : pickBox(path, node.s),
           h('span', {}, h('span', { className: 'mono' }, path), h('div', { className: 'dim small' }, [g ? g.title : 'No rule knows this folder', kept ? 'kept: ' + kept : part && `only files older than ${ui.days} days go`, size(node.s)].filter(Boolean).join(' · ')), !g && inUse(path)),
-          h('button', { className: 'btn flat small', onclick: e => { e.preventDefault(); goTo(path); location.hash = `#/${view.id}/folders`; } }, 'Look inside'), h('span', { className: 'num' }, `${count(node.f)} files`));
+          h('button', { className: 'btn flat small', onclick: e => { e.preventDefault(); goTo(path, 'folders'); } }, 'Look inside'), h('span', { className: 'num' }, `${count(node.f)} files`));
       })))];
 }
 /* Loose files are easier to judge by kind than one by one. */
@@ -603,10 +626,12 @@ function groupRow(g, top) {
     g.id === 'home-loose' && looseTools(g), ul);
 }
 
+/* Folders every system needs. The server refuses these and more. */
+const NEVER = /^\/((bin|boot|dev|etc|lib\w*|proc|run|sbin|snap|sys|usr)(\/.*)?|home|root|home\/[^/]+|opt|srv|mnt|media|tmp|var|var\/(cache|lib|log|tmp))$/;
 /* Hand-picked files and folders. The server checks each one again before deleting. */
 function pickBox(path, bytes) {
-  const k = keyOf('custom', path);
-  return h('input', { type: 'checkbox', 'data-k': k, 'aria-label': `Select ${path}`, checked: ui.picked.has(k), onchange: e => { pick(CUSTOM, { path, size: bytes }, e.target.checked); drawBar(); } });
+  const k = keyOf('custom', path), never = NEVER.test(path);
+  return h('input', { type: 'checkbox', 'data-k': k, disabled: never, title: never ? 'The system needs this, so it cannot be deleted' : '', 'aria-label': `Select ${path}`, checked: ui.picked.has(k), onchange: e => { pick(CUSTOM, { path, size: bytes }, e.target.checked); drawBar(); } });
 }
 /* The scan keeps only larger things. A close look at the open folder brings the rest. */
 const looks = new Map();
@@ -640,18 +665,21 @@ function lookAt(path) {
     looking = null;
     if (scanKey !== key || view.id !== id) return;
     looks.set(path, got);
-    if (['folders', 'charts'].includes(view.tab)) render();
+    if (ZOOM.includes(view.tab)) render();
   }, 200);
 }
 function stopLook() {
   if (looking) { clearTimeout(looking.t); looking.ctl.abort(); looking = null; }
 }
-const enter = at => { ui.at = at; render(); };
-function goTo(text) {
+function enter(at, tab = view.tab) {
+  const to = linkTo(tab, at);
+  if (location.hash === to) render(); else location.hash = to;
+}
+function goTo(text, tab) {
   const parts = text.trim().replace(/\/+$/, '').split('/').filter(Boolean), path = '/' + parts.join('/');
   const root = scan.trees.map(t => t.n).filter(n => n === '/' || path === n || path.startsWith(n + '/')).sort((a, b) => b.length - a.length)[0];
   if (!text.trim().startsWith('/') || !root) return toast('Type a full path, such as /home');
-  enter([root, ...path.slice(root === '/' ? 1 : root.length + 1).split('/').filter(Boolean)]);
+  enter([root, ...path.slice(root === '/' ? 1 : root.length + 1).split('/').filter(Boolean)], tab);
 }
 function placeBar({ at, node, look }) {
   const input = h('input', { className: 'find', name: 'path', placeholder: 'Go to any folder, such as /var/log', 'aria-label': 'Folder path', autocomplete: 'off', autocapitalize: 'off', spellcheck: false });
@@ -677,7 +705,7 @@ function folderTab() {
     h('div', { className: 'panel rows' }, kids.map(c => h('label', { className: 'line' }, pickBox(join(c.n), c.s),
       h(c.c ? 'button' : 'div', { className: 'go', onclick: c.c && (e => { e.preventDefault(); enter([...at, c.n]); }) }, icon(c.c ? 'dir' : 'file'), h('span', { className: 'mono' }, c.n)),
       h('span', { className: 'dim small age' }, c.m ? `${verb({ swept: !c.u })} ${ago(c.u || c.m)}` : ''), h('span', { className: 'num' }, show(c), ui.unit === 'f' && h('div', { className: 'dim small' }, size(c.s))))),
-      rest > 0 && h('div', { className: 'line dim' }, h('span'), h('span', {}, 'Smaller items'), h('span'), h('span', { className: 'num' }, amount(rest))))];
+      rest > 0 && h('div', { className: 'line dim' }, h('span'), h('span', {}, 'Smaller items'), h('span', { className: 'age' }), h('span', { className: 'num' }, amount(rest))))];
 }
 const HUES = ['ai', 'dev', 'docker', 'models', 'system', 'custom'].map(c => `var(--${c})`), REST = 'var(--dim)';
 function drawMap() {
@@ -849,7 +877,7 @@ function loginPage() {
   return h('div', { className: 'login' }, h('form', { className: 'panel', onsubmit: async e => {
     e.preventDefault();
     try { await api('login', { token: e.target.elements.token.value }); needLogin = false; refresh(); } catch (x) { err.textContent = x.message; err.hidden = false; }
-  } }, h('img', { src: `/icon.svg?v=${state?.version || ''}`, width: 44, alt: '' }), h('h1', { style: { marginTop: '10px' } }, 'diskbroom'),
+  } }, h('img', { src: `/icon.svg?v=${state?.version || ''}`, width: 44, height: 44, alt: '' }), h('h1', { style: { marginTop: '10px' } }, 'diskbroom'),
     h('label', { className: 'field' }, h('span', {}, 'Access token'), h('input', { name: 'token', type: 'password', autocomplete: 'current-password', required: true, autofocus: true })),
     h('p', { className: 'dim small', style: { margin: '8px 0 16px' } }, 'The installer printed it. ', h('span', { className: 'mono' }, 'diskbroom token'), ' shows it again.'), h('button', { className: 'btn main', style: { width: '100%' } }, 'Open'), err));
 }

@@ -21,6 +21,7 @@ def nested(p):
     for i in range(300): p += "/n"; files(p, 100)
 once("nested", nested)
 once("many", lambda p: [files(f"{p}/d{i}", 10) for i in range(3000)])
+once("spread", lambda p: [files(f"{p}/d{i}", 150) for i in range(1000)])
 def links(p):
     files(f"{p}/a", 200, b"y" * 3000000)
     os.makedirs(f"{p}/b")

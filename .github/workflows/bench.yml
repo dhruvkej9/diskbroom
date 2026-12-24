@@ -41,7 +41,9 @@ jobs:
           c usr /usr --rounds 5 --seed 1
           c million /fx/million --rounds 7 --seed 1
           c disk / --rounds 5 --live --seed 1
-          c cold /fx/flat100k --rounds 5 --cold --seed 1
+          c cold /fx/flat100k /fx/spread /fx/nested --rounds 5 --cold --seed 1
+      - run: sudo python3 bench/suite/memory.py "$NEW/$NAME" tools "results/$NAME-memory.json" /fx/spread --rounds 5
+      - run: sudo python3 bench/suite/mixed.py "$NEW/$NAME" "results/$NAME-mixed.json"
       - run: sudo python3 bench/suite/apps.py "results/$NAME-watcher.json" 9 "$OLD/$NAME" "$NEW/$NAME"
       - uses: actions/upload-artifact@v4
         if: always()

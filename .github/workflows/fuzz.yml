@@ -1,0 +1,39 @@
+# Hundreds of seeds of the random change test, on three file systems. CI runs one seed.
+name: fuzz
+on:
+  workflow_dispatch:
+  push:
+    branches: ["fuzz/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { fs: tmpfs, os: ubuntu-24.04, first: 1 }
+          - { fs: ext4, os: ubuntu-24.04, first: 1001 }
+          - { fs: btrfs, os: ubuntu-24.04, first: 2001 }
+          - { fs: ext4, os: ubuntu-24.04-arm, first: 3001 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: a disk for each of the 4 tests at a time, because a watcher sees all of its disk
+        run: |
+          for i in 0 1 2 3; do
+            sudo mkdir "/mnt/fuzz$i"
+            if [ ${{ matrix.fs }} = tmpfs ]; then sudo mount -t tmpfs tmpfs "/mnt/fuzz$i"; continue; fi
+            truncate -s 2G "disk$i.img" && mkfs.${{ matrix.fs }} -q "disk$i.img" && sudo mount -o loop "disk$i.img" "/mnt/fuzz$i"
+          done
+      - run: |
+          bin=$(cargo test --locked --release --no-run --message-format=json | jq -r 'select(.executable).executable')
+          one() {
+            sudo DISKBROOM_FUZZ_DIR="/mnt/fuzz$SLOT" DISKBROOM_FUZZ_SEED="$2" timeout 300 "$1" --ignored --exact scan::tests::random_changes_keep_a_trusted_quick_walk_exact > "$2.log" 2>&1 && return
+            echo "FAILED seed $2"; tail -c 40000 "$2.log"; return 1
+          }
+          export -f one
+          seq ${{ matrix.first }} $((${{ matrix.first }} + 399)) | xargs -P4 --process-slot-var=SLOT -I{} bash -c 'one "$@"' _ "$bin" {} && echo "400 seeds passed"

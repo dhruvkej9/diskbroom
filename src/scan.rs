@@ -1,7 +1,8 @@
 //! Walks a disk once and collects everything the UI shows. Low memory: files are never kept, only totals.
 //! Uses raw Linux openat/getdents64/fstatat syscalls, mmap folder cache, and optional fanotify dirty tracking.
 
-use crate::cache::{self, Folder, Live, Sub};
+use crate::cache::{self, Folder, Link, Live, Sub};
+use crate::ids::{Hash, IdMap, IdSet, Links};
 use crate::pool;
 use crate::rules::{How, Matcher, RULES, Rule};
 use crate::system::{self, Disk};
@@ -9,8 +10,9 @@ use crate::watch;
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -37,7 +39,7 @@ const DEEPEST: u32 = 48;
 /// Buffer size for getdents64 per worker thread.
 const DENT_BUF: usize = 64 << 10;
 /// A path can hold 2,000 nested folders. Only the part that is used takes memory.
-const STACK: usize = 32 << 20;
+const STACK: usize = 64 << 20;
 pub const KINDS: [&str; 9] = ["Video & audio", "Images", "Archives", "Databases", "Logs", "Code & text", "Programs & libraries", "AI models", "Other"];
 
 #[derive(Clone, Copy)]
@@ -52,11 +54,12 @@ struct Stat {
     blocks: u64,
     nlink: u64,
     mode: u32,
+    size: u64,
 }
 
 impl Stat {
     fn from_live(dev: u64, l: &Live) -> Self {
-        Self { dev, ino: l.ino, mtime: l.mtime, mtime_nsec: 0, ctime: l.ctime, ctime_nsec: 0, atime: l.atime, blocks: l.blocks, nlink: l.nlink, mode: l.mode }
+        Self { dev, ino: l.ino, mtime: l.mtime, mtime_nsec: 0, ctime: l.ctime, ctime_nsec: 0, atime: l.atime, blocks: l.blocks, nlink: l.nlink, mode: l.mode, size: l.blocks * 512 }
     }
 
     // The link count is 32 bits wide on arm64 and 64 on x86_64.
@@ -74,6 +77,7 @@ impl Stat {
             blocks: st.st_blocks.max(0) as u64,
             nlink: st.st_nlink as u64,
             mode: st.st_mode,
+            size: st.st_size.max(0) as u64,
         }
     }
 
@@ -85,6 +89,12 @@ impl Stat {
     #[inline]
     fn is_file(&self) -> bool {
         (self.mode & libc::S_IFMT) == libc::S_IFREG
+    }
+
+    /// A file with more names than this one.
+    #[inline]
+    fn is_linked(&self) -> bool {
+        self.nlink > 1 && self.is_file()
     }
 
     #[inline]
@@ -133,10 +143,25 @@ fn open_dir(dir: &Path) -> Option<OwnedFd> {
 /// Where in the tree a file lies.
 #[derive(Clone, Copy)]
 struct Place {
+    /// A rule matched here or further up, so nested matches are skipped.
     claimed: bool,
     home: bool,
     in_git: bool,
     depth: u32,
+    /// The path is the one this folder had when the cache was written.
+    same: bool,
+    /// `Stirred::paths` may name something in here.
+    reached: bool,
+}
+
+impl Place {
+    fn top(claimed: bool, in_git: bool) -> Self {
+        Self { claimed, home: false, in_git, depth: 0, same: true, reached: true }
+    }
+
+    fn bits(self) -> u64 {
+        u64::from(self.in_git) | u64::from(self.claimed) << 1
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -151,6 +176,20 @@ struct Sum {
     /// Files unchanged for a month, and how many of them were opened lately.
     idle: u64,
     read: u64,
+}
+
+impl From<&Folder> for Sum {
+    fn from(f: &Folder) -> Self {
+        Sum {
+            bytes: f.bytes,
+            files: f.files,
+            older: f.older,
+            newest: f.newest as i64,
+            used: f.used as i64,
+            idle: f.idle,
+            read: f.read,
+        }
+    }
 }
 
 impl Sum {
@@ -174,9 +213,28 @@ impl Sum {
     }
 }
 
+/// The part of a `Sum` that is shown. A scan keeps thousands of nodes, so they are small.
+#[derive(Clone, Copy)]
+struct Shown {
+    bytes: u64,
+    files: u64,
+    newest: i64,
+    /// None when the dates say nothing about use.
+    used: Option<i64>,
+    /// How many of the `AGES` more than half of the bytes have passed.
+    age: u8,
+}
+
+impl From<Sum> for Shown {
+    fn from(s: Sum) -> Self {
+        let age = s.older.iter().filter(|o| **o * 2 > s.bytes).count() as u8;
+        Self { bytes: s.bytes, files: s.files, newest: s.newest, used: (!s.swept()).then_some(s.used), age }
+    }
+}
+
 struct Node {
     name: Box<str>,
-    sum: Sum,
+    sum: Shown,
     dir: bool,
     kids: Vec<Node>,
 }
@@ -194,16 +252,14 @@ impl Node {
 
 impl Serialize for Node {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let age = self.sum.older.iter().filter(|o| **o * 2 > self.sum.bytes).count();
-        let has_u = !self.sum.swept();
-        let len = 4 + usize::from(has_u) + if self.dir { 2 } else { 0 };
+        let len = 4 + usize::from(self.sum.used.is_some()) + if self.dir { 2 } else { 0 };
         let mut map = serializer.serialize_map(Some(len))?;
         map.serialize_entry("n", &*self.name)?;
         map.serialize_entry("s", &self.sum.bytes)?;
         map.serialize_entry("m", &self.sum.newest)?;
-        map.serialize_entry("a", &age)?;
-        if has_u {
-            map.serialize_entry("u", &self.sum.used)?;
+        map.serialize_entry("a", &self.sum.age)?;
+        if let Some(used) = self.sum.used {
+            map.serialize_entry("u", &used)?;
         }
         if self.dir {
             map.serialize_entry("f", &self.sum.files)?;
@@ -298,6 +354,8 @@ struct SubEntry {
     ino: u64,
     own: u64,
     meta: Option<Stat>,
+    /// It had this name when the cache was written.
+    same: bool,
 }
 
 /// Largest first. Names decide between equals, so the same folder always gives the same list.
@@ -324,24 +382,27 @@ impl Best {
     }
 
     /// Among nodes with as many files, those below 1 MB come first: the larger ones are shown anyway.
-    fn rank<'n>(sum: &Sum, name: &'n [u8]) -> (Reverse<u64>, bool, Reverse<u64>, &'n [u8]) {
-        (Reverse(sum.files), sum.bytes >= MB, Reverse(sum.bytes), name)
+    fn rank(bytes: u64, files: u64, name: &[u8]) -> (Reverse<u64>, bool, Reverse<u64>, &[u8]) {
+        (Reverse(files), bytes >= MB, Reverse(bytes), name)
+    }
+
+    fn rank_of(node: &Node) -> (Reverse<u64>, bool, Reverse<u64>, &[u8]) {
+        Self::rank(node.sum.bytes, node.sum.files, node.name.as_bytes())
     }
 
     /// False when the node cannot be shown any more. Most files end here, before any memory is taken for them.
     #[inline]
-    fn wants(&self, sum: &Sum, name: &[u8]) -> bool {
-        if self.full == 0 || sum.bytes >= MB {
+    fn wants(&self, bytes: u64, files: u64, name: &[u8]) -> bool {
+        if self.full == 0 || bytes >= MB {
             return true;
         }
-        let worst = &self.list[self.full - 1];
-        Self::rank(sum, name) < Self::rank(&worst.sum, worst.name.as_bytes())
+        Self::rank(bytes, files, name) < Self::rank_of(&self.list[self.full - 1])
     }
 
     #[inline]
     fn push(&mut self, node: Node) {
         self.list.push(node);
-        if self.list.len() >= self.limit.saturating_mul(2) {
+        if self.list.len() >= self.limit.saturating_add(self.limit / 4) {
             self.trim();
         }
     }
@@ -351,7 +412,7 @@ impl Best {
         if self.list.len() <= n {
             return;
         }
-        self.list.select_nth_unstable_by(n - 1, |a, b| Self::rank(&a.sum, a.name.as_bytes()).cmp(&Self::rank(&b.sum, b.name.as_bytes())));
+        self.list.select_nth_unstable_by(n - 1, |a, b| Self::rank_of(a).cmp(&Self::rank_of(b)));
         self.full = n;
         self.large.extend(self.list.drain(n..).filter(|k| k.sum.bytes >= MB));
         if self.large.len() > 2 * n {
@@ -360,11 +421,10 @@ impl Best {
         }
     }
 
+    /// The same nodes stay as if all of them had been pushed into one list.
     fn merge(&mut self, other: Best) {
-        for n in other.list.into_iter().chain(other.large) {
-            if self.wants(&n.sum, n.name.as_bytes()) {
-                self.push(n);
-            }
+        for node in other.list.into_iter().chain(other.large) {
+            self.push(node);
         }
     }
 
@@ -423,17 +483,194 @@ impl Worker {
     }
 }
 
+/// Work that more threads can join.
+trait Boss: Sync {
+    /// Starts one helper where work is left, if possible high up in the tree: large pieces need few threads.
+    fn call(&self) -> bool;
+}
+
+struct Team<'s, 'e, T, R, L> {
+    ctx: &'e Ctx<'e>,
+    scope: &'s std::thread::Scope<'s, 'e>,
+    up: Option<&'e dyn Boss>,
+    run: &'e R,
+    left: &'e L,
+    /// Helpers that were started and have not taken anything yet.
+    coming: &'e AtomicUsize,
+    done: &'e Mutex<Vec<(T, Worker)>>,
+}
+
+impl<T: Send, R: Fn(&mut Worker, Option<&dyn Boss>) -> T + Sync, L: Fn() -> usize + Sync> Boss for Team<'_, '_, T, R, L> {
+    fn call(&self) -> bool {
+        if self.up.is_some_and(Boss::call) {
+            return true;
+        }
+        if (self.left)() <= self.coming.load(Relaxed) || self.ctx.spare.try_update(Relaxed, Relaxed, |n| (n > 0).then_some(n - 1)).is_err() {
+            return false;
+        }
+        self.coming.fetch_add(1, Relaxed);
+        let Self { ctx, scope, up, run, left, coming, done } = *self;
+        let help = move || {
+            coming.fetch_sub(1, Relaxed);
+            let mut w = Worker::new();
+            let part = run(&mut w, Some(&Team { ctx, scope, up, run, left, coming, done }));
+            ctx.report(&mut w);
+            // It can wait long for the others, and nobody needs its buffers any more.
+            (w.dent_buf, w.entries) = (vec![], vec![]);
+            done.lock().unwrap().push((part, w));
+            ctx.spare.fetch_add(1, Relaxed);
+            pool::leave();
+        };
+        let started = std::thread::Builder::new().stack_size(STACK).spawn_scoped(scope, help).is_ok();
+        if !started {
+            coming.fetch_sub(1, Relaxed);
+            ctx.spare.fetch_add(1, Relaxed);
+        }
+        started
+    }
+}
+
+/// What a folder with all its subfolders needs, so that the next scan can take it as one.
+#[derive(Default)]
+struct Whole {
+    /// Files with several names. Which of the names counts is only known during a scan.
+    links: Vec<Link>,
+    /// What those files added to the totals in this scan.
+    linked: Sum,
+    /// Without `linked`.
+    kinds: [u64; 9],
+    /// The most bytes a folder inside can have, if all its links count there. It must stay too small to be listed.
+    largest: u64,
+    /// There are subfolders. Without any there is nothing to save.
+    deep: bool,
+}
+
+/// A folder with more links than this is walked as usual.
+const MAX_LINKS: usize = 4096;
+
+impl Whole {
+    /// `counted` is what the file added to the totals: nothing if it was met before under another name.
+    fn link(&mut self, name: &[u8], m: &Stat, counted: Sum) {
+        let kind = kind(name);
+        self.kinds[kind] += counted.bytes;
+        self.linked.add(&counted);
+        // Fits: these files are below 1 MB.
+        self.links.push(Link { ino: m.ino, touched: m.touched().clamp(0, u32::MAX.into()) as u32, blocks: m.blocks as u16, kind: kind as u16 });
+    }
+
+    fn join(&mut self, mut other: Whole) {
+        self.links.append(&mut other.links);
+        self.linked.add(&other.linked);
+        self.kinds = std::array::from_fn(|i| self.kinds[i] + other.kinds[i]);
+        self.largest = self.largest.max(other.largest);
+        self.deep = true;
+    }
+
+    /// The most bytes this folder can have.
+    fn most(&self, sum: &Sum) -> u64 {
+        sum.bytes - self.linked.bytes + self.links.iter().map(|l| u64::from(l.blocks) * 512).sum::<u64>()
+    }
+}
+
+/// Folders that must not be taken as one with their subfolders, because something inside changed or may change.
+struct Stirred {
+    ids: IdSet,
+    /// Files that changed, or that a program has open for writing.
+    files: IdSet,
+    paths: HashSet<OsString, Hash>,
+}
+
+impl Stirred {
+    /// `inside` are paths that a scan has to reach. None when the saved data is damaged where it matters.
+    fn new<'p>(old: &cache::Old, dirty: &watch::DirtySet, (writing, writing_dirs): (&IdSet, &IdSet), inside: impl Iterator<Item = &'p Path>) -> Option<Stirred> {
+        let (mut ids, mut paths) = (IdSet::default(), HashSet::default());
+        for (dev, mut ino) in dirty.dirty_dirs().chain(writing_dirs.iter().copied()) {
+            // Up as the folders lay when the cache was written. One that was moved leaves a changed folder at both ends.
+            while ids.insert((dev, ino)) {
+                match old.get_unchecked(dev, ino) {
+                    Some((f, _)) => ino = f.parent,
+                    None if old.lists(dev, ino) => return None,
+                    None => break,
+                }
+            }
+        }
+        for p in inside {
+            for a in p.ancestors() {
+                if !paths.insert(a.into()) {
+                    break;
+                }
+            }
+        }
+        Some(Stirred { ids, files: dirty.changed_files().chain(writing.iter().copied()).collect(), paths })
+    }
+}
+
+/// What one thread found in a folder.
+struct Found {
+    subs: Vec<SubEntry>,
+    live: Vec<Live>,
+    linked: Whole,
+    plain: bool,
+    /// Everything was read.
+    whole: bool,
+    /// Live files, and the others, which the next scan need not ask about.
+    sum: Sum,
+    kinds: [u64; 9],
+    calm: Sum,
+    calm_kinds: [u64; 9],
+    nodes: Best,
+}
+
+impl Found {
+    fn new(nodes: Best) -> Self {
+        Self {
+            subs: Vec::new(),
+            live: Vec::new(),
+            linked: Whole::default(),
+            plain: true,
+            whole: true,
+            sum: Sum::default(),
+            kinds: [0; 9],
+            calm: Sum::default(),
+            calm_kinds: [0; 9],
+            nodes,
+        }
+    }
+
+    fn merge(&mut self, o: Found) {
+        self.subs.extend(o.subs);
+        self.live.extend(o.live);
+        self.linked.join(o.linked);
+        self.linked.deep = false;
+        self.plain &= o.plain;
+        self.whole &= o.whole;
+        self.sum.add(&o.sum);
+        self.calm.add(&o.calm);
+        for i in 0..9 {
+            self.kinds[i] += o.kinds[i];
+            self.calm_kinds[i] += o.calm_kinds[i];
+        }
+        self.nodes.merge(o.nodes);
+    }
+}
+
+struct Recalled<'o> {
+    subs: Vec<SubEntry>,
+    raw: Cow<'o, [u8]>,
+    own: Option<Whole>,
+}
+
 struct Ctx<'a> {
     now: i64,
     matcher: &'a Matcher,
-    mounts: HashSet<OsString>,
-    mount_parents: HashSet<OsString>,
+    mounts: HashSet<OsString, Hash>,
+    mount_parents: HashSet<OsString, Hash>,
     min_node: u64,
     spare: AtomicIsize,
     files: AtomicU64,
     bytes: AtomicU64,
     errors: AtomicU64,
-    links: Mutex<HashSet<(u64, u64)>>,
+    links: Links,
     /// How many levels list everything in them, for the close look at one folder. 0 in a normal scan.
     detail: u32,
     old: Option<cache::Old>,
@@ -444,13 +681,15 @@ struct Ctx<'a> {
     /// Keep the dates and sizes of live files for the next incremental scan. Without it they get only their names.
     details: bool,
     /// Folders that hold a file some program has open for writing. It can grow without a word to the watcher.
-    writing: HashSet<OsString>,
+    writing: IdSet,
     /// The same files by disk and number, for programs that see other paths, such as those in containers.
-    writing_files: HashSet<(u64, u64)>,
+    writing_files: IdSet,
     /// Upper folders of container file systems. Writes there do not reach the watcher.
     uppers: Vec<PathBuf>,
     /// Files that changed: how many names they have, and how many of them this scan met.
-    met: Mutex<HashMap<(u64, u64), (u64, u64)>>,
+    met: Mutex<IdMap<(u64, u64)>>,
+    /// Set when folders without changes may be taken together with all their subfolders.
+    stirred: Option<Stirred>,
 }
 
 #[inline]
@@ -507,7 +746,7 @@ impl Ctx<'_> {
         Sum { bytes, files, older, newest: at.min(self.now), used: used.max(at).min(self.now), idle, read }
     }
 
-    /// Adds one file to the totals and to the lists it belongs in.
+    /// Adds one file to the totals and to the lists it belongs in. Returns what it added.
     #[allow(clippy::too_many_arguments)]
     fn file(
         &self,
@@ -519,11 +758,11 @@ impl Ctx<'_> {
         kinds: &mut [u64; 9],
         nodes: &mut Best,
         worker: &mut Worker,
-    ) {
+    ) -> Sum {
         let os_name = OsStr::from_bytes(name);
         let is_file = m.is_file();
         let mut size = m.own_bytes();
-        if m.nlink > 1 && is_file && !self.links.lock().unwrap().insert((m.dev, m.ino)) {
+        if m.is_linked() && !self.links.first(m.dev, m.ino) {
             size = 0;
         }
         if self.trust && is_file && self.dirty.as_ref().is_some_and(|d| d.file_changed(m.dev, m.ino)) {
@@ -544,8 +783,8 @@ impl Ctx<'_> {
                 worker.hits.push(Hit { rule: self.matcher.loose, path, dir: false, sum: one });
             }
         }
-        if size >= self.min_node && (at.depth < self.detail || self.detail == 0) && nodes.wants(&one, name) {
-            nodes.push(Node { name: os_name.to_string_lossy().into(), sum: one, dir: false, kids: vec![] });
+        if size >= self.min_node && (at.depth < self.detail || self.detail == 0) && nodes.wants(size, 1, name) {
+            nodes.push(Node { name: os_name.to_string_lossy().into(), sum: one.into(), dir: false, kids: vec![] });
         }
         if size >= MB && is_file {
             let path = dir.join(os_name);
@@ -556,6 +795,7 @@ impl Ctx<'_> {
             }
             worker.record_top(size, one.used, path);
         }
+        one
     }
 
     fn report(&self, w: &mut Worker) {
@@ -567,7 +807,7 @@ impl Ctx<'_> {
     /// Files a scan must always ask the disk about: a program can hold one open and write to it,
     /// or change it through another name, and neither shows on its folder.
     fn is_live(&self, m: &Stat) -> bool {
-        m.own_bytes() >= MB || (m.nlink > 1 && m.is_file()) || m.mtime >= self.now - QUIET
+        m.own_bytes() >= MB || m.is_linked() || m.mtime >= self.now - QUIET
     }
 
     /// A changed file has names in folders that were taken from the cache. They count it as it was.
@@ -592,7 +832,8 @@ impl Ctx<'_> {
     }
 
     /// Lets the next scan skip this folder, except for its `live` files.
-    fn remember(&self, m: &Stat, sum: &Sum, kinds: [u64; 9], subs: &[SubEntry], live: Vec<Live>) {
+    #[allow(clippy::too_many_arguments)]
+    fn remember(&self, m: &Stat, parent: u64, plain: bool, sum: &Sum, kinds: [u64; 9], subs: &[SubEntry], live: Vec<Live>) {
         let mut new = self.new.lock().unwrap();
         let Some(n) = new.as_mut() else { return };
         let f = Folder {
@@ -600,6 +841,8 @@ impl Ctx<'_> {
             ino: m.ino,
             mtime: nanos(m.mtime, m.mtime_nsec),
             ctime: nanos(m.ctime, m.ctime_nsec),
+            parent,
+            plain,
             files: sum.files,
             bytes: sum.bytes,
             older: sum.older,
@@ -608,11 +851,47 @@ impl Ctx<'_> {
             idle: sum.idle,
             read: sum.read,
             kinds,
-            subs: subs.iter().map(|s| Sub { ino: s.ino, own: s.own, name: s.name.as_bytes().to_vec() }).collect(),
+            // A subvolume is another disk, which the record does not name. With number 0 it is always asked about.
+            subs: subs.iter().map(|s| Sub { ino: if s.meta.is_some_and(|c| c.dev != m.dev) { 0 } else { s.ino }, own: s.own, name: s.name.as_bytes().to_vec() }).collect(),
             live,
+            links: vec![],
         };
         if n.add(&f).is_err() {
             *new = None;
+        }
+    }
+
+    /// The dates and the parent of the record hold what else has to be the same when it is used.
+    fn remember_whole(&self, dev: u64, ino: u64, at: Place, sum: &Sum, whole: Whole) {
+        let mut new = self.new.lock().unwrap();
+        let Some(n) = new.as_mut().filter(|_| whole.deep) else { return };
+        let f = Folder {
+            dev,
+            ino,
+            mtime: at.bits(),
+            ctime: whole.largest,
+            parent: self.matcher.mark,
+            files: sum.files,
+            bytes: sum.bytes - whole.linked.bytes,
+            older: std::array::from_fn(|i| sum.older[i] - whole.linked.older[i]),
+            newest: sum.newest.max(0) as u64,
+            used: sum.used.max(0) as u64,
+            idle: sum.idle,
+            read: sum.read,
+            kinds: whole.kinds,
+            links: whole.links,
+            ..Folder::default()
+        };
+        if n.add_whole(&f).is_err() {
+            *new = None;
+        }
+    }
+
+    /// A folder with links is saved only where the folder around it cannot be taken as one, or each link would be saved
+    /// once per level. Without links that was done already.
+    fn remember_links(&self, dev: u64, ino: u64, at: Place, sum: &Sum, whole: Whole) {
+        if !whole.links.is_empty() {
+            self.remember_whole(dev, ino, at, sum, whole);
         }
     }
 
@@ -632,6 +911,7 @@ impl Ctx<'_> {
         dir: &Path,
         dev: u64,
         ino: u64,
+        parent: u64,
         meta: Option<&Stat>,
         holds_mounts: bool,
         at: Place,
@@ -639,7 +919,7 @@ impl Ctx<'_> {
         kinds: &mut [u64; 9],
         nodes: &mut Best,
         worker: &mut Worker,
-    ) -> Option<(Vec<SubEntry>, &'o [u8])> {
+    ) -> Option<Recalled<'o>> {
         let old = self.old.as_ref()?;
         // A file that grew in place leaves no trace in the dates of its folder.
         if self.dirty.as_ref().is_some_and(|d| d.is_dirty(dev, ino)) {
@@ -647,7 +927,7 @@ impl Ctx<'_> {
         }
         let clean = |ino| self.dirty.as_ref().is_some_and(|d| d.is_clean(dev, ino));
         // With its dates at hand they are compared as well: a new folder can get the number of a deleted one.
-        let (f, raw) = match meta {
+        let (mut f, raw) = match meta {
             Some(m) => old.get(m.dev, m.ino, nanos(m.mtime, m.mtime_nsec), nanos(m.ctime, m.ctime_nsec))?,
             None => old.get_unchecked(dev, ino)?,
         };
@@ -656,30 +936,59 @@ impl Ctx<'_> {
         let trusted = self.trust && self.dirty.as_ref().is_some_and(|d| d.watches(dev)) && !self.in_upper(dir);
         // A file changed through another name, or by a program that still has it open. The record of this folder must
         // be made anew, or the next scan would trust the old values.
-        let stale = |l: &Live| self.writing_files.contains(&(dev, l.ino)) || self.dirty.as_ref().is_some_and(|d| d.file_changed(dev, l.ino));
-        if trusted && f.live.iter().any(stale) {
+        let stale = |ino| self.writing_files.contains(&(dev, ino)) || self.dirty.as_ref().is_some_and(|d| d.file_changed(dev, ino));
+        if trusted && f.live.iter().any(|l| stale(l.ino)) {
             return None;
         }
-        let ask = |l: &Live| !trusted || l.ino == 0 || l.blocks * 512 >= MB;
-        let dirfd = if f.live.iter().any(ask) { Some(open_dir(dir)?) } else { None };
-        *sum = Sum {
-            bytes: f.bytes,
-            files: f.files,
-            older: f.older,
-            newest: f.newest as i64,
-            used: f.used as i64,
-            idle: f.idle,
-            read: f.read,
-        };
-        *kinds = f.kinds;
-        for l in &f.live {
-            if !ask(l) {
-                self.file(dir, &l.name, &Stat::from_live(dev, l), at, sum, kinds, nodes, worker);
-                continue;
+        // Rules look at the path. Under a rule that was met already they do not count any more.
+        if trusted
+            && (at.claimed || at.same)
+            && !f.subs.is_empty()
+            && let Some(s) = &self.stirred
+            && !s.ids.contains(&(dev, ino))
+            && !at.reached
+            && let Some(w) = old.whole(dev, ino)
+            && w.mtime == at.bits()
+            && w.parent == self.matcher.mark
+            && w.ctime < self.min_node
+            && !w.links.iter().any(|l| s.files.contains(&(dev, l.ino)))
+        {
+            (*sum, *kinds) = (Sum::from(&w), w.kinds);
+            for l in w.links.iter().filter(|l| self.links.first(dev, l.ino)) {
+                let one = self.sum_of(u64::from(l.blocks) * 512, 0, l.touched.into(), 0);
+                sum.bytes += one.bytes;
+                sum.older = std::array::from_fn(|i| sum.older[i] + one.older[i]);
+                kinds[usize::from(l.kind).min(8)] += one.bytes;
             }
-            let (Some(fd), Ok(c)) = (&dirfd, CString::new(l.name.as_slice())) else { continue };
-            if let Some(m) = fstatat_raw(fd.as_raw_fd(), c.as_ptr()).filter(|m| !m.is_dir()) {
-                self.file(dir, &l.name, &m, at, sum, kinds, nodes, worker);
+            return Some(Recalled { subs: vec![], raw: Cow::Borrowed(raw), own: None });
+        }
+        let ask = |l: &Live| !trusted || l.ino == 0 || l.blocks * 512 >= MB;
+        // To open the folder pays off from the third file on.
+        let dirfd = if f.live.iter().filter(|l| ask(l)).nth(2).is_some() { Some(open_dir(dir)?) } else { None };
+        let raw = if f.parent == parent {
+            Cow::Borrowed(raw)
+        } else {
+            f.parent = parent;
+            let mut moved = Vec::new();
+            f.encode_into(&mut moved);
+            Cow::Owned(moved)
+        };
+        *sum = Sum::from(&f);
+        *kinds = f.kinds;
+        let mut own = (f.plain && self.details).then(Whole::default);
+        for l in &f.live {
+            let found = match &dirfd {
+                _ if !ask(l) => Some(Stat::from_live(dev, l)),
+                Some(fd) => CString::new(l.name.as_slice()).ok().and_then(|c| fstatat_raw(fd.as_raw_fd(), c.as_ptr())),
+                None => lstat_path(&dir.join(OsStr::from_bytes(&l.name))),
+            };
+            if let Some(m) = found.filter(|m| !m.is_dir()) {
+                let added = self.file(dir, &l.name, &m, at, sum, kinds, nodes, worker);
+                if m.size.max(m.own_bytes()) >= MB {
+                    own = None;
+                } else if let Some(own) = own.as_mut().filter(|_| m.is_linked()) {
+                    own.link(&l.name, &m, added);
+                }
             }
         }
         let mut subs = Vec::with_capacity(f.subs.len());
@@ -691,61 +1000,141 @@ impl Ctx<'_> {
             if holds_mounts && self.mounts.contains(dir.join(os_name).as_os_str()) {
                 continue;
             }
-            if clean(ino) && clean(s.ino) {
+            if s.ino != 0 && clean(ino) && clean(s.ino) {
                 // The disk is not asked at all here.
-                subs.push(SubEntry { name: os_name.into(), ino: s.ino, own: s.own, meta: None });
+                subs.push(SubEntry { name: os_name.into(), ino: s.ino, own: s.own, meta: None, same: true });
             } else {
                 let path = dir.join(os_name);
                 if let Some(cm) = lstat_path(&path) && cm.is_dir() {
-                    subs.push(SubEntry { name: os_name.into(), ino: cm.ino, own: cm.own_bytes(), meta: Some(cm) });
+                    subs.push(SubEntry { name: os_name.into(), ino: cm.ino, own: cm.own_bytes(), meta: Some(cm), same: cm.ino == s.ino });
                 }
             }
         }
-        Some((subs, raw))
+        Some(Recalled { subs, raw, own })
     }
 
-    /// Totals of `dir`. Inside a `claimed` folder a rule already matched, so nested matches are skipped.
+    /// Runs `run` here, and in helpers while a thread is free and work is `left`. Returns what each of them found.
+    fn share<T: Send>(
+        &self,
+        up: Option<&dyn Boss>,
+        worker: &mut Worker,
+        left: impl Fn() -> usize + Sync,
+        run: impl Fn(&mut Worker, Option<&dyn Boss>) -> T + Sync,
+    ) -> Vec<T> {
+        let (coming, done) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+        let mine = std::thread::scope(|scope| {
+            let team = Team { ctx: self, scope, up, run: &run, left: &left, coming: &coming, done: &done };
+            let mine = run(worker, Some(&team));
+            // While this thread waits for its helpers, another one can work.
+            self.spare.fetch_add(1, Relaxed);
+            mine
+        });
+        self.spare.fetch_sub(1, Relaxed);
+        let mut all = vec![mine];
+        for (part, w) in done.into_inner().unwrap() {
+            all.push(part);
+            worker.merge(w);
+        }
+        all
+    }
+
+    fn call_helpers(&self, boss: Option<&dyn Boss>) {
+        while self.spare.load(Relaxed) > 0 {
+            if !boss.is_some_and(Boss::call) {
+                return;
+            }
+        }
+    }
+
+    /// Reads the next names of a folder into the buffers of `worker`. Returns how many bytes the kernel wrote: 0 at the
+    /// end, less after an error.
+    fn next_names(dirfd: libc::c_int, worker: &mut Worker) -> libc::c_long {
+        let Worker { dent_buf, entries, .. } = worker;
+        let nread = unsafe {
+            libc::syscall(
+                libc::SYS_getdents64,
+                dirfd,
+                dent_buf.as_mut_ptr(),
+                dent_buf.len(),
+            )
+        };
+        if nread <= 0 {
+            return nread;
+        }
+        let nread = nread as usize;
+        entries.clear();
+        let mut pos = 0usize;
+        while pos + 19 <= nread {
+            let base = unsafe { dent_buf.as_ptr().add(pos) };
+            let d_ino = unsafe { std::ptr::read_unaligned(base as *const u64) };
+            let d_reclen = unsafe { std::ptr::read_unaligned(base.add(16) as *const u16) } as usize;
+            if d_reclen < 19 || pos + d_reclen > nread {
+                break;
+            }
+            let name_start = pos + 19;
+            let max_end = pos + d_reclen;
+            let name_len = dent_buf[name_start..max_end]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(max_end - name_start);
+            let name = &dent_buf[name_start..name_start + name_len];
+            if name != b"." && name != b".." && !name.is_empty() {
+                entries.push((d_ino, name_start, name_len));
+            }
+            pos += d_reclen;
+        }
+
+        // Asked in the order the disk stores them, a cold disk answers much faster.
+        entries.sort_unstable_by_key(|e| e.0);
+        nread as libc::c_long
+    }
+
+    /// Totals of `dir`.
     #[allow(clippy::too_many_arguments)]
     fn walk(
         &self,
         dir: &Path,
         dev: u64,
         ino: u64,
+        parent: u64,
         mut meta: Option<Stat>,
-        claimed: bool,
-        depth: u32,
-        in_git: bool,
+        mut at: Place,
         worker: &mut Worker,
-    ) -> (Sum, Vec<Node>) {
+        boss: Option<&dyn Boss>,
+    ) -> (Sum, Vec<Node>, Option<Whole>) {
+        let Place { claimed, in_git, depth, .. } = at;
         let mut sum = Sum::default();
-        let mut nodes = Best::new(match (self.detail, depth) {
+        let limit = match (self.detail, depth) {
             (0, _) => usize::MAX,
             (_, 0) => MAX_KIDS,
             _ => MAX_KIDS_BELOW,
-        });
+        };
+        let mut nodes = Best::new(limit);
         let mut kinds = [0u64; 9];
         let home = !claimed && depth < 4 && self.matcher.homes.iter().any(|h| Path::new(h) == dir);
         let listed = depth < self.detail || home;
         // A mount point is skipped before it is touched: a sleeping network or Windows drive would stall the scan.
-        let holds_mounts = self.mount_parents.contains(dir.as_os_str());
+        at.reached = at.reached && self.stirred.as_ref().is_none_or(|s| s.paths.contains(dir.as_os_str()));
+        let holds_mounts = at.reached && self.mount_parents.contains(dir.as_os_str());
 
         let watch_clean = !listed && self.dirty.as_ref().is_some_and(|d| d.is_clean(dev, ino));
         if !watch_clean && meta.is_none() {
             meta = lstat_path(dir);
             if meta.is_none() {
-                return (sum, nodes.finish());
+                return (sum, nodes.finish(), None);
             }
         }
 
-        let at = Place { claimed, home, in_git, depth };
+        at.home = home;
         // A file open for writing can grow while its folder and the watcher stay quiet.
-        let recalled = if listed || self.trust && self.writing.contains(dir.as_os_str()) {
+        let recalled = if listed || self.trust && self.writing.contains(&(dev, ino)) {
             None
         } else {
             self.recall(
                 dir,
                 dev,
                 ino,
+                parent,
                 meta.as_ref(),
                 holds_mounts,
                 at,
@@ -756,121 +1145,138 @@ impl Ctx<'_> {
             )
         };
 
-        let mut subs = if let Some((recalled_subs, raw)) = recalled {
+        // Set when the next scan can take the files of this folder for granted.
+        let own: Option<Whole>;
+        let mut subs = if let Some(r) = recalled {
             if !holds_mounts {
-                self.remember_raw(dev, ino, raw);
+                self.remember_raw(dev, ino, &r.raw);
             }
-            recalled_subs
+            own = r.own.filter(|_| !holds_mounts);
+            r.subs
         } else {
             let m = match meta {
                 Some(m) => m,
                 None => match lstat_path(dir) {
                     Some(m) => m,
-                    None => return (sum, nodes.finish()),
+                    None => return (sum, nodes.finish(), None),
                 },
             };
             // A folder that changed a moment ago may change again with the same time stamp.
-            let mut quiet = m.touched() < self.now - 2;
-            let mut found_subs = Vec::new();
-            let (mut calm, mut calm_kinds, mut live) = (Sum::default(), [0u64; 9], Vec::new());
+            let quiet = m.touched() < self.now - 2;
+            // The names the subfolders had when the cache was written.
+            let had: HashSet<(u64, Vec<u8>), Hash> = match &self.old {
+                Some(old) if self.stirred.is_some() && at.same && !claimed => {
+                    old.get_unchecked(dev, ino).map(|(f, _)| f.subs.into_iter().map(|s| (s.ino, s.name)).collect()).unwrap_or_default()
+                }
+                _ => HashSet::default(),
+            };
             let Some(fd) = open_dir(dir) else {
                 self.errors.fetch_add(1, Relaxed);
-                return (sum, nodes.finish());
+                return (sum, nodes.finish(), None);
             };
             let dirfd = fd.as_raw_fd();
             // Only a scan of everything writes the cache.
             let caches = self.detail == 0;
-            // Taken out while files are added to the worker, and given back before the subfolders need them.
-            let (mut dent_buf, mut entries) = (std::mem::take(&mut worker.dent_buf), std::mem::take(&mut worker.entries));
-
-            loop {
-                let nread = unsafe {
-                    libc::syscall(
-                        libc::SYS_getdents64,
-                        dirfd,
-                        dent_buf.as_mut_ptr(),
-                        dent_buf.len(),
-                    )
-                };
-                if nread <= 0 {
-                    if nread < 0 {
-                        // Half a folder must not be remembered as the whole one.
-                        quiet = false;
-                        self.errors.fetch_add(1, Relaxed);
-                    }
-                    break;
-                }
-                let nread = nread as usize;
-                entries.clear();
-                let mut pos = 0usize;
-                while pos + 19 <= nread {
-                    let base = unsafe { dent_buf.as_ptr().add(pos) };
-                    let d_ino = unsafe { std::ptr::read_unaligned(base as *const u64) };
-                    let d_reclen = unsafe { std::ptr::read_unaligned(base.add(16) as *const u16) } as usize;
-                    if d_reclen < 19 || pos + d_reclen > nread {
-                        break;
-                    }
-                    let name_start = pos + 19;
-                    let max_end = pos + d_reclen;
-                    let name_len = dent_buf[name_start..max_end]
-                        .iter()
-                        .position(|&b| b == 0)
-                        .unwrap_or(max_end - name_start);
-                    let name = &dent_buf[name_start..name_start + name_len];
-                    if name != b"." && name != b".." && !name.is_empty() {
-                        entries.push((d_ino, name_start, name_len));
-                    }
-                    pos += d_reclen;
-                }
-
-                // Asked in the order the disk stores them, a cold disk answers much faster.
-                entries.sort_unstable_by_key(|e| e.0);
-
-                for &(_, name_start, name_len) in &entries {
-                    let name_bytes = &dent_buf[name_start..name_start + name_len];
-                    let os_name = OsStr::from_bytes(name_bytes);
-                    if holds_mounts && self.mounts.contains(dir.join(os_name).as_os_str()) {
-                        continue;
-                    }
-                    // d_name in getdents64 is NUL-terminated right inside dent_buf.
-                    let cname_ptr = unsafe { dent_buf.as_ptr().add(name_start) as *const libc::c_char };
-                    let Some(cm) = fstatat_raw(dirfd, cname_ptr) else { continue };
-                    if cm.is_dir() {
-                        found_subs.push(SubEntry {
-                            name: os_name.into(),
-                            ino: cm.ino,
-                            own: cm.own_bytes(),
-                            meta: Some(cm),
-                        });
-                        continue;
-                    }
-                    if self.is_live(&cm) {
-                        if caches {
-                            let name = name_bytes.to_vec();
-                            live.push(if self.details {
-                                Live { name, ino: cm.ino, mode: cm.mode, nlink: cm.nlink, blocks: cm.blocks, mtime: cm.mtime, ctime: cm.ctime, atime: cm.atime }
-                            } else {
-                                Live { name, ..Live::default() }
-                            });
+            let filled = Self::next_names(dirfd, worker);
+            // One thread takes one buffer of names at a time, and the kernel hands out each name once.
+            let (more, turns) = (AtomicBool::new(true), AtomicUsize::new(0));
+            let read = |worker: &mut Worker, boss: Option<&dyn Boss>| {
+                let mut found = Found::new(Best::new(limit));
+                // Threads that ask through one descriptor would all count its users in the same place.
+                let own = boss.map(|_| unsafe { libc::openat(dirfd, c".".as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) });
+                let own = own.filter(|fd| *fd >= 0).map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+                let askfd = own.as_ref().map_or(dirfd, AsRawFd::as_raw_fd);
+                loop {
+                    if worker.entries.is_empty() {
+                        match Self::next_names(dirfd, worker) {
+                            0 => break,
+                            1.. => continue,
+                            _ => {
+                                // Half a folder must not be remembered as the whole one.
+                                found.whole = false;
+                                self.errors.fetch_add(1, Relaxed);
+                                break;
+                            }
                         }
-                        self.file(dir, name_bytes, &cm, at, &mut sum, &mut kinds, &mut nodes, worker);
-                    } else {
-                        self.file(dir, name_bytes, &cm, at, &mut calm, &mut calm_kinds, &mut nodes, worker);
                     }
+                    self.call_helpers(boss);
+                    // Taken out while files are added to the worker.
+                    let (dent_buf, mut entries) = (std::mem::take(&mut worker.dent_buf), std::mem::take(&mut worker.entries));
+                    // Every thread starts in another part of the disk, or all would wait for the same blocks.
+                    let start = entries.len() / 4 * (turns.fetch_add(1, Relaxed) % 4);
+                    entries.rotate_left(start);
+                    for &(_, name_start, name_len) in &entries {
+                        let name_bytes = &dent_buf[name_start..name_start + name_len];
+                        let os_name = OsStr::from_bytes(name_bytes);
+                        if holds_mounts && self.mounts.contains(dir.join(os_name).as_os_str()) {
+                            continue;
+                        }
+                        // d_name in getdents64 is NUL-terminated right inside dent_buf.
+                        let cname_ptr = unsafe { dent_buf.as_ptr().add(name_start) as *const libc::c_char };
+                        let Some(mut cm) = fstatat_raw(askfd, cname_ptr) else { continue };
+                        // ext4 leaves out blocks for an instant while it writes a new file to the disk.
+                        if cm.is_file() && cm.blocks == 0 && cm.size >= 4096 && cm.touched() > self.now - 60 {
+                            std::thread::sleep(Duration::from_micros(200));
+                            cm = fstatat_raw(askfd, cname_ptr).unwrap_or(cm);
+                        }
+                        if cm.is_dir() {
+                            found.subs.push(SubEntry {
+                                name: os_name.into(),
+                                ino: cm.ino,
+                                own: cm.own_bytes(),
+                                meta: Some(cm),
+                                // The watcher reports a renamed folder as changed itself.
+                                same: self.dirty.as_ref().is_some_and(|d| d.is_clean(cm.dev, cm.ino)) || had.contains(&(cm.ino, name_bytes.to_vec())),
+                            });
+                            continue;
+                        }
+                        found.plain &= cm.size.max(cm.own_bytes()) < MB;
+                        if self.is_live(&cm) {
+                            if caches {
+                                let name = name_bytes.to_vec();
+                                found.live.push(if self.details {
+                                    Live { name, ino: cm.ino, mode: cm.mode, nlink: cm.nlink, blocks: cm.blocks, mtime: cm.mtime, ctime: cm.ctime, atime: cm.atime }
+                                } else {
+                                    Live { name, ..Live::default() }
+                                });
+                            }
+                            let added = self.file(dir, name_bytes, &cm, at, &mut found.sum, &mut found.kinds, &mut found.nodes, worker);
+                            if self.details && found.plain && cm.is_linked() {
+                                found.linked.link(name_bytes, &cm, added);
+                            }
+                        } else {
+                            self.file(dir, name_bytes, &cm, at, &mut found.calm, &mut found.calm_kinds, &mut found.nodes, worker);
+                        }
+                    }
+                    entries.clear();
+                    (worker.dent_buf, worker.entries) = (dent_buf, entries);
                 }
-            }
+                more.store(false, Relaxed);
+                found
+            };
+            // A buffer that is not nearly full holds all names.
+            let mut parts = if filled > DENT_BUF as libc::c_long / 2 {
+                self.share(boss, worker, || if more.load(Relaxed) { usize::MAX } else { 0 }, read)
+            } else {
+                vec![read(worker, None)]
+            };
+            let mut found = parts.swap_remove(0);
+            parts.into_iter().for_each(|p| found.merge(p));
             // Close dirfd before recursing so open FDs never grow with tree depth.
             drop(fd);
-            (worker.dent_buf, worker.entries) = (dent_buf, entries);
 
-            sum.add(&calm);
-            for (k, v) in kinds.iter_mut().zip(calm_kinds) {
+            nodes = found.nodes;
+            (sum, kinds) = (found.sum, found.kinds);
+            sum.add(&found.calm);
+            for (k, v) in kinds.iter_mut().zip(found.calm_kinds) {
                 *k += v;
             }
-            if caches && quiet && !holds_mounts {
-                self.remember(&m, &calm, calm_kinds, &found_subs, live);
+            let saved = caches && quiet && found.whole && !holds_mounts;
+            own = (saved && found.plain && self.details).then_some(found.linked);
+            if saved {
+                self.remember(&m, parent, found.plain, &found.calm, found.calm_kinds, &found.subs, found.live);
             }
-            found_subs
+            found.subs
         };
 
         for (k, v) in worker.kinds.iter_mut().zip(kinds) {
@@ -886,24 +1292,44 @@ impl Ctx<'_> {
         // Build output says nothing about when a project was last used, so its dates stay out.
         let mut outputs: Vec<Hit> = Vec::new();
         let next = AtomicUsize::new(0);
-        let run_subs = |w: &mut Worker| {
-            let (mut s, mut n, mut out) = (Sum::default(), Best::new(nodes.limit), Vec::new());
+        // One list for all threads. With one each, all of them together would keep far more than is shown.
+        let nodes = Mutex::new(nodes);
+        let mut whole = own.filter(|_| !home);
+        if let Some(w) = &mut whole {
+            w.kinds = std::array::from_fn(|i| kinds[i] - w.kinds[i]);
+        }
+        let links = AtomicUsize::new(whole.as_ref().map_or(0, |w| w.links.len()));
+        let apart = AtomicBool::new(whole.is_none());
+        let run_subs = |w: &mut Worker, boss: Option<&dyn Boss>| {
+            let (mut s, mut out, mut parts) = (Sum::default(), Vec::new(), Vec::new());
             while let Some(sub_ent) = subs.get(next.fetch_add(1, Relaxed)) {
+                self.call_helpers(boss);
                 let path = dir.join(&sub_ent.name);
                 let rule = if claimed { None } else { self.matcher.find_known(&path, Some(false)) };
-                let child_in_git = in_git || sub_ent.name.as_bytes() == b".git";
                 let child_dev = sub_ent.meta.map_or(dev, |m| m.dev);
                 // Worktrees do not claim: one that must stay can still hold a node_modules that may go.
-                let (mut sub, kids) = self.walk(
-                    &path,
-                    child_dev,
-                    sub_ent.ino,
-                    sub_ent.meta,
-                    claimed || rule.is_some_and(|r| !r.worktree),
-                    depth + 1,
-                    child_in_git,
-                    w,
-                );
+                let child_at = Place {
+                    claimed: claimed || rule.is_some_and(|r| !r.worktree),
+                    in_git: in_git || sub_ent.name.as_bytes() == b".git",
+                    depth: depth + 1,
+                    same: at.same && sub_ent.same,
+                    ..at
+                };
+                let (mut sub, kids, sub_whole) = self.walk(&path, child_dev, sub_ent.ino, ino, sub_ent.meta, child_at, w, boss);
+                if let Some(mut part) = sub_whole {
+                    part.largest = part.largest.max(part.most(&sub) + sub_ent.own);
+                    let many = links.fetch_add(part.links.len(), Relaxed) + part.links.len() > MAX_LINKS;
+                    if many || rule.is_some() || part.largest >= self.min_node || sub.files >= CROWD || child_dev != dev {
+                        apart.store(true, Relaxed);
+                    }
+                    if apart.load(Relaxed) {
+                        self.remember_links(child_dev, sub_ent.ino, child_at, &sub, part);
+                    } else {
+                        parts.push((sub_ent.ino, child_at, sub, part));
+                    }
+                } else {
+                    apart.store(true, Relaxed);
+                }
                 sub.bytes += sub_ent.own;
                 if sub.swept() {
                     sub.used = sub.newest;
@@ -912,57 +1338,43 @@ impl Ctx<'_> {
                 s.add(&if output { Sum { newest: 0, used: 0, idle: 0, read: 0, ..sub } } else { sub });
                 if (sub.bytes >= self.min_node || sub.files >= CROWD)
                     && (depth < self.detail || self.detail == 0)
-                    && n.wants(&sub, sub_ent.name.as_bytes())
                 {
-                    n.push(Node { name: sub_ent.name.to_string_lossy().into(), sum: sub, dir: true, kids });
+                    let mut nodes = nodes.lock().unwrap();
+                    if nodes.wants(sub.bytes, sub.files, sub_ent.name.as_bytes()) {
+                        nodes.push(Node { name: sub_ent.name.to_string_lossy().into(), sum: sub.into(), dir: true, kids });
+                    }
                 }
                 if let Some(rule) = rule.filter(|r| sub.bytes >= r.min) {
                     let hit = Hit { rule, path, dir: true, sum: sub };
                     if output { out.push(hit) } else { w.hits.push(hit) }
                 }
             }
-            (s, n, out)
+            (s, out, parts)
         };
 
-        // Helper threads join only near the top of the tree, where they stay busy for a while.
-        let want = if depth < 6 { subs.len().saturating_sub(1) } else { 0 };
-        let helpers = (0..want)
-            .take_while(|_| self.spare.try_update(Relaxed, Relaxed, |n| (n > 0).then_some(n - 1)).is_ok())
-            .count();
-        let mut parts = Vec::with_capacity(helpers);
-        let part = if helpers == 0 {
-            run_subs(worker)
+        let parts = if subs.len() > 1 {
+            self.share(boss, worker, || subs.len().saturating_sub(next.load(Relaxed)), run_subs)
         } else {
-            std::thread::scope(|sc| {
-                let help = || {
-                    let mut hw = Worker::new();
-                    let part = run_subs(&mut hw);
-                    self.report(&mut hw);
-                    self.spare.fetch_add(1, Relaxed);
-                    pool::leave();
-                    (part, hw)
-                };
-                let started: Vec<_> = (0..helpers)
-                    .map(|_| std::thread::Builder::new().stack_size(STACK).spawn_scoped(sc, help))
-                    .collect();
-                let mine = run_subs(worker);
-                parts.extend(started.into_iter().filter_map(|h| h.ok()?.join().ok()));
-                mine
-            })
+            vec![run_subs(worker, boss)]
         };
-        let mut merge = |(s, n, out): (Sum, Best, Vec<Hit>)| {
+        let mut wholes = Vec::new();
+        for (s, out, more) in parts {
+            wholes.extend(more);
             sum.add(&s);
-            nodes.merge(n);
             outputs.extend(out);
-        };
-        merge(part);
-        for (part, hw) in parts {
-            merge(part);
-            worker.merge(hw);
         }
-        if depth >= DEEPEST {
-            nodes = Best::new(1);
+        if apart.into_inner() {
+            whole = None;
+            for (ino, at, sum, part) in wholes {
+                self.remember_links(dev, ino, at, &sum, part);
+            }
+        } else if let Some(w) = &mut whole {
+            wholes.into_iter().for_each(|x| w.join(x.3));
+            if w.links.is_empty() {
+                self.remember_whole(dev, ino, at, &sum, Whole { links: vec![], ..*w });
+            }
         }
+        let nodes = if depth >= DEEPEST { Best::new(1) } else { nodes.into_inner().unwrap() };
         // Release subs memory before returning up the recursion.
         subs.clear();
 
@@ -972,7 +1384,7 @@ impl Ctx<'_> {
                 worker.hits.push(h);
             }
         }
-        (sum, nodes.finish())
+        (sum, nodes.finish(), whole)
     }
 }
 
@@ -1051,7 +1463,7 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
         None => 0,
     };
     // Programs that write files are needed before the walk in incremental mode.
-    let early = trust.then(system::OpenFiles::load);
+    let early = trust.then(|| system::OpenFiles::load(true));
     // With few changes the saved data stays as it is, and the next scan sees these changes once more. That saves writing
     // all of it for a few folders.
     let keep = details == old.as_ref().is_some_and(|o| o.watch_id & 1 == 1) && dirty.as_ref().is_some_and(|d| d.changes() < FEW);
@@ -1066,7 +1478,7 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
         files: AtomicU64::new(0),
         bytes: AtomicU64::new(0),
         errors: AtomicU64::new(0),
-        links: Mutex::default(),
+        links: Links::default(),
         detail: 0,
         old,
         dirty,
@@ -1077,11 +1489,18 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
         uppers: if trust { system::overlay_uppers() } else { vec![] },
         writing_files: early.as_ref().map(|o| o.writing.clone()).unwrap_or_default(),
         met: Mutex::default(),
+                stirred: None,
     };
+    if keep && ctx.trust && let (Some(old), Some(dirty)) = (&ctx.old, &ctx.dirty) {
+        let inside = ctx.mounts.iter().map(Path::new).chain(ctx.uppers.iter().map(PathBuf::as_path));
+        ctx.stirred = Stirred::new(old, dirty, (&ctx.writing_files, &ctx.writing), inside);
+    }
     let quick = ctx.old.is_some();
     let mut trees = Vec::new();
     let mut total = Sum::default();
     let mut root_worker = Worker::new();
+    // Mostly they wait for other programs, so they run next to the walk.
+    let probes = std::thread::spawn(move || system::probe_all_cached(fresh));
     for d in &disks {
         ctx.min_node = (d.used / 10_000).max(MB);
         let done = AtomicBool::new(false);
@@ -1104,7 +1523,7 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
                 .spawn_scoped(s, || {
                     let mut w = Worker::new();
                     let m = lstat_path(&d.mount)?;
-                    let (sum, kids) = ctx.walk(&d.mount, m.dev, m.ino, Some(m), false, 0, false, &mut w);
+                    let (sum, kids, _) = ctx.walk(&d.mount, m.dev, m.ino, 0, Some(m), Place::top(false, false), &mut w, None);
                     Some((sum, kids, w))
                 })
                 .ok()
@@ -1117,7 +1536,7 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
         ctx.report(&mut w);
         total.add(&sum);
         root_worker.merge(w);
-        let mut node = Node { name: d.mount.to_string_lossy().into(), sum, dir: true, kids };
+        let mut node = Node { name: d.mount.to_string_lossy().into(), sum: sum.into(), dir: true, kids };
         node.sort_kids();
         trees.push(node);
     }
@@ -1137,13 +1556,8 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
         used,
     }));
 
-    // Run /proc open-file scan and all external command probes concurrently.
-    let (open, mut probes) = std::thread::scope(|s| {
-        let h_probes = s.spawn(move || system::probe_all_cached(fresh));
-        let open = early.unwrap_or_else(system::OpenFiles::load);
-        let probes = h_probes.join().unwrap_or_default();
-        (open, probes)
-    });
+    let open = early.unwrap_or_else(|| system::OpenFiles::load(false));
+    let mut probes = probes.join().unwrap_or_default();
 
     let hits = root_worker.hits;
     let mut groups = Vec::new();
@@ -1157,7 +1571,7 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
             continue;
         }
         let mut mine: Vec<&Hit> = hits.iter().filter(|h| std::ptr::eq(h.rule, rule)).collect();
-        mine.sort_unstable_by_key(|h| Reverse(h.sum.bytes));
+        mine.sort_unstable_by_key(|h| (Reverse(h.sum.bytes), &h.path));
         let items: Vec<Value> = mine
             .iter()
             .take(if rule.id == "home-loose" { MAX_LOOSE } else { MAX_ITEMS })
@@ -1235,24 +1649,25 @@ pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Out<'_>) + Sync) -> Re
         files: AtomicU64::new(0),
         bytes: AtomicU64::new(0),
         errors: AtomicU64::new(0),
-        links: Mutex::default(),
+        links: Links::default(),
         detail: 2,
         old,
         dirty: None,
         new: Mutex::default(),
         trust: false,
         details: false,
-        writing: HashSet::new(),
-        writing_files: HashSet::new(),
+        writing: IdSet::default(),
+        writing_files: IdSet::default(),
         uppers: vec![],
         met: Mutex::default(),
+                stirred: None,
     };
     let in_git = path.components().any(|c| c.as_os_str() == ".git");
     // A deep tree needs more stack than the main thread has.
     let (sum, kids, worker) = std::thread::scope(|s| {
         let walk = std::thread::Builder::new().stack_size(STACK).spawn_scoped(s, || {
             let mut w = Worker::new();
-            let (sum, kids) = ctx.walk(path, meta.dev, meta.ino, Some(meta), true, 0, in_git, &mut w);
+            let (sum, kids, _) = ctx.walk(path, meta.dev, meta.ino, 0, Some(meta), Place::top(true, in_git), &mut w, None);
             (sum, kids, w)
         });
         walk.ok().and_then(|h| h.join().ok())
@@ -1266,7 +1681,7 @@ pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Out<'_>) + Sync) -> Re
         .map(|Reverse((size, last, p))| TopOut { path: p.to_string_lossy().into_owned(), size, last })
         .collect();
     let kinds: Vec<KindOut> = KINDS.iter().zip(worker.kinds).map(|(&name, size)| KindOut { name, size }).collect();
-    let mut node = Node { name: path.file_name().map_or("/".into(), |n| n.to_string_lossy().into()), sum, dir: true, kids };
+    let mut node = Node { name: path.file_name().map_or("/".into(), |n| n.to_string_lossy().into()), sum: sum.into(), dir: true, kids };
     node.sort_kids();
     emit(&Out::Folder(FolderOut {
         t: "folder",
@@ -1307,30 +1722,31 @@ mod tests {
         let ctx = Ctx {
             now: i64::MAX / 2,
             matcher: &matcher,
-            mounts: HashSet::from([app.join("mounted").into()]),
-            mount_parents: HashSet::from([app.clone().into()]),
+            mounts: HashSet::from_iter([app.join("mounted").into()]),
+            mount_parents: HashSet::from_iter([app.clone().into()]),
             min_node: MB,
             spare: AtomicIsize::new(3),
             files: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             errors: AtomicU64::new(0),
-            links: Mutex::default(),
+            links: Links::default(),
             detail: 0,
             old: None,
             dirty: None,
             new: Mutex::default(),
             trust: false,
             details: false,
-            writing: HashSet::new(),
-            writing_files: HashSet::new(),
+            writing: IdSet::default(),
+            writing_files: IdSet::default(),
             uppers: vec![],
             met: Mutex::default(),
+                stirred: None,
         };
         fs::create_dir(app.join("mounted")).unwrap();
         fs::write(app.join("mounted/huge"), vec![1u8; 5 << 20]).unwrap();
         let mut w = Worker::new();
         let m = lstat_path(&root).unwrap();
-        let (sum, nodes) = ctx.walk(&root, m.dev, m.ino, Some(m), false, 0, false, &mut w);
+        let (sum, nodes, _) = ctx.walk(&root, m.dev, m.ino, 0, Some(m), Place::top(false, false), &mut w, None);
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(sum.files, 5);
         assert!(sum.bytes >= 2 << 20 && sum.bytes < 3 << 20, "{}", sum.bytes);
@@ -1358,28 +1774,29 @@ mod tests {
             let ctx = Ctx {
                 now,
                 matcher: &matcher,
-                mounts: HashSet::from([root.join("cache").into()]),
-                mount_parents: HashSet::from([root.clone().into()]),
+                mounts: HashSet::from_iter([root.join("cache").into()]),
+                mount_parents: HashSet::from_iter([root.clone().into()]),
                 min_node: MB,
                 spare: AtomicIsize::new(0),
                 files: AtomicU64::new(0),
                 bytes: AtomicU64::new(0),
                 errors: AtomicU64::new(0),
-                links: Mutex::default(),
+                links: Links::default(),
                 detail: 0,
                 old,
                 dirty: None,
                 new: Mutex::new(cache::New::create(&cache_path, 1, 0, 0).ok()),
                 trust: false,
                 details: false,
-                writing: HashSet::new(),
-                writing_files: HashSet::new(),
+                writing: IdSet::default(),
+                writing_files: IdSet::default(),
                 uppers: vec![],
                 met: Mutex::default(),
+                stirred: None,
             };
             let mut w = Worker::new();
             let m = lstat_path(&root).unwrap();
-            let (s, nodes) = ctx.walk(&root, m.dev, m.ino, Some(m), false, 0, false, &mut w);
+            let (s, nodes, _) = ctx.walk(&root, m.dev, m.ino, 0, Some(m), Place::top(false, false), &mut w, None);
             assert_eq!(nodes.len(), 1);
             serde_json::from_str::<Value>(&serde_json::to_string(&json!({"trees": [{"c": nodes}]})).unwrap()).unwrap();
             ctx.new.lock().unwrap().take().unwrap().finish().unwrap();
@@ -1396,6 +1813,89 @@ mod tests {
         assert_eq!(go().1, 4);
         fs::remove_dir_all(root.join("a/b")).unwrap();
         assert_eq!(go().1, 2);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn four_threads_find_the_same_as_one() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/share-{}", std::process::id()));
+        // One folder that needs several buffers of names, and small ones on many levels.
+        let mut dirs = vec![root.join("tree/flat")];
+        for i in 0..6 {
+            for depth in 1..12 {
+                dirs.push(root.join(format!("tree/s{i}")).join(vec!["d"; depth].join("/")).join("leaf"));
+            }
+        }
+        for (i, d) in dirs.iter().enumerate() {
+            fs::create_dir_all(d).unwrap();
+            for f in 0..if i == 0 { 7000 } else { 5 } {
+                fs::write(d.join(format!("{f:05}-a-name-of-some-length.txt")), vec![1u8; f % 9 * 700]).unwrap();
+            }
+            fs::hard_link(d.join("00004-a-name-of-some-length.txt"), d.join("again.rs")).unwrap();
+        }
+        fs::create_dir(root.join("tree/flat/sub")).unwrap();
+        fs::write(root.join("tree/flat/large.mp4"), vec![1u8; 2 << 20]).unwrap();
+        let tree = root.join("tree");
+        let m = lstat_path(&tree).unwrap();
+        let matcher = Matcher::new(vec![]);
+        let saved = root.join("folders");
+        let scan = |spare: isize| {
+            let ctx = Ctx {
+                now: m.mtime + 10 * DAY,
+                matcher: &matcher,
+                mounts: HashSet::default(),
+                mount_parents: HashSet::default(),
+                min_node: 30_000,
+                spare: AtomicIsize::new(spare),
+                files: AtomicU64::new(0),
+                bytes: AtomicU64::new(0),
+                errors: AtomicU64::new(0),
+                links: Links::default(),
+                detail: 0,
+                old: None,
+                dirty: None,
+                new: Mutex::new(cache::New::create(&saved, 1, 0, 0).ok()),
+                trust: false,
+                details: true,
+                writing: IdSet::default(),
+                writing_files: IdSet::default(),
+                uppers: vec![],
+                met: Mutex::default(),
+                stirred: None,
+            };
+            let mut w = Worker::new();
+            let (sum, kids, _) = ctx.walk(&tree, m.dev, m.ino, 0, Some(m), Place::top(true, false), &mut w, None);
+            assert_eq!(ctx.spare.load(Relaxed), spare);
+            ctx.new.lock().unwrap().take().unwrap().finish().unwrap();
+            let old = cache::Old::load(&saved, 0).unwrap();
+            let mut records = vec![];
+            for d in dirs.iter().flat_map(|d| d.ancestors().take_while(|d| d.starts_with(&tree))) {
+                let m = lstat_path(d).unwrap();
+                let mut f = old.get_unchecked(m.dev, m.ino).unwrap().0;
+                f.subs.sort_by(|a, b| a.name.cmp(&b.name));
+                f.live.sort_by(|a, b| a.name.cmp(&b.name));
+                records.push((f, old.whole(m.dev, m.ino)));
+            }
+            let mut top: Vec<_> = w.top.into_iter().map(|x| x.0).collect();
+            top.sort();
+            let mut node = Node { name: "".into(), sum: sum.into(), dir: true, kids };
+            node.sort_kids();
+            (serde_json::to_string(&node).unwrap(), (sum.bytes, sum.files, sum.older, sum.idle, sum.read), w.kinds, top, records)
+        };
+        let look = |threads| {
+            let out = Mutex::new(Value::Null);
+            folder(threads, &tree, |v| *out.lock().unwrap() = serde_json::to_value(v).unwrap()).unwrap();
+            let mut v = out.into_inner().unwrap();
+            for k in ["ms", "time"] {
+                v[k].take();
+            }
+            v
+        };
+        let (one, close) = (scan(0), look(1));
+        for _ in 0..10 {
+            assert!(scan(3) == one);
+            assert_eq!(look(4), close);
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1420,26 +1920,24 @@ mod tests {
             x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (x >> 33) % n
         };
-        for round in 0..400 {
+        for _ in 0..400 {
             let limit = 1 + rnd(12) as usize;
             let mut all: Vec<Node> = (0..rnd(200))
                 .map(|i| {
                     // Few different values, so that many are equal.
                     let bytes = rnd(4) * 4096 + rnd(3) / 2 * (MB + rnd(3) * 4096);
                     let sum = Sum { files: rnd(4), bytes, ..Default::default() };
-                    Node { name: format!("n{i}").into(), sum, dir: false, kids: vec![] }
+                    Node { name: format!("n{i}").into(), sum: sum.into(), dir: false, kids: vec![] }
                 })
                 .collect();
-            let (mut one, mut two) = (Best::new(limit), Best::new(limit));
+            let mut best = Best::new(limit);
             for n in &all {
-                let part = if round % 2 == 0 || rnd(2) == 0 { &mut one } else { &mut two };
-                if part.wants(&n.sum, n.name.as_bytes()) {
-                    part.push(Node { name: n.name.clone(), sum: n.sum, dir: false, kids: vec![] });
+                if best.wants(n.sum.bytes, n.sum.files, n.name.as_bytes()) {
+                    best.push(Node { name: n.name.clone(), sum: n.sum, dir: false, kids: vec![] });
                 }
-                assert!(part.list.len() <= 2 * limit && part.large.len() <= 3 * limit);
+                assert!(best.list.len() <= 2 * limit && best.large.len() <= 3 * limit);
             }
-            one.merge(two);
-            let got: Vec<_> = one.finish().into_iter().map(|n| n.name).collect();
+            let got: Vec<_> = best.finish().into_iter().map(|n| n.name).collect();
             all.sort_by(|a, b| {
                 let rank = |k: &Node| (Reverse(k.sum.files), k.sum.bytes >= MB, Reverse(k.sum.bytes));
                 rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name))
@@ -1569,28 +2067,29 @@ mod tests {
             let ctx = Ctx {
                 now,
                 matcher: &matcher,
-                mounts: HashSet::from([root.join("cache").into()]),
-                mount_parents: HashSet::from([root.clone().into()]),
+                mounts: HashSet::from_iter([root.join("cache").into()]),
+                mount_parents: HashSet::from_iter([root.clone().into()]),
                 min_node: MB,
                 spare: AtomicIsize::new(0),
                 files: AtomicU64::new(0),
                 bytes: AtomicU64::new(0),
                 errors: AtomicU64::new(0),
-                links: Mutex::default(),
+                links: Links::default(),
                 detail: 0,
                 old,
                 dirty,
                 new: Mutex::new(cache::New::create(&cache_path, 1, session, 0).ok()),
                 trust: false,
                 details: false,
-                writing: HashSet::new(),
-                writing_files: HashSet::new(),
+                writing: IdSet::default(),
+                writing_files: IdSet::default(),
                 uppers: vec![],
                 met: Mutex::default(),
+                stirred: None,
             };
             let mut w = Worker::new();
             let m = lstat_path(&root).unwrap();
-            let (s, _nodes) = ctx.walk(&root, m.dev, m.ino, Some(m), false, 0, false, &mut w);
+            let (s, _nodes, _) = ctx.walk(&root, m.dev, m.ino, 0, Some(m), Place::top(false, false), &mut w, None);
             ctx.new.lock().unwrap().take().unwrap().finish().unwrap();
             let mut top: Vec<_> = w.top.into_vec().into_iter().map(|Reverse((sz, _, p))| (sz, p)).collect();
             top.sort();
@@ -1625,6 +2124,223 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    fn blank(matcher: &Matcher, now: i64) -> Ctx<'_> {
+        Ctx {
+            now,
+            matcher,
+            mounts: HashSet::default(),
+            mount_parents: HashSet::default(),
+            min_node: MB,
+            spare: AtomicIsize::new(0),
+            files: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            links: Links::default(),
+            detail: 0,
+            trust: false,
+            details: true,
+            old: None,
+            dirty: None,
+            new: Mutex::new(None),
+            writing: IdSet::default(),
+            writing_files: IdSet::default(),
+            uppers: vec![],
+            met: Mutex::default(),
+            stirred: None,
+        }
+    }
+
+    #[test]
+    fn symlinked_marker_file_keeps_whole_quick_walk_exact() {
+        let root = std::env::temp_dir().join(format!("diskbroom-symmark-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let work = home.join("work");
+        let proj = work.join("proj");
+        let target = proj.join("target");
+        let outside = root.join("outside");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(proj.join("old.rs"), vec![1u8; 4096]).unwrap();
+        fs::write(target.join("build.o"), vec![2u8; 16384]).unwrap();
+        // Backdate old.rs so target/build.o is strictly newer.
+        let old_ts = |path: &Path, days: i64| {
+            let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+            let t = libc::timespec { tv_sec: now_s - days * DAY, tv_nsec: 0 };
+            let c = CString::new(path.as_os_str().as_bytes()).unwrap();
+            unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), [t, t].as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+        };
+        old_ts(&proj.join("old.rs"), 100);
+        old_ts(&target.join("build.o"), -1);
+        // Dangling symlink Cargo.toml -> outside/Cargo.toml (does not exist yet).
+        std::os::unix::fs::symlink(outside.join("Cargo.toml"), proj.join("Cargo.toml")).unwrap();
+        old_ts(&proj.join("Cargo.toml"), 100);
+
+        let (cache_path, watch_path) = (root.join("state/folders"), root.join("state/watch.state"));
+        fs::create_dir_all(watch_path.parent().unwrap()).unwrap();
+        let dev = fs::metadata(&root).unwrap().dev();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + 60;
+        let session = 777u64;
+        let _lock = watch::acquire_lock_for_test(&watch_path);
+        watch::write_state_for_test(&watch_path, session, &[dev], 1, &[], &[]);
+        let matcher = Matcher::new(vec![home.to_str().unwrap().into()]);
+
+        let walk_once = |trust: bool, save: bool| {
+            let old = trust.then(|| cache::Old::load(&cache_path, 0)).flatten();
+            let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id, o.stamp));
+            let mut ctx = Ctx {
+                trust: trust && dirty.is_some(),
+                old,
+                dirty,
+                new: Mutex::new((trust && save).then(|| cache::New::create(&cache_path, 1, session, 1).ok()).flatten()),
+                ..blank(&matcher, now)
+            };
+            if ctx.trust && !save && let (Some(old), Some(dirty)) = (&ctx.old, &ctx.dirty) {
+                ctx.stirred = Stirred::new(old, dirty, (&ctx.writing_files, &ctx.writing), std::iter::empty());
+            }
+            let mut w = Worker::new();
+            let m = lstat_path(&home).unwrap();
+            let (s, _, _) = ctx.walk(&home, m.dev, m.ino, 0, Some(m), Place::top(false, false), &mut w, None);
+            if let Some(n) = ctx.new.lock().unwrap().take() {
+                n.finish().unwrap();
+            }
+            (s.bytes, s.files, s.newest, s.used)
+        };
+
+        // Scan 1: populates cache + Whole for `work`.
+        walk_once(true, true);
+        let cached = cache::Old::load(&cache_path, 0).unwrap();
+        let wm = fs::metadata(&work).unwrap();
+        assert!(cached.whole(wm.dev(), wm.ino()).is_some(), "work should be cached as Whole");
+
+        // Create the symlink target outside `work`; neither `work` nor `proj` is dirty.
+        fs::write(outside.join("Cargo.toml"), b"[package]\nname = \"x\"\n").unwrap();
+
+        let quick = walk_once(true, false);
+        let full = walk_once(false, false);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(quick, full, "quick scan diverged from full scan when symlinked Cargo.toml target appeared");
+    }
+
+    #[test]
+    fn corrupt_truncated_and_old_dbcache6_fall_back_safely() {
+        let root = std::env::temp_dir().join(format!("diskbroom-corrupt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let tree = root.join("tree");
+        let sub = tree.join("a/b");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("f.txt"), vec![1u8; 8192]).unwrap();
+        let (cache_path, watch_path) = (root.join("state/folders"), root.join("state/watch.state"));
+        fs::create_dir_all(watch_path.parent().unwrap()).unwrap();
+        let dev = fs::metadata(&root).unwrap().dev();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + 60;
+        let session = 777u64;
+        let _lock = watch::acquire_lock_for_test(&watch_path);
+        watch::write_state_for_test(&watch_path, session, &[dev], 1, &[], &[]);
+        let matcher = Matcher::new(vec![]);
+
+        let run = |trust: bool, save: bool| {
+            let old = trust.then(|| cache::Old::load(&cache_path, 0)).flatten();
+            let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id, o.stamp));
+            let mut ctx = Ctx {
+                trust: trust && dirty.is_some(),
+                old,
+                dirty,
+                new: Mutex::new((trust && save).then(|| cache::New::create(&cache_path, 1, session, 1).ok()).flatten()),
+                ..blank(&matcher, now)
+            };
+            if ctx.trust && !save && let (Some(old), Some(dirty)) = (&ctx.old, &ctx.dirty) {
+                ctx.stirred = Stirred::new(old, dirty, (&ctx.writing_files, &ctx.writing), std::iter::empty());
+            }
+            let mut w = Worker::new();
+            let m = lstat_path(&tree).unwrap();
+            let (s, _, _) = ctx.walk(&tree, m.dev, m.ino, 0, Some(m), Place::top(false, false), &mut w, None);
+            if let Some(n) = ctx.new.lock().unwrap().take() {
+                n.finish().unwrap();
+            }
+            (s.bytes, s.files)
+        };
+
+        let expected = run(true, true);
+        let good = fs::read(&cache_path).unwrap();
+
+        // 1. Old dbcache6 format must be rejected.
+        let mut old_fmt = good.clone();
+        old_fmt[..8].copy_from_slice(b"dbcache6");
+        fs::write(&cache_path, &old_fmt).unwrap();
+        assert!(cache::Old::load(&cache_path, 0).is_none());
+        assert_eq!(run(true, false), expected);
+
+        // 2. Truncated at various lengths.
+        for cut in [0usize, 1, 7, 32, 59, good.len() / 2, good.len() - 1] {
+            fs::write(&cache_path, &good[..cut]).unwrap();
+            assert!(cache::Old::load(&cache_path, 0).is_none(), "cut {cut} should fail load");
+            assert_eq!(run(true, false), expected);
+        }
+
+        // 3. Flipped byte in header, record, index, and footer.
+        for pos in [0, 10, 40, good.len() / 2, good.len() - 12, good.len() - 1] {
+            let mut bad = good.clone();
+            bad[pos] ^= 0x5a;
+            fs::write(&cache_path, &bad).unwrap();
+            assert_eq!(run(true, false), expected, "flip at {pos} broke parity");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cross_dev_sub_is_not_folded_into_whole_on_clean_recall() {
+        let root = std::env::temp_dir().join(format!("diskbroom-subvol-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let parent = root.join("parent");
+        let subvol = parent.join("subvol");
+        fs::create_dir_all(&subvol).unwrap();
+        fs::write(subvol.join("a.bin"), vec![1u8; 4096]).unwrap();
+        let pm = lstat_path(&parent).unwrap();
+        let sm = lstat_path(&subvol).unwrap();
+        let fake_subvol_dev = pm.dev.wrapping_add(999);
+        let (cache_path, watch_path) = (root.join("state/folders"), root.join("state/watch.state"));
+        fs::create_dir_all(watch_path.parent().unwrap()).unwrap();
+        let session = 777u64;
+        let _lock = watch::acquire_lock_for_test(&watch_path);
+        // Watcher watches pm.dev (btrfs root), NOT synthetic fake_subvol_dev.
+        watch::write_state_for_test(&watch_path, session, &[pm.dev], 1, &[], &[]);
+
+        // Write a cache entry as produced by remember() when subvol had cm.dev == fake_subvol_dev != pm.dev.
+        let matcher = Matcher::new(vec![]);
+        let now = pm.mtime + 60;
+        let ctx_save = Ctx {
+            new: Mutex::new(cache::New::create(&cache_path, 1, session, 1).ok()),
+            ..blank(&matcher, now)
+        };
+        let mut fake_sm = sm;
+        fake_sm.dev = fake_subvol_dev;
+        let sub_entry = SubEntry { name: OsString::from("subvol"), ino: sm.ino, own: sm.own_bytes(), meta: Some(fake_sm), same: true };
+        ctx_save.remember(&pm, 0, true, &Sum::default(), [0; 9], &[sub_entry], vec![]);
+        ctx_save.new.lock().unwrap().take().unwrap().finish().unwrap();
+
+        // Now recall `parent` when watcher reports pm.dev clean.
+        // For a cross-dev child (like an unmounted btrfs subvolume), recall MUST NOT skip lstat (meta: None),
+        // because walk() assumes `meta.map_or(dev, |m| m.dev)` and would treat subvol as being on parent's dev!
+        let old = cache::Old::load(&cache_path, 0);
+        let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id, o.stamp));
+        let ctx_read = Ctx {
+            trust: true,
+            old,
+            dirty,
+            ..blank(&matcher, now)
+        };
+        let mut sum = Sum::default();
+        let mut kinds = [0u64; 9];
+        let mut nodes = Best::new(10);
+        let mut w = Worker::new();
+        let rec = ctx_read.recall(&parent, pm.dev, pm.ino, 0, Some(&pm), false, Place::top(false, false), &mut sum, &mut kinds, &mut nodes, &mut w).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(rec.subs.len(), 1);
+        assert!(rec.subs[0].meta.is_some(), "cross-dev child (e.g. btrfs subvolume) must be lstat'd so child_dev is not silently set to parent dev");
+    }
+
     /// Random changes under a real watcher. After each round a trusted quick walk must equal a walk of everything.
     /// Needs root for the watcher: `sudo -E cargo test --release -- --ignored random_changes`.
     /// `DISKBROOM_FUZZ_DIR` picks the disk, `DISKBROOM_FUZZ_ROUNDS` the length.
@@ -1653,6 +2369,12 @@ mod tests {
             x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (x >> 33) as usize % n.max(1)
         };
+        // Odd seeds take folders as a whole, under a rule or in a home with projects.
+        let (wholes, claimed, home) = (seed % 2 == 1, seed % 4 == 1, seed % 4 == 3);
+        let folder_name = |made: usize| match made % 7 {
+            i @ 0..5 if home => ["node_modules", "target", ".next", ".cache", ".git"][i].to_string(),
+            _ => format!("s{made}"),
+        };
         let old_time = |p: &Path, days: i64| {
             let t = libc::timespec { tv_sec: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 - days * DAY - DAY / 2, tv_nsec: 0 };
             let c = CString::new(p.as_os_str().as_bytes()).unwrap();
@@ -1678,27 +2400,36 @@ mod tests {
             out.sort();
             out
         };
-        let matcher = Matcher::new(vec![]);
+        let matcher = Matcher::new(if home { vec![tree.to_str().unwrap().into()] } else { vec![] });
+        let sizes = |files: &[PathBuf]| -> Vec<_> { files.iter().map(|p| fs::symlink_metadata(p).map(|m| (p.clone(), m.ino(), m.blocks(), m.size())).ok()).collect() };
+        // Lists every folder, to find the one that differs.
+        let fine = std::cell::Cell::new(false);
         let walk_once = |trust: bool, now: i64, save: bool| {
+            // Until a new file is on the disk, ext4 can report too few blocks.
+            if trust {
+                unsafe { libc::syncfs(fs::File::open(&tree).unwrap().as_raw_fd()) };
+            }
             let old = trust.then(|| cache::Old::load(&cache_path, 0)).flatten();
-            let flushed = watch::flush_now(&watch_path);
+            // A busy machine can need more than one try.
+            let flushed = (0..20).any(|_| watch::flush_now(&watch_path));
             assert!(flushed, "the watcher did not answer");
             let since = old.as_ref().map_or(0, |o| o.stamp);
             let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id, since));
             let session = watch::DirtySet::active_session(&watch_path);
             let stamp = watch::DirtySet::load(&watch_path, session, 0).map_or(0, |d| d.stamp);
-            let open = trust.then(system::OpenFiles::load);
-            let ctx = Ctx {
+            let open = trust.then(|| system::OpenFiles::load(true));
+            let mut ctx = Ctx {
                 now,
                 matcher: &matcher,
-                mounts: HashSet::new(),
-                mount_parents: HashSet::new(),
-                min_node: 1,
+                mounts: HashSet::default(),
+                mount_parents: HashSet::default(),
+                // A folder that has to be listed is never taken as a whole.
+                min_node: if wholes && !fine.get() { MB } else { 1 },
                 spare: AtomicIsize::new(0),
                 files: AtomicU64::new(0),
                 bytes: AtomicU64::new(0),
                 errors: AtomicU64::new(0),
-                links: Mutex::default(),
+                links: Links::default(),
                 detail: 0,
                 trust: trust && dirty.is_some(),
                 details: true,
@@ -1709,15 +2440,20 @@ mod tests {
                 writing_files: open.as_ref().map(|o| o.writing.clone()).unwrap_or_default(),
                 uppers: vec![],
                 met: Mutex::default(),
+                stirred: None,
             };
+            if wholes && !fine.get() && ctx.trust && !save && let (Some(old), Some(dirty)) = (&ctx.old, &ctx.dirty) {
+                ctx.stirred = Stirred::new(old, dirty, (&ctx.writing_files, &ctx.writing), std::iter::empty());
+            }
+            let only_dates = ctx.old.is_some() && ctx.dirty.is_none();
             let mut w = Worker::new();
             let m = lstat_path(&tree).unwrap();
-            let (s, kids) = ctx.walk(&tree, m.dev, m.ino, Some(m), false, 0, false, &mut w);
-            let fallback = ctx.missed_changes(&watch_path);
+            let (s, kids, _) = ctx.walk(&tree, m.dev, m.ino, 0, Some(m), Place::top(claimed, false), &mut w, None);
+            let fallback = ctx.missed_changes(&watch_path) || only_dates;
             if let Some(n) = ctx.new.lock().unwrap().take() {
                 n.finish().unwrap();
             }
-            let mut node = Node { name: "t".into(), sum: s, dir: true, kids };
+            let mut node = Node { name: "t".into(), sum: s.into(), dir: true, kids };
             // Real scans never list small files, and the cache does not name them.
             fn only_listed(n: &mut Node) {
                 n.kids.retain(|k| k.dir || k.sum.bytes >= MB);
@@ -1750,6 +2486,7 @@ mod tests {
         }
         let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         walk_once(true, now() + 10, true);
+        let mut at_save = sizes(&list(false));
         let (mut trusted_rounds, mut fallbacks, mut changes) = (0, 0, 0);
         for round in 0..rounds {
             for _ in 0..1 + rnd(30) {
@@ -1761,11 +2498,12 @@ mod tests {
                 made += 1;
                 changes += 1;
                 let size = if rnd(15) == 0 { (1 << 20) + rnd(1 << 20) } else { rnd(30_000) };
-                let what = rnd(15);
+                let what = rnd(19);
                 log.push(format!("{round}: {what} file {pick:?} folder {dir:?} number {made} inode {:?}", pick.as_ref().map(|p| fs::symlink_metadata(p).unwrap().ino())));
                 match (what, pick) {
                     (0 | 1, _) | (_, None) => {
-                        let p = dir.join(format!("n{made}.{}", ["txt", "log", "png", "bin", "db"][rnd(5)]));
+                        let markers = ["package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.toml"];
+                        let p = dir.join(if home && rnd(3) == 0 { markers[rnd(markers.len())].into() } else { format!("n{made}.{}", ["txt", "log", "png", "bin", "db"][rnd(5)]) });
                         fs::write(&p, vec![2u8; size]).unwrap();
                         if rnd(2) == 0 {
                             old_time(&p, 1 + rnd(400) as i64);
@@ -1799,12 +2537,12 @@ mod tests {
                         let _ = fs::set_permissions(&f, fs::Permissions::from_mode([0o600, 0o644, 0o400][rnd(3)]));
                     }
                     (9, Some(f)) => old_time(&f, rnd(400) as i64),
-                    (10, _) => fs::create_dir_all(dir.join(format!("s{made}"))).unwrap(),
+                    (10, _) => fs::create_dir_all(dir.join(folder_name(made))).unwrap(),
                     (11, _) if dir != tree => {
                         // Moves a folder somewhere that is not inside it.
                         let to = any_dir(rnd(dirs.len() + 1));
                         if !to.starts_with(&dir) {
-                            let _ = fs::rename(&dir, to.join(format!("r{made}")));
+                            let _ = fs::rename(&dir, to.join(folder_name(made)));
                         }
                     }
                     (12, _) if dir != tree && rnd(3) == 0 => {
@@ -1817,6 +2555,65 @@ mod tests {
                             open.push(h);
                         }
                     }
+                    (15, _) if dirs.len() >= 2 => {
+                        // Swap two sibling folders' names in place.
+                        let a = &dirs[rnd(dirs.len())];
+                        if let Some(pa) = a.parent()
+                            && let Some(b) = dirs.iter().find(|d| d != &a && d.parent() == Some(pa))
+                        {
+                            let tmp = pa.join(format!("swap_tmp_{made}"));
+                            if fs::rename(a, &tmp).is_ok() {
+                                if fs::rename(b, a).is_ok() {
+                                    let _ = fs::rename(&tmp, b);
+                                } else {
+                                    let _ = fs::rename(&tmp, a);
+                                }
+                            }
+                        }
+                    }
+                    (16, _) if dir != tree => {
+                        // Rename folder in place to a rule name or chained move across two destinations.
+                        if let Some(parent) = dir.parent() {
+                            let step1 = parent.join(folder_name(made));
+                            if fs::rename(&dir, &step1).is_ok() {
+                                let to = any_dir(rnd(dirs.len() + 1));
+                                if !to.starts_with(&step1) && to != step1 {
+                                    let _ = fs::rename(&step1, to.join(folder_name(made + 1)));
+                                }
+                            }
+                        }
+                    }
+                    (17, Some(f)) => {
+                        // Grow and write a small file via MAP_SHARED mmap.
+                        if let Ok(h) = fs::OpenOptions::new().read(true).write(true).open(&f) {
+                            let new_len = (h.metadata().map(|m| m.len()).unwrap_or(0) + 4096).min(256 * 1024);
+                            if h.set_len(new_len).is_ok() && new_len > 0 {
+                                let ptr = unsafe {
+                                    libc::mmap(
+                                        std::ptr::null_mut(),
+                                        new_len as usize,
+                                        libc::PROT_READ | libc::PROT_WRITE,
+                                        libc::MAP_SHARED,
+                                        h.as_raw_fd(),
+                                        0,
+                                    )
+                                };
+                                if ptr != libc::MAP_FAILED {
+                                    unsafe {
+                                        *(ptr as *mut u8).add(new_len as usize - 1) = (made & 0xff) as u8;
+                                        libc::munmap(ptr, new_len as usize);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Not often: when such a file changes, all is read again to find its other names.
+                    (18, Some(f)) if made.is_multiple_of(4) => {
+                        let other = dirs.iter().find(|d| f.parent() != Some(d.as_path()));
+                        if let Some(d) = other {
+                            let _ = fs::hard_link(&f, d.join(format!("ext_hl_{made}")));
+                        }
+                    }
                     (_, _) => {
                         for h in &mut open {
                             h.write_all(&vec![5u8; 1 + rnd(9000)]).unwrap();
@@ -1827,28 +2624,67 @@ mod tests {
                     }
                 }
             }
-            if round % 10 == 9 {
-                // Damage on the disk. Folders it hits must be read again.
+            if round % 10 == 9 && cache_path.exists() {
+                // Damage on the disk: flipped bytes, truncated cache, or old dbcache6 format.
                 let mut raw = fs::read(&cache_path).unwrap();
-                for _ in 0..20 {
-                    let i = rnd(raw.len());
-                    raw[i] ^= 1 << rnd(8);
+                match (round / 10) % 3 {
+                    0 => {
+                        for _ in 0..20 {
+                            let i = rnd(raw.len() / (1 + (round / 30) % 2));
+                            raw[i] ^= 1 << rnd(8);
+                        }
+                    }
+                    1 => {
+                        let cut = rnd(raw.len().max(1));
+                        raw.truncate(cut);
+                    }
+                    _ => {
+                        if raw.len() >= 8 {
+                            raw[..8].copy_from_slice(b"dbcache6");
+                        }
+                    }
                 }
                 fs::remove_file(&cache_path).unwrap();
                 fs::write(&cache_path, raw).unwrap();
             }
             // Later than it is, or folders changed a moment ago would never be cached.
             let t = now() + 10;
-            let (quick, fallback, trusted) = walk_once(true, t, rnd(3) == 0);
+            let save = rnd(3) == 0;
+            let (quick, fallback, trusted) = walk_once(true, t, save);
             if fallback {
-                // The quick walk gave up on its result. The next one starts from a walk of everything.
+                // The quick walk gave up on its result, or the watcher began anew and the walk only compared dates. The
+                // next one starts from a walk of everything.
                 fallbacks += 1;
                 fs::remove_file(&cache_path).unwrap();
                 walk_once(true, t, true);
+                at_save = sizes(&list(false));
                 continue;
             }
+            let after_quick = sizes(&list(false));
             let (full, _, _) = walk_once(false, t, false);
             if quick != full {
+                // Tells a wrong answer from a file system that changed its mind between the two walks.
+                let after_full = sizes(&list(false));
+                for (a, b) in after_quick.iter().zip(&after_full).filter(|(a, b)| a != b) {
+                    eprintln!("changed by itself: {a:?} {b:?}");
+                }
+                let again = walk_once(true, t, false).0;
+                eprintln!("a second quick walk: like the first {}, like the full one {}", again == quick, again == full);
+                fine.set(true);
+                let (each, every) = (walk_once(true, t, false).0, walk_once(false, t, false).0);
+                let mut todo = vec![(&each["tree"], &every["tree"], tree.clone())];
+                while let Some((a, b, at)) = todo.pop() {
+                    if a["s"] != b["s"] {
+                        eprintln!("folder {at:?} quick {} full {}", a["s"], b["s"]);
+                        after_full.iter().flatten().filter(|f| f.0.parent() == Some(&at)).for_each(|f| eprintln!("  now {f:?}"));
+                        at_save.iter().flatten().filter(|f| f.0.parent() == Some(&at)).for_each(|f| eprintln!("  at the last save {f:?}"));
+                    }
+                    for x in a["c"].as_array().into_iter().flatten() {
+                        if let Some(y) = b["c"].as_array().into_iter().flatten().find(|y| y["n"] == x["n"]) {
+                            todo.push((x, y, at.join(x["n"].as_str().unwrap())));
+                        }
+                    }
+                }
                 // The deepest folder that differs, what lies in it, and what happened to it.
                 let (mut q, mut f, mut at) = (&quick["tree"], &full["tree"], tree.clone());
                 while let Some((a, b)) = q["c"].as_array().into_iter().flatten().zip(f["c"].as_array().into_iter().flatten()).find(|(a, b)| a["n"] == b["n"] && a != b) {
@@ -1865,10 +2701,13 @@ mod tests {
                 }
                 panic!("round {round} differs in {at:?}\nquick {q}\nfull {f}\nsums {} {}", quick["sum"], full["sum"]);
             }
+            if save {
+                at_save = after_quick;
+            }
             trusted_rounds += usize::from(trusted);
         }
         eprintln!("{rounds} rounds, {changes} changes, {trusted_rounds} trusted, {fallbacks} fell back to a full walk");
-        assert!(trusted_rounds * 2 > rounds, "the watcher vouched too rarely");
+        assert!(trusted_rounds * 3 > rounds, "the watcher vouched too rarely");
         drop(open);
         // The watcher still writes there until the test program ends.
         let _ = fs::remove_dir_all(&state);

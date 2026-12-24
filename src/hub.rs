@@ -4,7 +4,7 @@ use crate::remote::{self, Agents, Auth, Server};
 use crate::smart;
 use crate::vault::{self, Vault};
 use axum::body::Bytes;
-use axum::extract::{Path as UrlPath, Request, State};
+use axum::extract::{DefaultBodyLimit, Path as UrlPath, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -16,10 +16,15 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Error, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 use tokio::task::AbortHandle;
 
@@ -57,6 +62,7 @@ struct Entry {
     job: Option<AbortHandle>,
     /// Paths removed since the last scan, `rule:<id>` for commands.
     gone: Vec<String>,
+    looking: Arc<tokio::sync::Mutex<()>>,
 }
 
 struct Hub {
@@ -65,7 +71,6 @@ struct Hub {
     vault: Vault,
     agents: Agents,
     list: Mutex<Vec<Entry>>,
-    looking: tokio::sync::Mutex<()>,
     seq: AtomicU64,
     events: broadcast::Sender<u64>,
 }
@@ -76,6 +81,9 @@ impl IntoResponse for Fail {
     fn into_response(self) -> Response {
         (self.0, Json(json!({"error": self.1}))).into_response()
     }
+}
+fn busy() -> Fail {
+    Fail(StatusCode::CONFLICT, "A cleanup finishes what it started.".into())
 }
 fn bad(msg: impl Into<String>) -> Fail {
     Fail(StatusCode::BAD_REQUEST, msg.into())
@@ -98,16 +106,21 @@ fn random_hex() -> Result<String, Error> {
 fn save(path: &Path, data: &[u8]) -> Result<(), Error> {
     let tmp = path.with_extension("tmp");
     let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    std::fs::rename(tmp, path)
+    let write = || {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    };
+    // Half a file must not take the last space of a full disk.
+    write().inspect_err(|_| drop(std::fs::remove_file(&tmp)))
 }
 
 pub fn token(data: &Path) -> Result<String, Error> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(data)?;
     let path = data.join("token");
-    if let Ok(t) = std::fs::read_to_string(&path) {
+    // An empty token would let everybody in.
+    if let Some(t) = std::fs::read_to_string(&path).ok().filter(|t| !t.trim().is_empty()) {
         return Ok(t.trim().into());
     }
     let t = random_hex()?;
@@ -156,6 +169,10 @@ fn summarize(raw: &str) -> Option<(Value, Value)> {
     Some((summary, sizes))
 }
 
+fn item_key(v: &Value) -> String {
+    smart::keep_key(v["rule"].as_str().unwrap_or(""), v["path"].as_str().unwrap_or(""))
+}
+
 impl Hub {
     fn notify(&self) {
         let next = self.seq.fetch_add(1, Relaxed) + 1;
@@ -172,12 +189,22 @@ impl Hub {
     fn keep_path(&self, id: &str) -> PathBuf {
         self.cfg.data.join("scans").join(format!("{id}.keep"))
     }
-    fn keep(&self, id: &str) -> Vec<String> {
-        std::fs::read(self.keep_path(id)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    /// A damaged list is an error, so that nothing on it can be deleted.
+    fn keep(&self, id: &str) -> Result<Vec<String>, Fail> {
+        let path = self.keep_path(id);
+        let list = match std::fs::read(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            r => r.and_then(|b| Ok(serde_json::from_slice(&b)?)),
+        };
+        list.map_err(|e| Fail(StatusCode::INTERNAL_SERVER_ERROR, format!("The list of what you always keep is damaged, repair or remove {}: {e}", path.display())))
+    }
+    /// What a running cleanup has done so far, one item per line.
+    fn cleaning_path(&self, id: &str) -> PathBuf {
+        self.cfg.data.join("scans").join(format!("{id}.cleaning"))
     }
     fn history(&self, id: &str) -> Vec<Value> {
         let text = std::fs::read_to_string(self.history_path(id)).unwrap_or_default();
-        let mut v: Vec<Value> = text.lines().rev().take(300).filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let mut v: Vec<Value> = text.lines().rev().filter_map(|l| serde_json::from_str(l).ok()).take(300).collect();
         v.reverse();
         v
     }
@@ -191,11 +218,30 @@ impl Hub {
         self.list.lock().unwrap().iter_mut().find(|e| e.server.id == id).map(f)
     }
 
-    fn log(&self, id: &str, v: &Value) {
-        let f = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(self.history_path(id));
-        if let Err(e) = f.and_then(|mut f| writeln!(f, "{v}")) {
+    fn log(&self, id: &str, v: &Value) -> bool {
+        let path = self.history_path(id);
+        // A full disk can cut off the last line.
+        let torn = std::fs::read(&path).is_ok_and(|b| b.last().is_some_and(|c| *c != b'\n'));
+        let f = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(path);
+        let saved = f.and_then(|mut f| f.write_all(format!("{}{v}\n", if torn { "\n" } else { "" }).as_bytes()));
+        if let Err(e) = &saved {
             eprintln!("diskbroom: history not saved: {e}");
         }
+        saved.is_ok()
+    }
+
+    /// Moves a cleanup that ended together with the hub to the history. Returns what it removed.
+    fn cut_short(&self, id: &str) -> Vec<String> {
+        let path = self.cleaning_path(id);
+        let Ok(text) = std::fs::read_to_string(&path) else { return vec![] };
+        let items: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let time = std::fs::metadata(&path).map_or(0, |m| m.mtime());
+        let freed: u64 = items.iter().filter_map(|i| i["freed"].as_u64()).sum();
+        let why = "diskbroom was stopped during this cleanup. What came next in the list can be gone too.";
+        if self.log(id, &json!({"t": "clean", "time": time, "freed": freed, "items": items, "error": why})) {
+            let _ = std::fs::remove_file(path);
+        }
+        items.iter().filter(|i| i["error"].is_null()).map(item_key).collect()
     }
 
     fn progress(&self, id: &str, line: &str) {
@@ -242,17 +288,22 @@ impl Hub {
     async fn clean(&self, s: &Server, items: &Value) -> Result<(), String> {
         let mut done = Vec::new();
         let mut freed = 0;
+        let path = self.cleaning_path(&s.id);
+        let mut notes = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path).ok();
         let r = remote::run(s, &self.cfg.data, &self.agents, "clean", &json!({"items": items}).to_string(), |l| {
             let v: Value = serde_json::from_str(&l).unwrap_or_default();
             match v["t"].as_str() {
                 Some("item") => {
                     freed += v["freed"].as_u64().unwrap_or(0);
+                    let item = json!({"rule": v["rule"], "path": v["path"], "freed": v["freed"], "error": v["error"]});
+                    if let Some(f) = &mut notes {
+                        let _ = f.write_all(format!("{item}\n").as_bytes());
+                    }
                     if v["error"].is_null() {
-                        let key = smart::keep_key(v["rule"].as_str().unwrap_or(""), v["path"].as_str().unwrap_or(""));
-                        self.with(&s.id, |e| e.gone.push(key));
+                        self.with(&s.id, |e| e.gone.push(item_key(&v)));
                         self.notify();
                     }
-                    done.push(json!({"rule": v["rule"], "path": v["path"], "freed": v["freed"], "error": v["error"]}));
+                    done.push(item);
                 }
                 Some("progress") => self.progress(&s.id, &l),
                 _ => {}
@@ -260,11 +311,13 @@ impl Hub {
         })
         .await;
         // Written even after a lost connection, so the log always shows what is gone.
-        self.log(&s.id, &json!({"t": "clean", "time": now(), "freed": freed, "items": done, "error": r.as_ref().err()}));
+        if self.log(&s.id, &json!({"t": "clean", "time": now(), "freed": freed, "items": done, "error": r.as_ref().err()})) {
+            let _ = std::fs::remove_file(path);
+        }
         r
     }
 
-    fn start(self: &App, id: &str, items: Option<Value>, full: bool) -> Result<(), Fail> {
+    fn start(self: &App, id: &str, mut items: Option<Value>, full: bool) -> Result<(), Fail> {
         let hub = self.clone();
         let mut list = self.list.lock().unwrap();
         let e = list.iter_mut().find(|e| e.server.id == id).ok_or(Fail(StatusCode::NOT_FOUND, "unknown server".into()))?;
@@ -276,6 +329,10 @@ impl Hub {
             return Err(Fail(StatusCode::CONFLICT, "This server is already busy.".into()));
         }
         e.status = Status { phase: if items.is_some() { "clean" } else { "scan" }, note: "Connecting".into(), ..Default::default() };
+        // The server refuses what changed after the scan it was picked from.
+        if let (Some(items), Some(time)) = (items.as_mut().and_then(Value::as_array_mut), e.summary.as_ref().map(|s| &s["time"])) {
+            items.iter_mut().filter_map(Value::as_object_mut).for_each(|i| drop(i.insert("seen".into(), time.clone())));
+        }
         let s = e.server.clone();
         let task = tokio::spawn(async move {
             let mut r = Ok(());
@@ -343,6 +400,15 @@ async fn guard(State(hub): State<App>, req: Request, next: Next) -> Response {
         return Fail(StatusCode::UNAUTHORIZED, "login needed".into()).into_response();
     }
     let mut r = next.run(req).await;
+    // The page shows the words of an error, so refusals of the web server itself get some too.
+    if api && r.status().is_client_error() && r.headers().get(header::CONTENT_TYPE).is_none_or(|t| t != "application/json") {
+        let why = match r.status() {
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => "There is nothing at this address.",
+            StatusCode::PAYLOAD_TOO_LARGE => "This request is too large.",
+            _ => "This request cannot be read.",
+        };
+        r = Fail(r.status(), why.into()).into_response();
+    }
     let out = r.headers_mut();
     for (k, v) in [
         ("content-security-policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
@@ -369,6 +435,10 @@ async fn login(State(hub): State<App>, h: HeaderMap, Json(v): Json<Value>) -> Re
         if https { "; Secure" } else { "" }
     );
     Ok(([(header::SET_COOKIE, c)], Json(json!({}))).into_response())
+}
+
+async fn logout() -> Response {
+    ([(header::SET_COOKIE, "diskbroom=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")], Json(json!({}))).into_response()
 }
 
 async fn state(State(hub): State<App>) -> Json<Value> {
@@ -447,11 +517,39 @@ async fn put_server(State(hub): State<App>, Json(mut s): Json<Server>) -> Result
         return Err(bad("Enter the SSH password."));
     }
     let id = s.id.clone();
-    match old {
-        Some(i) => list[i].server = s,
-        None => list.push(Entry { server: s, status: Status { phase: "idle", ..Default::default() }, ..Default::default() }),
+    let moved = old.is_some_and(|i| {
+        let prev = &list[i].server;
+        (&prev.host, prev.port, prev.auth == Auth::Local) != (&s.host, s.port, s.auth == Auth::Local)
+    });
+    if moved && old.is_some_and(|i| list[i].status.phase == "clean") {
+        return Err(busy());
     }
-    hub.save_servers(&list)?;
+    let prev = match old {
+        Some(i) => Some(std::mem::replace(&mut list[i].server, s)),
+        None => {
+            list.push(Entry { server: s, status: Status { phase: "idle", ..Default::default() }, ..Default::default() });
+            None
+        }
+    };
+    if let Err(e) = hub.save_servers(&list) {
+        match (old, prev) {
+            (Some(i), Some(s)) => list[i].server = s,
+            _ => drop(list.pop()),
+        }
+        return Err(e.into());
+    }
+    if let Some(e) = old.map(|i| &mut list[i]) {
+        e.status.error = None;
+        // The last scan shows another machine now. Nothing must be picked from it.
+        if moved {
+            if let Some(j) = e.job.take() {
+                j.abort();
+            }
+            (e.status, e.summary, e.plan) = (Status { phase: "idle", ..Default::default() }, None, None);
+            e.gone.clear();
+            let _ = std::fs::remove_file(hub.scan_path(&id));
+        }
+    }
     drop(list);
     hub.notify();
     Ok(Json(json!({"id": id})))
@@ -460,13 +558,19 @@ async fn put_server(State(hub): State<App>, Json(mut s): Json<Server>) -> Result
 async fn delete_server(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<Json<Value>, Fail> {
     let mut list = hub.list.lock().unwrap();
     let i = list.iter().position(|e| e.server.id == id).ok_or(Fail(StatusCode::NOT_FOUND, "unknown server".into()))?;
-    if let Some(j) = &list[i].job {
+    if list[i].status.phase == "clean" {
+        return Err(busy());
+    }
+    let e = list.remove(i);
+    if let Err(why) = hub.save_servers(&list) {
+        list.insert(i, e);
+        return Err(why.into());
+    }
+    if let Some(j) = e.job {
         j.abort();
     }
-    list.remove(i);
-    hub.save_servers(&list)?;
     drop(list);
-    for p in [hub.scan_path(&id), hub.history_path(&id), hub.keep_path(&id)] {
+    for p in [hub.scan_path(&id), hub.history_path(&id), hub.keep_path(&id), hub.cleaning_path(&id)] {
         let _ = std::fs::remove_file(p);
     }
     hub.notify();
@@ -480,9 +584,9 @@ async fn scan(State(hub): State<App>, UrlPath(id): UrlPath<String>, Json(v): Jso
 
 /// A close look at one folder, read from the server when somebody opens it.
 async fn folder(State(hub): State<App>, UrlPath(id): UrlPath<String>, Json(v): Json<Value>) -> Result<Response, Fail> {
-    let s = hub.with(&id, |e| e.server.clone()).ok_or(Fail(StatusCode::NOT_FOUND, "unknown server".into()))?;
+    let (s, looking) = hub.with(&id, |e| (e.server.clone(), e.looking.clone())).ok_or(Fail(StatusCode::NOT_FOUND, "unknown server".into()))?;
     // One at a time: tapping fast through folders must not pile up work on a server.
-    let _turn = hub.looking.lock().await;
+    let _turn = looking.lock().await;
     let mut found = String::new();
     let ask = json!({"path": v["path"]}).to_string();
     let read = remote::run(&s, &hub.cfg.data, &hub.agents, "folder", &ask, |l| found = l);
@@ -497,7 +601,7 @@ async fn clean(State(hub): State<App>, UrlPath(id): UrlPath<String>, Json(v): Js
     if v["items"].as_array().is_none_or(|a| a.is_empty()) {
         return Err(bad("Nothing selected."));
     }
-    let kept = hub.keep(&id);
+    let kept = hub.keep(&id)?;
     let text = |i: &Value, k: &str| i[k].as_str().unwrap_or("").to_string();
     if let Some(i) = v["items"].as_array().into_iter().flatten().find(|i| smart::is_kept(&kept, &text(i, "rule"), &text(i, "path"))) {
         return Err(bad(format!("You marked this as always keep: {}", smart::keep_key(&text(i, "rule"), &text(i, "path")))));
@@ -510,7 +614,7 @@ async fn cancel(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<
     let res = hub
         .with(&id, |e| {
             if e.status.phase == "clean" {
-                return Err(Fail(StatusCode::CONFLICT, "A cleanup finishes what it started.".into()));
+                return Err(busy());
             }
             if let Some(j) = e.job.take() {
                 j.abort();
@@ -563,7 +667,7 @@ async fn plan(State(hub): State<App>, UrlPath(id): UrlPath<String>, h: HeaderMap
     let raw = std::fs::read(hub.scan_path(&id)).map_err(|_| none())?;
     let scan: smart::Scan = serde_json::from_slice(&raw)
         .map_err(|e| Fail(StatusCode::INTERNAL_SERVER_ERROR, format!("The saved scan cannot be read, scan again: {e}")))?;
-    let body = Bytes::from(serde_json::to_string(&smart::plan(&scan, &hub.history(&id), hub.keep(&id))).map_err(|_| none())?);
+    let body = Bytes::from(serde_json::to_string(&smart::plan(&scan, &hub.history(&id), hub.keep(&id).unwrap_or_default())).map_err(|_| none())?);
     let tag = format!("\"{}\"", vault::hex(&Sha256::digest(&body)[..12]));
     hub.with(&id, |e| e.plan = Some((tag.clone(), body.clone())));
     tagged(&h, tag, || Ok(body))
@@ -583,7 +687,7 @@ async fn keep(State(hub): State<App>, UrlPath(id): UrlPath<String>, Json(k): Jso
     let Some(entry) = servers.iter_mut().find(|e| e.server.id == id) else {
         return Err(Fail(StatusCode::NOT_FOUND, "unknown server".into()));
     };
-    let (key, mut list) = (smart::keep_key(&k.rule, &k.path), hub.keep(&id));
+    let (key, mut list) = (smart::keep_key(&k.rule, &k.path), hub.keep(&id)?);
     list.retain(|x| *x != key);
     if k.on {
         list.push(key);
@@ -684,7 +788,7 @@ fn load(cfg: Config) -> Result<App, Error> {
     let vault = Vault::open()?;
     let path = cfg.data.join("servers.json");
     let mut servers: Vec<Server> = match std::fs::read(&path) {
-        Ok(b) => serde_json::from_slice(&b)?,
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| Error::other(format!("{} is damaged: {e}", path.display())))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             vec![Server { id: random_hex()?, name: crate::system::hostname(), auth: Auth::Local, ..Default::default() }]
         }
@@ -712,7 +816,6 @@ fn load(cfg: Config) -> Result<App, Error> {
         token,
         vault,
         list: Mutex::default(),
-        looking: Default::default(),
         seq: AtomicU64::new(1),
         events,
     };
@@ -720,11 +823,10 @@ fn load(cfg: Config) -> Result<App, Error> {
         .into_iter()
         .map(|server| Entry {
             summary: std::fs::read_to_string(hub.scan_path(&server.id)).ok().and_then(|t| Some(summarize(&t)?.0)),
-            plan: None,
             status: Status { phase: "idle", error: shut.contains(&server.id).then(|| SHUT.into()), ..Default::default() },
+            gone: hub.cut_short(&server.id),
             server,
-            job: None,
-            gone: vec![],
+            ..Default::default()
         })
         .collect();
     hub.save_servers(&list)?;
@@ -736,11 +838,66 @@ fn load(cfg: Config) -> Result<App, Error> {
     Ok(Arc::new(hub))
 }
 
+/// Longer than any answer takes.
+const IDLE: Duration = Duration::from_secs(150);
+
+/// A connection that ends when nothing moved for a while, so lost phones and stuck readers do not pile up.
+struct Idle {
+    io: TcpStream,
+    end: Pin<Box<tokio::time::Sleep>>,
+}
+impl Idle {
+    fn limit<T>(&mut self, cx: &mut Context, r: Poll<Result<T, Error>>) -> Poll<Result<T, Error>> {
+        if r.is_ready() {
+            self.end.as_mut().reset(tokio::time::Instant::now() + IDLE);
+            return r;
+        }
+        self.end.as_mut().poll(cx).map(|_| Err(std::io::ErrorKind::TimedOut.into()))
+    }
+}
+impl AsyncRead for Idle {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<Result<(), Error>> {
+        let r = Pin::new(&mut self.io).poll_read(cx, buf);
+        self.limit(cx, r)
+    }
+}
+impl AsyncWrite for Idle {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<Result<usize, Error>> {
+        let r = Pin::new(&mut self.io).poll_write(cx, buf);
+        self.limit(cx, r)
+    }
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context, bufs: &[std::io::IoSlice]) -> Poll<Result<usize, Error>> {
+        let r = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        self.limit(cx, r)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), Error>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), Error>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+struct Door(TcpListener);
+impl axum::serve::Listener for Door {
+    type Io = Idle;
+    type Addr = SocketAddr;
+    async fn accept(&mut self) -> (Idle, SocketAddr) {
+        let (io, from) = axum::serve::Listener::accept(&mut self.0).await;
+        (Idle { io, end: Box::pin(tokio::time::sleep(IDLE)) }, from)
+    }
+    fn local_addr(&self) -> Result<SocketAddr, Error> {
+        self.0.local_addr()
+    }
+}
+
 /// Runs until it is stopped. `ready` gets the address when this runs inside the terminal screen.
-pub fn serve(cfg: Config, ready: Option<std::sync::mpsc::Sender<std::net::SocketAddr>>) -> Result<(), Error> {
+pub fn serve(cfg: Config, ready: Option<std::sync::mpsc::Sender<SocketAddr>>) -> Result<(), Error> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async {
-        let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
+        let listener = TcpListener::bind(&cfg.listen).await.map_err(|e| Error::new(e.kind(), format!("cannot listen on {}: {e}", cfg.listen)))?;
         let addr = listener.local_addr()?;
         if !cfg.login && !addr.ip().is_loopback() {
             return Err(Error::other("--no-login only works on a loopback address such as 127.0.0.1"));
@@ -761,7 +918,8 @@ pub fn serve(cfg: Config, ready: Option<std::sync::mpsc::Sender<std::net::Socket
             .route("/app.js", get(|h: HeaderMap| async move { asset(&h, "text/javascript; charset=utf-8", include_str!("../ui/app.js")) }))
             .route("/style.css", get(|h: HeaderMap| async move { asset(&h, "text/css; charset=utf-8", include_str!("../ui/style.css")) }))
             .route("/icon.svg", get(|h: HeaderMap| async move { asset(&h, "image/svg+xml", include_str!("../ui/icon.svg")) }))
-            .route("/api/login", post(login))
+            .route("/api/login", post(login).layer(DefaultBodyLimit::max(4 << 10)))
+            .route("/api/logout", post(logout))
             .route("/api/state", get(state))
             .route("/api/events", get(events))
             .route("/api/discover", get(discover))
@@ -769,7 +927,7 @@ pub fn serve(cfg: Config, ready: Option<std::sync::mpsc::Sender<std::net::Socket
             .route("/api/servers/{id}", axum::routing::delete(delete_server))
             .route("/api/servers/{id}/scan", get(result).post(scan))
             .route("/api/servers/{id}/folder", post(folder))
-            .route("/api/servers/{id}/clean", post(clean))
+            .route("/api/servers/{id}/clean", post(clean).layer(DefaultBodyLimit::max(16 << 20)))
             .route("/api/servers/{id}/cancel", post(cancel))
             .route("/api/servers/{id}/history", get(history))
             .route("/api/servers/{id}/plan", get(plan))
@@ -780,7 +938,7 @@ pub fn serve(cfg: Config, ready: Option<std::sync::mpsc::Sender<std::net::Socket
             let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal handler");
             tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
         };
-        tokio::select! { r = axum::serve(listener, app) => r, _ = stop => Ok(()) }
+        tokio::select! { r = axum::serve(Door(listener), app) => r, _ = stop => Ok(()) }
     })
 }
 

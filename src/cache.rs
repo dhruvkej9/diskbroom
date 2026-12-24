@@ -1,14 +1,14 @@
 //! Remembers folders that did not change, so the next scan can skip their files.
-//! Zero-copy mmap sorted binary format (dbcache6): instant startup, low RAM, raw passthrough for unchanged folders.
+//! Zero-copy mmap sorted binary format (dbcache7): instant startup, low RAM, raw passthrough for unchanged folders.
 
 use std::io::{BufWriter, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"dbcache6";
+const MAGIC: &[u8; 8] = b"dbcache7";
 const END: &[u8; 8] = b"complete";
 const HEADER_LEN: usize = 36; // MAGIC (8) + full (8) + watch_id (8) + stamp (8) + check (4)
-const FOOTER_LEN: usize = 20; // index_offset (8) + count (4) + END (8)
+const FOOTER_LEN: usize = 24; // index check (4) + index_offset (8) + count (4) + END (8)
 const INDEX_ENTRY_LEN: usize = 16; // key (8) + offset (4) + len (4)
 
 /// A direct subfolder entry stored in the cache.
@@ -32,6 +32,17 @@ pub struct Live {
     pub atime: i64,
 }
 
+/// A small file with several names, in the record of a folder that is taken with all its subfolders. A server can have
+/// hundreds of thousands, so they are 16 bytes each and read as they are.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Link {
+    pub ino: u64,
+    /// Last change in seconds.
+    pub touched: u32,
+    pub blocks: u16,
+    pub kind: u16,
+}
+
 /// What the scan needs to know about the direct files of a folder, and its subfolders.
 /// The totals leave out the files in `live`.
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -41,6 +52,10 @@ pub struct Folder {
     /// Modify and change time in nanoseconds. Both must match for the entry to count.
     pub mtime: u64,
     pub ctime: u64,
+    /// Number of the folder around it, 0 for the top of a disk.
+    pub parent: u64,
+    /// Every file is below 1 MB and has only one name.
+    pub plain: bool,
     pub files: u64,
     pub bytes: u64,
     pub older: [u64; 4],
@@ -54,6 +69,8 @@ pub struct Folder {
     pub subs: Vec<Sub>,
     /// Files left out of the totals, because they may change without their folder changing.
     pub live: Vec<Live>,
+    /// Left out of the totals too, because only one name of each file counts.
+    pub links: Vec<Link>,
 }
 
 #[inline]
@@ -105,6 +122,8 @@ impl Folder {
             self.ino,
             self.mtime,
             self.ctime,
+            self.parent,
+            u64::from(self.plain),
             self.files,
             self.bytes / 512,
             self.newest,
@@ -145,6 +164,13 @@ impl Folder {
                 put(o, v);
             }
         }
+        put(o, self.links.len() as u64);
+        for l in &self.links {
+            o.extend_from_slice(&l.ino.to_le_bytes());
+            o.extend_from_slice(&l.touched.to_le_bytes());
+            o.extend_from_slice(&l.blocks.to_le_bytes());
+            o.extend_from_slice(&l.kind.to_le_bytes());
+        }
         let sum = check(&o[4..]);
         o[..4].copy_from_slice(&sum);
     }
@@ -159,6 +185,8 @@ impl Folder {
             ino: take(&mut b)?,
             mtime: take(&mut b)?,
             ctime: take(&mut b)?,
+            parent: take(&mut b)?,
+            plain: take(&mut b)? == 1,
             files: take(&mut b)?,
             ..Default::default()
         };
@@ -198,9 +226,13 @@ impl Folder {
             let (mtime, ctime, atime) = (time()?, time()?, time()?);
             f.live.push(Live { name: name.to_vec(), ino, mode, nlink, blocks, mtime, ctime, atime });
         }
-        if !b.is_empty() {
+        let count = take(&mut b)?;
+        let (links, []) = b.as_chunks::<16>() else { return None };
+        if links.len() as u64 != count {
             return None;
         }
+        let part = |l: &[u8; 16], at: usize, n: usize| l[at..at + n].iter().rev().fold(0, |v, &x| v << 8 | u64::from(x));
+        f.links = links.iter().map(|l| Link { ino: part(l, 0, 8), touched: part(l, 8, 4) as u32, blocks: part(l, 12, 2) as u16, kind: part(l, 14, 2) as u16 }).collect();
         Some(f)
     }
 }
@@ -210,12 +242,20 @@ fn key(dev: u64, ino: u64) -> u64 {
     dev.rotate_left(40) ^ ino
 }
 
+/// Turns the key of a folder into the key of its totals with all subfolders.
+const WHOLE: u64 = 1 << 63;
+
+/// 64 entries are a quarter of a page.
+const STEP: usize = 64;
+
 /// Zero-copy read-only mmap of an earlier scan's folder cache.
 pub struct Old {
     ptr: *const u8,
     len: usize,
     index_offset: usize,
     count: usize,
+    /// Every `STEP`th key of the index, so that a search touches few of its pages.
+    keys: Vec<u64>,
     /// When every file was last read.
     pub full: u64,
     /// Live fanotify watcher session ID active when this cache was written (0 if none).
@@ -275,7 +315,7 @@ impl Old {
         if ptr == libc::MAP_FAILED {
             return None;
         }
-        let mut old = Old { ptr: ptr as *const u8, len, index_offset: 0, count: 0, full: 0, watch_id: 0, stamp: 0 };
+        let mut old = Old { ptr: ptr as *const u8, len, index_offset: 0, count: 0, keys: Vec::new(), full: 0, watch_id: 0, stamp: 0 };
         let (full, watch_id, stamp, index_offset, count) = {
             let data = old.bytes();
             if &data[0..8] != MAGIC || &data[len - 8..len] != END || data[32..36] != check(&data[..32]) {
@@ -293,6 +333,9 @@ impl Old {
             if index_offset < HEADER_LEN || index_offset.checked_add(index_bytes)?.checked_add(FOOTER_LEN)? != len {
                 return None;
             }
+            if data[len - 24..len - 20] != check(&data[index_offset..len - FOOTER_LEN]) {
+                return None;
+            }
             (full, watch_id, stamp, index_offset, count)
         };
         old.stamp = stamp;
@@ -300,16 +343,13 @@ impl Old {
         old.watch_id = watch_id;
         old.index_offset = index_offset;
         old.count = count;
+        old.keys = (0..count).step_by(STEP).map(|i| old.index_entry(i).0).collect();
         Some(old)
     }
 
-    /// Binary searches the mmap'd index for `(dev, ino)` and returns `(Folder, raw_record_bytes)`.
-    fn lookup(&self, dev: u64, ino: u64) -> Option<(Folder, &[u8])> {
-        if self.count == 0 {
-            return None;
-        }
-        let want = key(dev, ino);
-        let (mut lo, mut hi) = (0usize, self.count);
+    fn first(&self, want: u64) -> usize {
+        let at = self.keys.partition_point(|&k| k < want);
+        let (mut lo, mut hi) = (at.saturating_sub(1) * STEP, (at * STEP).min(self.count));
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             if self.index_entry(mid).0 < want {
@@ -318,8 +358,20 @@ impl Old {
                 hi = mid;
             }
         }
+        lo
+    }
+
+    /// Whether the index names this folder. Its record may still be damaged.
+    pub fn lists(&self, dev: u64, ino: u64) -> bool {
+        let want = key(dev, ino);
+        let i = self.first(want);
+        i < self.count && self.index_entry(i).0 == want
+    }
+
+    /// Binary searches the mmap'd index for `want` and returns `(Folder, raw_record_bytes)`.
+    fn lookup(&self, dev: u64, ino: u64, want: u64) -> Option<(Folder, &[u8])> {
         let data = self.bytes();
-        let mut i = lo;
+        let mut i = self.first(want);
         while i < self.count {
             let (k, off, rlen) = self.index_entry(i);
             if k != want {
@@ -342,13 +394,18 @@ impl Old {
     }
 
     pub fn get(&self, dev: u64, ino: u64, mtime: u64, ctime: u64) -> Option<(Folder, &[u8])> {
-        let (f, raw) = self.lookup(dev, ino)?;
+        let (f, raw) = self.lookup(dev, ino, key(dev, ino))?;
         ((f.mtime, f.ctime) == (mtime, ctime)).then_some((f, raw))
     }
 
     /// Used when the live fanotify watcher guarantees `(dev, ino)` has not changed.
     pub fn get_unchecked(&self, dev: u64, ino: u64) -> Option<(Folder, &[u8])> {
-        self.lookup(dev, ino)
+        self.lookup(dev, ino, key(dev, ino))
+    }
+
+    /// Totals of the folder with everything below it, if a scan could vouch for them. See `New::add_whole`.
+    pub fn whole(&self, dev: u64, ino: u64) -> Option<Folder> {
+        self.lookup(dev, ino, key(dev, ino) ^ WHOLE).map(|(f, _)| f)
     }
 }
 
@@ -384,6 +441,15 @@ impl New {
     }
 
     pub fn add(&mut self, f: &Folder) -> std::io::Result<()> {
+        self.add_as(key(f.dev, f.ino), f)
+    }
+
+    /// Totals of a folder with everything below it. They have no dates of their own to compare.
+    pub fn add_whole(&mut self, f: &Folder) -> std::io::Result<()> {
+        self.add_as(key(f.dev, f.ino) ^ WHOLE, f)
+    }
+
+    fn add_as(&mut self, key: u64, f: &Folder) -> std::io::Result<()> {
         f.encode_into(&mut self.scratch);
         let len = self.scratch.len();
         let next = self.offset.checked_add(len as u64).ok_or_else(|| std::io::Error::other("cache too large"))?;
@@ -391,7 +457,7 @@ impl New {
             return Err(std::io::Error::other("cache too large"));
         }
         self.out.write_all(&self.scratch)?;
-        self.index.push((key(f.dev, f.ino), self.offset as u32, len as u32));
+        self.index.push((key, self.offset as u32, len as u32));
         self.offset = next;
         Ok(())
     }
@@ -420,11 +486,14 @@ impl New {
         if u32::try_from(final_len).is_err() {
             return Err(std::io::Error::other("cache too large"));
         }
-        for (k, off, len) in &self.index {
-            self.out.write_all(&k.to_le_bytes())?;
-            self.out.write_all(&off.to_le_bytes())?;
-            self.out.write_all(&len.to_le_bytes())?;
+        let mut index = Vec::with_capacity(self.index.len() * INDEX_ENTRY_LEN);
+        for (k, off, len) in std::mem::take(&mut self.index) {
+            index.extend_from_slice(&k.to_le_bytes());
+            index.extend_from_slice(&off.to_le_bytes());
+            index.extend_from_slice(&len.to_le_bytes());
         }
+        self.out.write_all(&index)?;
+        self.out.write_all(&check(&index))?;
         self.out.write_all(&index_offset.to_le_bytes())?;
         self.out.write_all(&count.to_le_bytes())?;
         self.out.write_all(END)?;
@@ -460,6 +529,8 @@ mod tests {
             ino: 9,
             mtime: u64::MAX,
             ctime: 7,
+            parent: 5,
+            plain: true,
             files: 3,
             bytes: 5120,
             older: [5120, 4096, 512, 0],
@@ -476,6 +547,7 @@ mod tests {
                 Live { name: b"model.gguf".to_vec(), ino: 77, mode: 0o100644, nlink: 1, blocks: 4096, mtime: 1_800_000_000, ctime: 1_800_000_001, atime: 1_800_000_002 },
                 Live { name: b"link.rs".to_vec(), ino: 78, mode: 0o120777, nlink: 3, blocks: 8, mtime: 0, ctime: 5, atime: 9 },
             ],
+            links: vec![Link { ino: u64::MAX, touched: 1_800_000_003, blocks: 2047, kind: 8 }, Link { ino: 5, ..Default::default() }],
         };
         let b = Folder { ino: 2, live: vec![], ..a.clone() };
         let mut n = New::create(&p, 100, 42, 6).unwrap();

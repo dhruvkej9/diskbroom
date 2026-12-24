@@ -56,7 +56,7 @@ flowchart TD
 | `realloc` | same class: same block. Other class: new block, copy, free the old one. If no memory is left, the old block stays valid and null is returned |
 | `alloc_zeroed` | large blocks: musl, which knows zeroed pages. Small blocks: cleared by hand |
 | Freed by another thread | goes to that thread's list. The block changes owner, which is fine because a block belongs to nobody while it is free |
-| A thread ends | it hands its lists and the rest of its chunk to `LEFT_BEHIND` (8 slots). The next thread that runs out takes them, so ended helper threads do not keep chunks to themselves |
+| A thread ends | it hands its lists and the rest of its chunk to `LEFT_BEHIND` (16 slots). The next thread that runs out takes them, so ended helper threads do not keep chunks to themselves |
 | Thread-local storage | `const` and without a destructor, so using it never allocates and works until the thread is gone |
 | Out of memory | a failed chunk returns null and Rust's normal out-of-memory handling takes over |
 | Memory given back | small blocks never go back to the kernel. That is the reason only short scan processes may turn it on |

@@ -1,8 +1,9 @@
 //! Remembers which folders changed, through fanotify, so a quick scan can skip all others without asking the disk.
 //! Needs root. Without a live watcher a quick scan compares folder dates as usual.
 
+use crate::ids::IdMap;
 use crate::{cache, scan, system};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -36,7 +37,12 @@ const FAN_REPORT_NAME: libc::c_uint = 0x0000_0800;
 const FAN_REPORT_TARGET_FID: libc::c_uint = 0x0000_1000;
 
 const FAN_MARK_ADD: libc::c_uint = 0x0000_0001;
+const FAN_MARK_FLUSH: libc::c_uint = 0x0000_0080;
 const FAN_MARK_FILESYSTEM: libc::c_uint = 0x0000_0100;
+/// The kernel may forget such a mark when it needs memory. Then it only reports more than needed.
+const FAN_MARK_EVICTABLE: libc::c_uint = 0x0000_0200;
+/// Leaves out these events of one file, also after it was written to.
+const FAN_MARK_IGNORE_SURV: libc::c_uint = 0x0000_0040 | 0x0000_0400;
 
 const FAN_MODIFY: u64 = 0x0000_0002;
 const FAN_ATTRIB: u64 = 0x0000_0004;
@@ -160,9 +166,34 @@ struct Changes {
     /// program writes to them through a name that is gone. Nobody knows in which folder they lie, so a scan has to
     /// meet them. The handle tells later whether the file still exists.
     alone: HashMap<(u64, u64), ([i32; 2], Vec<u8>)>,
+    /// Files that are written to all the time. Their next writes are not reported until a scan asks, because each
+    /// report makes the writing program wait. The scan reads such a file anyway: it is in `files` already.
+    muted: HashSet<(u64, u64)>,
 }
 
+/// More would only fill the memory of the kernel.
+const MAX_MUTED: usize = 1000;
+
 impl Changes {
+    fn mute(&mut self, fan_fd: libc::c_int, id: (u64, u64), file: &OwnedFd) {
+        if self.muted.len() >= MAX_MUTED || !self.muted.insert(id) {
+            return;
+        }
+        let path = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
+        let how = FAN_MARK_ADD | FAN_MARK_EVICTABLE | FAN_MARK_IGNORE_SURV;
+        // Without it, as on kernels before 6.0, all writes are reported.
+        unsafe { libc::syscall(libc::SYS_fanotify_mark, fan_fd, how, FAN_MODIFY, libc::AT_FDCWD, path.as_ptr()) };
+    }
+
+    /// Hears of every write again. Comes after the events are read for a scan, because they can mute more files, and
+    /// before the answer, so that a write is either on the disk when the scan looks, or reported for the next one.
+    fn unmute(&mut self, fan_fd: libc::c_int) {
+        if !self.muted.is_empty() {
+            unsafe { libc::syscall(libc::SYS_fanotify_mark, fan_fd, FAN_MARK_FLUSH, 0u64, libc::AT_FDCWD, c"/".as_ptr()) };
+            self.muted.clear();
+        }
+    }
+
     fn len(&self) -> usize {
         self.dirs.len() + self.files.len() + self.alone.len()
     }
@@ -221,8 +252,21 @@ fn marks(fan_fd: &OwnedFd) -> usize {
 
 /// Opens what a file handle stands for, only to look at it. The error is `ESTALE` when it is deleted.
 fn open_handle(disk: &OwnedFd, handle: *const u8) -> std::io::Result<OwnedFd> {
-    let fd = unsafe { libc::syscall(libc::SYS_open_by_handle_at, disk.as_raw_fd(), handle, libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) } as libc::c_int;
-    if fd < 0 { Err(std::io::Error::last_os_error()) } else { Ok(unsafe { OwnedFd::from_raw_fd(fd) }) }
+    let mut tries = 0;
+    loop {
+        let fd = unsafe { libc::syscall(libc::SYS_open_by_handle_at, disk.as_raw_fd(), handle, libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) } as libc::c_int;
+        if fd >= 0 {
+            return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+        let e = std::io::Error::last_os_error();
+        // ext4 also says "no memory" while the number of a deleted file is being given to a new one. A moment later it
+        // says that the old file is gone.
+        if e.raw_os_error() != Some(libc::ENOMEM) || tries == 50 {
+            return Err(e);
+        }
+        tries += 1;
+        std::thread::sleep(Duration::from_micros(20 * tries));
+    }
 }
 
 fn stat_fd(fd: &OwnedFd) -> std::io::Result<libc::stat> {
@@ -271,8 +315,8 @@ fn write_state(path: &Path, session_id: u64, disks: &[u64], c: &Changes) -> std:
 pub struct DirtySet {
     session: u64,
     disks: Vec<u64>,
-    dirs: HashMap<(u64, u64), u64>,
-    files: HashMap<(u64, u64), u64>,
+    dirs: IdMap<u64>,
+    files: IdMap<u64>,
     /// The number of the save this list comes from. The next scan only needs what came after it.
     pub stamp: u64,
     /// Changes up to this save were seen by an earlier scan.
@@ -323,6 +367,16 @@ impl DirtySet {
     #[inline]
     pub fn is_dirty(&self, dev: u64, ino: u64) -> bool {
         self.dirs.get(&(dev, ino)).is_some_and(|&g| g > self.since)
+    }
+
+    /// The folders for which `is_dirty` holds.
+    pub fn dirty_dirs(&self) -> impl Iterator<Item = (u64, u64)> {
+        self.dirs.iter().filter(|&(_, &g)| g > self.since).map(|(&id, _)| id)
+    }
+
+    /// The files for which `file_changed` holds.
+    pub fn changed_files(&self) -> impl Iterator<Item = (u64, u64)> {
+        self.files.iter().filter(|&(_, &g)| g & !ALONE > self.since).map(|(&id, _)| id)
     }
 
     /// A file that changed under another name, or got another name.
@@ -387,6 +441,8 @@ fn drain_events(
     lost: &mut bool,
 ) -> usize {
     let mut events = 0;
+    // Events come in runs from the same folder, and to look it up costs more than all the rest.
+    let mut last: Option<(Vec<u8>, OwnedFd, (u64, u64))> = None;
     loop {
         let n = unsafe { libc::read(fan_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
         if n <= 0 {
@@ -407,41 +463,59 @@ fn drain_events(
             }
             events += 1;
             let mut info_off = off + meta.metadata_len as usize;
-            let (mut folder, mut file) = (None, None);
+            let (mut name, mut file) = (None, None);
             while info_off + std::mem::size_of::<FanotifyEventInfoHeader>() <= off + elen {
                 let hdr = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(info_off) as *const FanotifyEventInfoHeader) };
                 let ilen = hdr.len as usize;
                 if ilen < std::mem::size_of::<FanotifyEventInfoHeader>() || info_off + ilen > off + elen {
                     break;
                 }
-                if matches!(hdr.info_type, FAN_EVENT_INFO_TYPE_DFID | FAN_EVENT_INFO_TYPE_DFID_NAME | FAN_EVENT_INFO_TYPE_FID)
+                // What was only deleted is gone. If it has other names, the kernel reports a change of the file as well.
+                let gone = hdr.info_type == FAN_EVENT_INFO_TYPE_FID && meta.mask & !FAN_ONDIR == FAN_DELETE;
+                if !gone
+                    && matches!(hdr.info_type, FAN_EVENT_INFO_TYPE_DFID | FAN_EVENT_INFO_TYPE_DFID_NAME | FAN_EVENT_INFO_TYPE_FID)
                     && ilen > std::mem::size_of::<FanotifyEventInfoFid>() + 8
                 {
                     let fid = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(info_off) as *const FanotifyEventInfoFid) };
                     let handle = &buf[info_off + std::mem::size_of::<FanotifyEventInfoFid>()..info_off + ilen];
-                    if let Some(disk) = disks.get(fid.fsid) {
+                    let len = 8 + u32::from_ne_bytes(handle[..4].try_into().unwrap()) as usize;
+                    // The disk and the handle, without the name.
+                    let key = &buf[info_off + 4..(info_off + 12 + len).min(info_off + ilen)];
+                    if let Some((k, _, id)) = &last && k == key {
+                        name = name_after(handle);
+                        *pending_flush |= changes.dirs.insert(*id, changes.stamp) != Some(changes.stamp);
+                    } else if let Some(disk) = disks.get(fid.fsid) {
                         match open_handle(disk, handle.as_ptr()).and_then(|fd| Ok((stat_fd(&fd)?, fd))) {
                             // The folder around a changed file is reported too. The file itself matters when it has
                             // more names: a change through one of them leaves the other folders as they were.
                             Ok((st, fd)) => {
-                                let (id, kind) = ((st.st_dev, st.st_ino), st.st_mode & libc::S_IFMT);
-                                let list = match kind {
-                                    libc::S_IFDIR => Some(&mut changes.dirs),
-                                    libc::S_IFREG => Some(&mut changes.files),
-                                    _ => None,
-                                };
-                                if kind == libc::S_IFDIR {
-                                    folder = name_after(handle).map(|n| (fd, n));
-                                } else if kind == libc::S_IFREG {
-                                    file = Some((id, fid.fsid, handle));
-                                }
-                                if let Some(list) = list {
-                                    *pending_flush |= list.insert(id, changes.stamp) != Some(changes.stamp);
+                                let id = (st.st_dev, st.st_ino);
+                                match st.st_mode & libc::S_IFMT {
+                                    libc::S_IFDIR => {
+                                        *pending_flush |= changes.dirs.insert(id, changes.stamp) != Some(changes.stamp);
+                                        if hdr.info_type != FAN_EVENT_INFO_TYPE_FID {
+                                            name = name_after(handle);
+                                            last = Some((key.to_vec(), fd, id));
+                                        }
+                                    }
+                                    libc::S_IFREG => {
+                                        let before = changes.files.insert(id, changes.stamp);
+                                        *pending_flush |= before != Some(changes.stamp);
+                                        // Written to and still open, or written to again.
+                                        if meta.mask & FAN_MODIFY != 0 && (meta.mask & FAN_CLOSE_WRITE == 0 || before.is_some()) {
+                                            changes.mute(fan_fd, id, &fd);
+                                        }
+                                        file = Some((id, fid.fsid, handle));
+                                    }
+                                    _ => {}
                                 }
                             }
                             // It is deleted already, and the folder around it is reported.
                             Err(e) if e.raw_os_error() == Some(libc::ESTALE) => {}
-                            Err(_) => *lost = true,
+                            Err(e) => {
+                                eprintln!("diskbroom: a change could not be looked up, the next scan compares dates: {e}");
+                                *lost = true;
+                            }
                         }
                     } else {
                         *lost = true;
@@ -452,7 +526,7 @@ fn drain_events(
             // The old name of a moved or deleted file is gone, as it should be.
             if meta.mask & !(FAN_MOVED_FROM | FAN_DELETE) != 0
                 && let Some((id, fsid, handle)) = file
-                && !folder.is_some_and(|(fd, name)| holds(&fd, name, id))
+                && !name.is_some_and(|name| last.as_ref().is_some_and(|(_, folder, _)| holds(folder, name, id)))
             {
                 changes.alone.insert(id, (fsid, handle.to_vec()));
             }
@@ -581,10 +655,12 @@ fn run_loop(state: &Path, only: Option<&Path>) -> Result<(), String> {
         }
         if lost || changes.len() > MAX_DIRTY {
             session_id = random_session(every_write)?;
+            changes.unmute(fan_fd.as_raw_fd());
             changes = Changes::default();
             pending_flush = true;
         }
         if flush_req {
+            changes.unmute(fan_fd.as_raw_fd());
             pending_flush |= changes.forget_deleted(&mut disks);
         }
         disks.open.clear();
@@ -615,7 +691,7 @@ pub(crate) fn acquire_lock_for_test(state_path: &Path) -> std::fs::File {
 #[cfg(test)]
 pub(crate) fn write_state_for_test(state_path: &Path, session: u64, watched: &[u64], stamp: u64, dirs: &[(u64, u64, u64)], files: &[(u64, u64, u64)]) {
     let list = |l: &[(u64, u64, u64)]| l.iter().map(|&(d, i, g)| ((d, i), g)).collect();
-    let c = Changes { stamp, dirs: list(dirs), files: list(files), alone: HashMap::new() };
+    let c = Changes { stamp, dirs: list(dirs), files: list(files), ..Default::default() };
     write_state(state_path, session, watched, &c).expect("write test watch state");
 }
 

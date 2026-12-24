@@ -1,5 +1,52 @@
 # Changelog
 
+## 1.0.0
+
+Scans:
+
+- In incremental mode a quick scan takes unchanged folders with everything in them as one, and goes only where something changed. On a server with 2.2 million files it takes 0.21 s instead of 0.46 s.
+- All four threads of a scan stay busy until its end. A folder deep in the tree gets help too, and so does one folder with thousands of files.
+- A close look at many folders needs a third of the memory: 4.2 MB instead of 12.3 MB for 1,000 folders of 150 files.
+- Finding open files takes less time: `/proc` is read with fewer questions, and Docker, snap and APT are asked during the walk.
+- Fixed: a small file that a container writes through a memory mapping could keep its old size in a quick scan until the next day.
+- Fixed: a Btrfs subvolume inside an unchanged folder could be counted as part of the disk around it.
+- Only a real `package.json`, `Cargo.toml` and so on marks a project, not a symlink to one.
+- Suggestions of the same size are always in the same order.
+
+Cleanups:
+
+- Files and folders that changed or became a symlink since the scan are refused.
+- What is in use is read again after a cleanup command, such as `apt-get clean`, which can run for minutes.
+- A cleanup that was cut short appears in the history.
+- A damaged list of kept things stops a cleanup. Before, it counted as empty.
+
+Web page and server:
+
+- Sign out. The open folder is part of the address, so back and reload work. Keyboard focus and typed text survive updates of the page.
+- One server that does not answer no longer holds up the others, and stuck connections are closed.
+- Clearer messages for refused logins, lost connections and home folders mounted `noexec`.
+- A full disk or a damaged file is reported. Nothing looks saved that is not.
+
+Terminal screen:
+
+- A cleanup starts only after its question was on screen for a moment, so typed or pasted text cannot confirm it. Afterwards the screen says what was freed, what stayed and why.
+- The terminal is as it was after signals, a crash or a lost connection. `ctrl+z` and `fg` work.
+- Dialogs scroll, a form with a mistake keeps what was typed, and `R` takes a server off the list.
+- Chinese and emoji names line up. Control characters and marks that turn the writing direction show as `?`.
+- Moving through 2,000 rows takes 0.9 ms per key instead of 2.8 ms.
+
+Installer:
+
+- An update keeps the user the service runs as. It works with the curl of Ubuntu 20.04 and never runs half a download.
+
+Watcher:
+
+- It stops listening to a file that is written to all the time, until the next scan. A long log without a buffer is written 29% slower than without a watcher, before 135%.
+- Deleting many files costs half as much extra.
+- Fixed: on ext4, many files deleted and made at the same time could make it start over, and the next quick scan then compared folder dates only.
+
+Tests: the web service and the terminal screen are used like a person does on every change to the code (`tests/e2e.py`, `tests/tui.py`). The `fuzz` workflow runs 1,600 seeds of the random change test on tmpfs, ext4 and Btrfs.
+
 ## 0.8.0
 
 - A disk can be unmounted while the watcher runs. The watcher notices disks that come, go or are swapped, and the next scan compares folder dates again.

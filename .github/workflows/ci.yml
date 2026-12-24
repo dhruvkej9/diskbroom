@@ -30,6 +30,11 @@ jobs:
       # The watcher needs root. A test that did not run counts as failed.
       - run: sudo tests/watcher.sh ./diskbroom-linux-${{ matrix.arch }} | tee watcher.txt && [ "$(tail -1 watcher.txt)" = "all passed" ]
         timeout-minutes: 5
+      - name: the web page's server, a cleanup and the terminal screen, used as a person does
+        run: |
+          sudo python3 tests/e2e.py ./diskbroom-linux-${{ matrix.arch }}
+          sudo python3 tests/tui.py ./diskbroom-linux-${{ matrix.arch }}
+        timeout-minutes: 10
       - name: random changes under a real watcher
         run: |
           sudo mkdir /mnt/fuzz && sudo mount -t tmpfs tmpfs /mnt/fuzz

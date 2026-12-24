@@ -1,17 +1,20 @@
 //! Everything read from the running system: disks, open files, package tools, git.
 
+use crate::ids::IdSet;
 use crate::rules::Rule;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::io::Read;
 use std::ops::Bound;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const JOURNAL_KEEP: u64 = 200 << 20;
 const DISK_FS: &[&str] = &["ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "vfat", "exfat", "ntfs3", "overlay", "wslfs", "lxfs"];
@@ -155,9 +158,37 @@ fn plain(p: impl AsRef<Path>) -> OsString {
     p.as_ref().components().collect::<PathBuf>().into()
 }
 
-fn read_into(path: &Path, buf: &mut String) -> bool {
-    buf.clear();
-    std::fs::File::open(path).and_then(|mut f| f.read_to_string(buf)).is_ok()
+/// An open folder of `/proc`. To ask for its entries one by one is much cheaper than with whole paths.
+struct Dir(OwnedFd);
+
+impl Dir {
+    fn open(&self, name: &CStr, flags: libc::c_int) -> Option<OwnedFd> {
+        let fd = unsafe { libc::openat(self.0.as_raw_fd(), name.as_ptr(), flags | libc::O_CLOEXEC) };
+        (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn dir(&self, name: &CStr) -> Option<Dir> {
+        self.open(name, libc::O_RDONLY | libc::O_DIRECTORY).map(Dir)
+    }
+
+    fn read(&self, name: &CStr, buf: &mut String) -> bool {
+        buf.clear();
+        self.open(name, libc::O_RDONLY).is_some_and(|f| std::fs::File::from(f).read_to_string(buf).is_ok())
+    }
+
+    fn link<'b>(&self, name: &CStr, buf: &'b mut [u8]) -> Option<&'b Path> {
+        let n = unsafe { libc::readlinkat(self.0.as_raw_fd(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        // A path that fills the buffer may be cut.
+        let n = usize::try_from(n).ok().filter(|&n| n < buf.len())?;
+        Some(Path::new(OsStr::from_bytes(&buf[..n])))
+    }
+
+    /// `flags`: 0 for the target of a link, AT_SYMLINK_NOFOLLOW for the link.
+    fn stat(&self, name: &CStr, flags: libc::c_int) -> Option<libc::stat> {
+        let mut st = std::mem::MaybeUninit::uninit();
+        let r = unsafe { libc::fstatat(self.0.as_raw_fd(), name.as_ptr(), st.as_mut_ptr(), flags) };
+        (r == 0).then(|| unsafe { st.assume_init() })
+    }
 }
 
 /// Paths that running programs hold, plus deleted files that still take space.
@@ -172,8 +203,8 @@ pub struct OpenFiles {
     ghost_ids: Vec<(u64, u64)>,
     /// Files open for writing or mapped for shared writing, by disk and number, and the folders they lie in.
     /// A path is as the program sees it, which can differ inside a container. The number is the same everywhere.
-    pub writing: HashSet<(u64, u64)>,
-    pub writing_dirs: HashSet<OsString>,
+    pub writing: IdSet,
+    pub writing_dirs: IdSet,
 }
 
 impl OpenFiles {
@@ -183,7 +214,8 @@ impl OpenFiles {
         id
     }
 
-    pub fn load() -> Self {
+    /// `writing` also asks which files are open for writing. Only incremental scans need that.
+    pub fn load(writing: bool) -> Self {
         let mut o = OpenFiles::default();
         let me = std::process::id().to_string();
         let swap_id = o.intern("swap".into());
@@ -194,7 +226,20 @@ impl OpenFiles {
                 o.paths.insert(p.into(), swap_id);
             }
         }
-        for (home, text) in planned() {
+        let pids = std::fs::read_dir("/proc").into_iter().flatten().flatten().map(|p| p.file_name().to_string_lossy().into_owned());
+        let pids: Vec<String> = pids.filter(|p| p.bytes().all(|b| b.is_ascii_digit()) && *p != me).collect();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let next = &AtomicUsize::new(0);
+        let texts = std::thread::scope(|s| {
+            let texts = s.spawn(planned);
+            // Kernel threads come first and cost nothing, so equal parts would leave most of the work to one thread.
+            let parts: Vec<_> = (0..threads).map(|_| s.spawn(|| Self::of(std::iter::from_fn(|| pids.get(next.fetch_add(1, Relaxed))), writing))).collect();
+            for p in parts {
+                o.merge(p.join().unwrap_or_default());
+            }
+            texts.join().unwrap_or_default()
+        });
+        for (home, text) in texts {
             for t in text.replace("%h", &home).split(|c: char| c.is_whitespace() || "\"'=;,:|&<>()`".contains(c)) {
                 let t = t.trim_end_matches('/');
                 if t.starts_with('/') && t.matches('/').count() >= 2 {
@@ -202,15 +247,6 @@ impl OpenFiles {
                 }
             }
         }
-        let pids = std::fs::read_dir("/proc").into_iter().flatten().flatten().map(|p| p.file_name().to_string_lossy().into_owned());
-        let pids: Vec<String> = pids.filter(|p| p.bytes().all(|b| b.is_ascii_digit()) && *p != me).collect();
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-        std::thread::scope(|s| {
-            let parts: Vec<_> = pids.chunks(pids.len().div_ceil(threads).max(1)).map(|c| s.spawn(|| Self::of(c))).collect();
-            for p in parts {
-                o.merge(p.join().unwrap_or_default());
-            }
-        });
         o
     }
 
@@ -231,39 +267,50 @@ impl OpenFiles {
     }
 
     /// What these processes hold.
-    fn of(pids: &[String]) -> Self {
+    fn of<'p>(pids: impl Iterator<Item = &'p String>, writing: bool) -> Self {
         let mut o = OpenFiles::default();
         let mut buf = String::with_capacity(16 << 10);
+        let mut path = vec![0; 8 << 10];
         for pid in pids {
-            let dir = Path::new("/proc").join(pid);
-            let name = if read_into(&dir.join("comm"), &mut buf) { buf.trim().to_string() } else { String::new() };
+            let Ok(dir) = std::fs::File::open(Path::new("/proc").join(pid)).map(|f| Dir(f.into())) else { continue };
+            let name = if dir.read(c"comm", &mut buf) { buf.trim().to_string() } else { String::new() };
             let name_id = o.intern(name.clone());
 
-            for l in ["cwd", "exe"] {
-                if let Ok(t) = std::fs::read_link(dir.join(l)) {
+            let mut program = false;
+            for l in [c"cwd", c"exe"] {
+                if let Some(t) = dir.link(l, &mut path) {
                     o.paths.entry(t.into()).or_insert(name_id);
+                    program = l == c"exe";
                 }
             }
             // A script is closed once it is loaded, so its path is taken from the command line.
-            if read_into(&dir.join("cmdline"), &mut buf) {
+            let has_line = dir.read(c"cmdline", &mut buf);
+            // The kernel's own threads have neither program nor command line, and hold no files.
+            if !program && buf.is_empty() {
+                continue;
+            }
+            if has_line {
                 for a in buf.split('\0').filter(|a| a.starts_with('/') && a.len() < 400 && !a.contains([' ', '\n'])) {
                     o.paths.entry(plain(a)).or_insert(name_id);
                 }
             }
             // Loaded libraries show up here, not among the open files.
-            if read_into(&dir.join("maps"), &mut buf) {
+            if dir.read(c"maps", &mut buf) {
                 let mut last = "";
                 for line in buf.lines() {
                     let Some(i) = line.find('/') else { continue };
                     let (head, path) = line.split_at(i);
                     // address, permissions, offset, device as major:minor in hex, file number
                     let mut f = head.split_ascii_whitespace().skip(1);
-                    if f.next().is_some_and(|p| p.contains('w') && p.ends_with('s'))
+                    if writing
+                        && f.next().is_some_and(|p| p.contains('w') && p.ends_with('s'))
                         && let (Some((ma, mi)), Some(Ok(ino))) = (f.nth(1).and_then(|d| d.split_once(':')), f.next().map(str::parse::<u64>))
                         && let (Ok(ma), Ok(mi)) = (u32::from_str_radix(ma, 16), u32::from_str_radix(mi, 16))
                     {
                         o.writing.insert((libc::makedev(ma, mi), ino));
-                        o.writing_dirs.extend(Path::new(path).parent().map(Into::into));
+                        if path != last {
+                            o.writing_dirs.extend(folder_of(pid, Path::new(path)));
+                        }
                     }
                     // A library has several lines in a row.
                     if path != last && !o.paths.contains_key(OsStr::new(path)) {
@@ -272,28 +319,31 @@ impl OpenFiles {
                     last = path;
                 }
             }
-            for f in std::fs::read_dir(dir.join("fd")).into_iter().flatten().flatten() {
-                let Ok(t) = std::fs::read_link(f.path()) else { continue };
+            let Some(fds) = dir.dir(c"fd") else { continue };
+            for f in std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten() {
+                let Ok(fd) = CString::new(f.file_name().into_encoded_bytes()) else { continue };
+                let Some(t) = fds.link(&fd, &mut path) else { continue };
                 let text = t.to_string_lossy();
                 if !text.starts_with('/') {
                     continue;
                 }
                 if let Some(gone) = text.strip_suffix(" (deleted)") {
-                    let Ok(m) = std::fs::metadata(f.path()) else { continue };
-                    let size = m.blocks() * 512;
+                    let Some(m) = fds.stat(&fd, 0) else { continue };
+                    let size = m.st_blocks as u64 * 512;
                     let memory = ["/memfd:", "/dev/shm/", "/dev/zero", "/SYSV"].iter().any(|x| gone.starts_with(x));
-                    if m.is_file() && m.nlink() == 0 && !memory && size >= 10 << 20 && !o.ghost_ids.contains(&(m.dev(), m.ino())) {
-                        o.ghost_ids.push((m.dev(), m.ino()));
+                    if m.st_mode & libc::S_IFMT == libc::S_IFREG && m.st_nlink == 0 && !memory && size >= 10 << 20 && !o.ghost_ids.contains(&(m.st_dev, m.st_ino)) {
+                        o.ghost_ids.push((m.st_dev, m.st_ino));
                         o.ghosts.push(json!({"path": gone, "size": size, "pid": pid, "process": name}));
                     }
                 } else {
                     // The link itself carries the open mode: write permission means open for writing.
-                    if std::fs::symlink_metadata(f.path()).is_ok_and(|l| l.mode() & 0o200 != 0)
-                        && let Ok(m) = std::fs::metadata(f.path())
-                        && m.is_file()
+                    if writing
+                        && fds.stat(&fd, libc::AT_SYMLINK_NOFOLLOW).is_some_and(|l| l.st_mode & 0o200 != 0)
+                        && let Some(m) = fds.stat(&fd, 0)
+                        && m.st_mode & libc::S_IFMT == libc::S_IFREG
                     {
-                        o.writing.insert((m.dev(), m.ino()));
-                        o.writing_dirs.extend(t.parent().map(Into::into));
+                        o.writing.insert((m.st_dev, m.st_ino));
+                        o.writing_dirs.extend(folder_of(pid, t));
                     }
                     o.paths.entry(t.into()).or_insert(name_id);
                 }
@@ -321,6 +371,13 @@ impl OpenFiles {
         let scope = if rule.beside.is_empty() { path } else { path.parent()? };
         self.user_of(scope).map(|n| format!("in use by {n}"))
     }
+}
+
+/// Disk and number of the folder that holds `path`, looked up the way process `pid` sees it.
+fn folder_of(pid: &str, path: &Path) -> Option<(u64, u64)> {
+    let inside = path.parent()?.strip_prefix("/").ok()?;
+    let m = std::fs::metadata(Path::new("/proc").join(pid).join("root").join(inside)).ok()?;
+    Some((m.dev(), m.ino()))
 }
 
 /// Upper folders of overlay mounts, where containers write.
