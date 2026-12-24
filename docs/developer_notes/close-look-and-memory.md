@@ -61,7 +61,7 @@ flowchart TD
 | Out of memory | a failed chunk returns null and Rust's normal out-of-memory handling takes over |
 | Memory given back | small blocks never go back to the kernel. That is the reason only short scan processes may turn it on |
 
-Checks: `blocks_survive_the_switch_other_threads_and_ended_threads` runs 20,000 random allocations, frees, reallocs and zeroed allocations before and after the switch on 4 threads for 6 rounds, with blocks freed and resized by other threads than the ones that made them. It checks contents, alignment, that no two live blocks overlap, and that ended threads hand their memory on. The same test passed under Miri with 4 random schedules (`-Zmiri-many-seeds=0..4`, permissive provenance).
+Checks: `blocks_survive_the_switch_other_threads_and_ended_threads` runs 20,000 random allocations, frees, reallocs and zeroed allocations before and after the switch on 4 threads for 6 rounds, with blocks freed and resized by other threads than the ones that made them. It checks contents, alignment, that no two live blocks overlap, and that ended threads hand their memory on. The same test passed under Miri with 4 random schedules (`-Zmiri-many-seeds=0..4`, permissive provenance). The leak check is off there, because the pool never gives small blocks back by design.
 
 ## Measurements
 
