@@ -1,14 +1,17 @@
 //! Walks a disk once and collects everything the UI shows. Low memory: files are never kept, only totals.
+//! Uses raw Linux openat/getdents64/fstatat syscalls, mmap folder cache, and optional fanotify dirty tracking.
 
-use crate::cache::{self, Folder};
+use crate::cache::{self, Folder, Sub};
 use crate::rules::{How, Matcher, RULES, Rule};
-use crate::system;
+use crate::system::{self, Disk};
+use crate::watch;
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
-use std::collections::{BinaryHeap, HashSet};
 use std::cmp::Reverse;
-use std::ffi::{OsStr, OsString};
+use std::collections::{BinaryHeap, HashSet};
+use std::ffi::{CString, OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirEntryExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -25,7 +28,81 @@ const MAX_ITEMS: usize = 300;
 const MAX_LOOSE: usize = 2000;
 /// A folder with this many files is shown however small it is.
 const CROWD: u64 = 3000;
+/// Buffer size for getdents64 per worker thread.
+const DENT_BUF: usize = 64 << 10;
 pub const KINDS: [&str; 9] = ["Video & audio", "Images", "Archives", "Databases", "Logs", "Code & text", "Programs & libraries", "AI models", "Other"];
+
+#[derive(Clone, Copy)]
+struct Stat {
+    dev: u64,
+    ino: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    atime: i64,
+    blocks: u64,
+    nlink: u64,
+    mode: u32,
+}
+
+impl Stat {
+    #[inline]
+    fn from_libc(st: &libc::stat) -> Self {
+        Self {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+            mtime: st.st_mtime as i64,
+            mtime_nsec: st.st_mtime_nsec as i64,
+            ctime: st.st_ctime as i64,
+            ctime_nsec: st.st_ctime_nsec as i64,
+            atime: st.st_atime as i64,
+            blocks: st.st_blocks.max(0) as u64,
+            nlink: st.st_nlink as u64,
+            mode: st.st_mode as u32,
+        }
+    }
+
+    #[inline]
+    fn is_dir(&self) -> bool {
+        (self.mode & libc::S_IFMT as u32) == libc::S_IFDIR as u32
+    }
+
+    #[inline]
+    fn is_file(&self) -> bool {
+        (self.mode & libc::S_IFMT as u32) == libc::S_IFREG as u32
+    }
+
+    #[inline]
+    fn touched(&self) -> i64 {
+        self.mtime.max(self.ctime)
+    }
+
+    #[inline]
+    fn own_bytes(&self) -> u64 {
+        self.blocks * 512
+    }
+}
+
+#[inline]
+fn lstat_cstr(cpath: &CString) -> Option<Stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::lstat(cpath.as_ptr(), &mut st) };
+    (r == 0).then(|| Stat::from_libc(&st))
+}
+
+#[inline]
+fn lstat_path(path: &Path) -> Option<Stat> {
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    lstat_cstr(&cpath)
+}
+
+#[inline]
+fn fstatat_raw(dirfd: libc::c_int, name_ptr: *const libc::c_char) -> Option<Stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::fstatat(dirfd, name_ptr, &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    (r == 0).then(|| Stat::from_libc(&st))
+}
 
 #[derive(Clone, Copy, Default)]
 struct Sum {
@@ -42,6 +119,7 @@ struct Sum {
 }
 
 impl Sum {
+    #[inline]
     fn add(&mut self, o: &Sum) {
         self.bytes += o.bytes;
         self.files += o.files;
@@ -55,6 +133,7 @@ impl Sum {
     }
 
     /// A program opens some of its files. A backup or a search opens all of them, which says nothing about use.
+    #[inline]
     fn swept(&self) -> bool {
         self.idle >= 20 && self.read * 10 >= self.idle * 9
     }
@@ -68,27 +147,156 @@ struct Node {
 }
 
 impl Node {
-    fn json(&self) -> Value {
-        // Age step that holds the middle byte. One fresh file must not make an old folder look new.
+    fn sort_kids(&mut self) {
+        self.kids.sort_unstable_by_key(|k| Reverse(k.sum.bytes));
+        for k in &mut self.kids {
+            if k.dir {
+                k.sort_kids();
+            }
+        }
+    }
+}
+
+impl Serialize for Node {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let age = self.sum.older.iter().filter(|o| **o * 2 > self.sum.bytes).count();
-        let mut v = json!({"n": &*self.name, "s": self.sum.bytes, "m": self.sum.newest, "a": age});
-        if !self.sum.swept() {
-            v["u"] = json!(self.sum.used);
+        let has_u = !self.sum.swept();
+        let len = 4 + usize::from(has_u) + if self.dir { 2 } else { 0 };
+        let mut map = serializer.serialize_map(Some(len))?;
+        map.serialize_entry("n", &*self.name)?;
+        map.serialize_entry("s", &self.sum.bytes)?;
+        map.serialize_entry("m", &self.sum.newest)?;
+        map.serialize_entry("a", &age)?;
+        if has_u {
+            map.serialize_entry("u", &self.sum.used)?;
         }
         if self.dir {
-            v["f"] = json!(self.sum.files);
-            let mut kids: Vec<&Node> = self.kids.iter().collect();
-            kids.sort_by_key(|k| Reverse(k.sum.bytes));
-            v["c"] = kids.iter().map(|k| k.json()).collect();
+            map.serialize_entry("f", &self.sum.files)?;
+            map.serialize_entry("c", &self.kids)?;
         }
-        v
+        map.end()
     }
+}
+
+#[derive(Serialize)]
+struct AgesOut {
+    total: u64,
+    older: [u64; 4],
+}
+
+#[derive(Serialize)]
+struct KindOut {
+    name: &'static str,
+    size: u64,
+}
+
+#[derive(Serialize)]
+struct TopOut {
+    path: String,
+    size: u64,
+    last: i64,
+}
+
+#[derive(Serialize)]
+pub struct ProgressOut<'a> {
+    t: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phase: Option<&'a str>,
+    files: u64,
+    bytes: u64,
+    used: u64,
+}
+
+#[derive(Serialize)]
+pub struct ResultOut {
+    t: &'static str,
+    host: String,
+    os: String,
+    wsl: bool,
+    root: bool,
+    time: i64,
+    quick: bool,
+    tracks_use: bool,
+    ms: u64,
+    files: u64,
+    unreadable: u64,
+    disks: Vec<Disk>,
+    ages: AgesOut,
+    kinds: Vec<KindOut>,
+    groups: Vec<Value>,
+    top: Vec<TopOut>,
+    ghosts: Vec<Value>,
+    trees: Vec<Node>,
+}
+
+#[derive(Serialize)]
+pub struct FolderOut {
+    t: &'static str,
+    path: String,
+    time: i64,
+    ms: u64,
+    unreadable: u64,
+    ages: AgesOut,
+    kinds: Vec<KindOut>,
+    top: Vec<TopOut>,
+    node: Node,
+}
+
+/// Output messages emitted during scans; serialized directly without building an intermediate JSON DOM.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum Out<'a> {
+    Progress(ProgressOut<'a>),
+    Result(ResultOut),
+    Folder(FolderOut),
 }
 
 struct Hit {
     rule: &'static Rule,
     path: PathBuf,
     sum: Sum,
+}
+
+struct SubEntry {
+    name: OsString,
+    ino: u64,
+    own: u64,
+    meta: Option<Stat>,
+}
+
+struct Worker {
+    dent_buf: Vec<u8>,
+    entries: Vec<(u64, usize, usize)>,
+    hits: Vec<Hit>,
+    top: BinaryHeap<Reverse<(u64, i64, PathBuf)>>,
+}
+
+impl Worker {
+    fn new() -> Self {
+        Self {
+            dent_buf: vec![0u8; DENT_BUF],
+            entries: Vec::with_capacity(512),
+            hits: Vec::new(),
+            top: BinaryHeap::new(),
+        }
+    }
+
+    #[inline]
+    fn record_top(&mut self, size: u64, used: i64, path: PathBuf) {
+        if self.top.len() < TOP_FILES || self.top.peek().is_some_and(|x| x.0.0 < size) {
+            self.top.push(Reverse((size, used, path)));
+            if self.top.len() > TOP_FILES {
+                self.top.pop();
+            }
+        }
+    }
+
+    fn merge(&mut self, other: Worker) {
+        self.hits.extend(other.hits);
+        for Reverse((s, u, p)) in other.top {
+            self.record_top(s, u, p);
+        }
+    }
 }
 
 struct Ctx<'a> {
@@ -102,42 +310,54 @@ struct Ctx<'a> {
     bytes: AtomicU64,
     errors: AtomicU64,
     links: Mutex<HashSet<(u64, u64)>>,
-    hits: Mutex<Vec<Hit>>,
-    top: Mutex<BinaryHeap<Reverse<(u64, i64, PathBuf)>>>,
     kinds: [AtomicU64; 9],
     /// How many levels list everything in them, for the close look at one folder. 0 in a normal scan.
     detail: u32,
     old: Option<cache::Old>,
+    dirty: Option<watch::DirtySet>,
     new: Mutex<Option<cache::New>>,
 }
 
+#[inline]
 fn nanos(s: i64, n: i64) -> u64 {
     (s as u64).wrapping_mul(1_000_000_000).wrapping_add(n as u64)
 }
 
-/// Unpacked archives keep old mtimes, so the change time counts as well.
-fn touched(m: &std::fs::Metadata) -> i64 {
-    m.mtime().max(m.ctime())
-}
-
-fn kind(name: &str) -> usize {
-    let ext = name.rsplit_once('.').map_or("", |x| x.1);
-    match ext.to_ascii_lowercase().as_str() {
-        "mp4" | "mkv" | "webm" | "mov" | "avi" | "mp3" | "flac" | "wav" | "m4a" | "ogg" | "opus" => 0,
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "heic" | "tiff" | "psd" | "svg" | "ico" => 1,
-        "zip" | "gz" | "tgz" | "xz" | "zst" | "bz2" | "7z" | "rar" | "tar" | "iso" | "deb" | "rpm" | "snap" | "apk" | "whl" | "jar" | "img" | "qcow2" => 2,
-        "db" | "sqlite" | "sqlite3" | "sql" | "dump" | "wal" | "mdb" | "ldb" | "sst" | "parquet" => 3,
-        "log" | "jsonl" | "journal" | "out" | "trace" => 4,
-        "js" | "ts" | "tsx" | "jsx" | "mjs" | "cjs" | "map" | "py" | "rs" | "go" | "c" | "h" | "cc" | "cpp" | "hpp" | "java" | "rb" | "php"
-        | "html" | "css" | "json" | "md" | "txt" | "xml" | "yml" | "yaml" | "toml" | "csv" | "pdf" | "pack" | "idx" => 5,
-        "so" | "a" | "o" | "exe" | "dll" | "pyc" | "rlib" | "rmeta" | "wasm" | "node" | "class" | "ko" | "bin" => 6,
-        "gguf" | "safetensors" | "pt" | "pth" | "onnx" | "ckpt" | "ggml" | "tflite" => 7,
-        _ if name.contains(".so.") => 6,
-        _ => 8,
+/// Zero-allocation file kind classifier from raw filename bytes.
+#[inline]
+fn kind(name: &[u8]) -> usize {
+    if let Some(dot) = name.iter().rposition(|&b| b == b'.') {
+        let ext = &name[dot + 1..];
+        if !ext.is_empty() && ext.len() <= 16 {
+            let mut low = [0u8; 16];
+            for (d, &s) in low.iter_mut().zip(ext.iter()) {
+                *d = s.to_ascii_lowercase();
+            }
+            let k = match &low[..ext.len()] {
+                b"mp4" | b"mkv" | b"webm" | b"mov" | b"avi" | b"mp3" | b"flac" | b"wav" | b"m4a" | b"ogg" | b"opus" => 0,
+                b"png" | b"jpg" | b"jpeg" | b"gif" | b"webp" | b"avif" | b"heic" | b"tiff" | b"psd" | b"svg" | b"ico" => 1,
+                b"zip" | b"gz" | b"tgz" | b"xz" | b"zst" | b"bz2" | b"7z" | b"rar" | b"tar" | b"iso" | b"deb" | b"rpm"
+                | b"snap" | b"apk" | b"whl" | b"jar" | b"img" | b"qcow2" => 2,
+                b"db" | b"sqlite" | b"sqlite3" | b"sql" | b"dump" | b"wal" | b"mdb" | b"ldb" | b"sst" | b"parquet" => 3,
+                b"log" | b"jsonl" | b"journal" | b"out" | b"trace" => 4,
+                b"js" | b"ts" | b"tsx" | b"jsx" | b"mjs" | b"cjs" | b"map" | b"py" | b"rs" | b"go" | b"c" | b"h"
+                | b"cc" | b"cpp" | b"hpp" | b"java" | b"rb" | b"php" | b"html" | b"css" | b"json" | b"md" | b"txt"
+                | b"xml" | b"yml" | b"yaml" | b"toml" | b"csv" | b"pdf" | b"pack" | b"idx" => 5,
+                b"so" | b"a" | b"o" | b"exe" | b"dll" | b"pyc" | b"rlib" | b"rmeta" | b"wasm" | b"node" | b"class"
+                | b"ko" | b"bin" => 6,
+                b"gguf" | b"safetensors" | b"pt" | b"pth" | b"onnx" | b"ckpt" | b"ggml" | b"tflite" => 7,
+                _ => 8,
+            };
+            if k != 8 {
+                return k;
+            }
+        }
     }
+    if name.windows(4).any(|w| w == b".so.") { 6 } else { 8 }
 }
 
 impl Ctx<'_> {
+    #[inline]
     fn sum_of(&self, bytes: u64, files: u64, at: i64, used: i64) -> Sum {
         let age = self.now - at;
         let mut older = [0; 4];
@@ -153,15 +373,14 @@ impl Ctx<'_> {
     }
 
     /// Folders that hold only small files nobody touched lately can be skipped next time.
-    // shortcut: a small old file that grows in place is missed until the next full scan, which runs once a day.
-    fn remember(&self, m: &std::fs::Metadata, sum: &Sum, kinds: [u64; 9], subs: &[(OsString, u64, std::fs::Metadata)]) {
+    fn remember(&self, m: &Stat, sum: &Sum, kinds: [u64; 9], subs: &[SubEntry]) {
         let mut new = self.new.lock().unwrap();
         let Some(n) = new.as_mut() else { return };
         let f = Folder {
-            dev: m.dev(),
-            ino: m.ino(),
-            mtime: nanos(m.mtime(), m.mtime_nsec()),
-            ctime: nanos(m.ctime(), m.ctime_nsec()),
+            dev: m.dev,
+            ino: m.ino,
+            mtime: nanos(m.mtime, m.mtime_nsec),
+            ctime: nanos(m.ctime, m.ctime_nsec),
             files: sum.files,
             bytes: sum.bytes,
             older: sum.older,
@@ -170,109 +389,236 @@ impl Ctx<'_> {
             idle: sum.idle,
             read: sum.read,
             kinds,
-            subs: subs.iter().flat_map(|s| [s.0.as_bytes(), b"\0"].concat()).collect(),
+            subs: subs.iter().map(|s| Sub { ino: s.ino, own: s.own, name: s.name.as_bytes().to_vec() }).collect(),
         };
         if n.add(&f).is_err() {
             *new = None;
         }
     }
 
+    fn remember_raw(&self, dev: u64, ino: u64, raw: &[u8]) {
+        let mut new = self.new.lock().unwrap();
+        let Some(n) = new.as_mut() else { return };
+        if n.add_raw(dev, ino, raw).is_err() {
+            *new = None;
+        }
+    }
+
     /// Subfolders and totals of a folder that did not change since the last scan.
-    fn recall(&self, dir: &Path, m: &std::fs::Metadata, sum: &mut Sum, kinds: &mut [u64; 9]) -> Option<Vec<(OsString, u64, std::fs::Metadata)>> {
-        let f = self.old.as_ref()?.get(m.dev(), m.ino(), nanos(m.mtime(), m.mtime_nsec()), nanos(m.ctime(), m.ctime_nsec()))?;
-        *sum = Sum { bytes: f.bytes, files: f.files, older: f.older, newest: f.newest as i64, used: f.used as i64, idle: f.idle, read: f.read };
+    /// Returns `Some((subs, raw_bytes))` on cache hit.
+    fn recall<'o>(
+        &'o self,
+        dir: &Path,
+        dev: u64,
+        ino: u64,
+        meta: Option<&Stat>,
+        holds_mounts: bool,
+        sum: &mut Sum,
+        kinds: &mut [u64; 9],
+    ) -> Option<(Vec<SubEntry>, &'o [u8])> {
+        let old = self.old.as_ref()?;
+        let watch_clean = self.dirty.as_ref().is_some_and(|d| !d.is_dirty(dev, ino));
+        let (f, raw) = if watch_clean {
+            old.get_unchecked(dev, ino)?
+        } else {
+            let m = meta?;
+            old.get(m.dev, m.ino, nanos(m.mtime, m.mtime_nsec), nanos(m.ctime, m.ctime_nsec))?
+        };
+        *sum = Sum {
+            bytes: f.bytes,
+            files: f.files,
+            older: f.older,
+            newest: f.newest as i64,
+            used: f.used as i64,
+            idle: f.idle,
+            read: f.read,
+        };
         *kinds = f.kinds;
-        let holds_mounts = self.mount_parents.contains(dir);
-        let mut subs = Vec::new();
-        for name in f.subs.split(|b| *b == 0).filter(|n| !n.is_empty()) {
-            let path = dir.join(OsStr::from_bytes(name));
-            if holds_mounts && self.mounts.contains(&path) {
+        let mut subs = Vec::with_capacity(f.subs.len());
+        for s in f.subs {
+            if s.name.is_empty() {
                 continue;
             }
-            if let Ok(m) = std::fs::symlink_metadata(&path) && m.is_dir() {
-                subs.push((OsStr::from_bytes(name).into(), m.blocks() * 512, m));
+            let os_name = OsStr::from_bytes(&s.name);
+            if holds_mounts && self.mounts.contains(&dir.join(os_name)) {
+                continue;
+            }
+            if watch_clean {
+                // Zero-syscall path: child stat is deferred unless the child is dirty or uncached.
+                subs.push(SubEntry { name: os_name.into(), ino: s.ino, own: s.own, meta: None });
+            } else {
+                let path = dir.join(os_name);
+                if let Some(cm) = lstat_path(&path) && cm.is_dir() {
+                    subs.push(SubEntry { name: os_name.into(), ino: cm.ino, own: cm.own_bytes(), meta: Some(cm) });
+                }
             }
         }
-        Some(subs)
+        Some((subs, raw))
     }
 
     /// Totals of `dir`. Inside a `claimed` folder a rule already matched, so nested matches are skipped.
-    fn walk(&self, dir: &Path, meta: &std::fs::Metadata, claimed: bool, depth: u32) -> (Sum, Vec<Node>) {
+    fn walk(
+        &self,
+        dir: &Path,
+        dev: u64,
+        ino: u64,
+        mut meta: Option<Stat>,
+        claimed: bool,
+        depth: u32,
+        in_git: bool,
+        worker: &mut Worker,
+    ) -> (Sum, Vec<Node>) {
         let mut sum = Sum::default();
         let mut nodes = Vec::new();
         let mut kinds = [0u64; 9];
         let home = !claimed && depth < 4 && self.matcher.homes.iter().any(|h| Path::new(h) == dir);
         let listed = depth < self.detail || home;
-        let recalled = if listed { None } else { self.recall(dir, meta, &mut sum, &mut kinds) };
-        let known = recalled.is_some();
-        let mut subs = recalled.unwrap_or_default();
-        // A folder that changed a moment ago may change again with the same time stamp.
-        let mut quiet = known || touched(meta) < self.now - 2;
-        let mut rd = None;
-        if !known {
-            rd = std::fs::read_dir(dir).ok();
-            if rd.is_none() {
-                self.errors.fetch_add(1, Relaxed);
+        // A mount point is skipped before it is touched: a sleeping network or Windows drive would stall the scan.
+        let holds_mounts = self.mount_parents.contains(dir);
+
+        let watch_clean = !listed && self.dirty.as_ref().is_some_and(|d| !d.is_dirty(dev, ino));
+        if !watch_clean && meta.is_none() {
+            meta = lstat_path(dir);
+            if meta.is_none() {
                 return (sum, nodes);
             }
         }
-        // A mount point is skipped before it is touched: a sleeping network or Windows drive would stall the scan.
-        let holds_mounts = self.mount_parents.contains(dir);
-        let in_git = dir.components().any(|c| c.as_os_str() == ".git");
-        let mut rd = rd.into_iter().flatten().flatten().peekable();
-        while rd.peek().is_some() {
-            // Asked in the order the disk stores them, a cold disk answers much faster.
-            let mut batch: Vec<_> = rd.by_ref().take(1024).collect();
-            batch.sort_unstable_by_key(|e| e.ino());
-            for e in batch {
-                if holds_mounts && self.mounts.contains(&e.path()) {
-                    continue;
+
+        let recalled = if listed {
+            None
+        } else {
+            self.recall(dir, dev, ino, meta.as_ref(), holds_mounts, &mut sum, &mut kinds)
+        };
+
+        let mut subs = if let Some((recalled_subs, raw)) = recalled {
+            if !holds_mounts {
+                self.remember_raw(dev, ino, raw);
+            }
+            recalled_subs
+        } else {
+            let m = match meta {
+                Some(m) => m,
+                None => match lstat_path(dir) {
+                    Some(m) => m,
+                    None => return (sum, nodes),
+                },
+            };
+            // A folder that changed a moment ago may change again with the same time stamp.
+            let mut quiet = m.touched() < self.now - 2;
+            let mut found_subs = Vec::new();
+            let Ok(cdir) = CString::new(dir.as_os_str().as_bytes()) else {
+                self.errors.fetch_add(1, Relaxed);
+                return (sum, nodes);
+            };
+            let dirfd = unsafe {
+                libc::openat(libc::AT_FDCWD, cdir.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            };
+            if dirfd < 0 {
+                self.errors.fetch_add(1, Relaxed);
+                return (sum, nodes);
+            }
+
+            loop {
+                let nread = unsafe {
+                    libc::syscall(
+                        libc::SYS_getdents64,
+                        dirfd,
+                        worker.dent_buf.as_mut_ptr(),
+                        worker.dent_buf.len(),
+                    )
+                };
+                if nread <= 0 {
+                    break;
                 }
-                let Ok(m) = e.metadata() else { continue };
-                let name = e.file_name();
-                if m.is_dir() {
-                    subs.push((name, m.blocks() * 512, m));
-                    continue;
-                }
-                let mut size = m.blocks() * 512;
-                if m.nlink() > 1 && m.is_file() && !self.links.lock().unwrap().insert((m.dev(), m.ino())) {
-                    size = 0;
-                }
-                let at = touched(&m);
-                quiet &= size < MB && (m.nlink() == 1 || !m.is_file()) && at < self.now - QUIET;
-                let lossy = name.to_string_lossy();
-                // `git status` reads these files, also when this program runs it.
-                let used = if in_git || lossy.starts_with(".git") { at } else { m.atime() };
-                let mut one = self.sum_of(size, 1, at, used);
-                if in_git {
-                    (one.idle, one.read) = (0, 0);
-                }
-                sum.add(&one);
-                if home && size < MB && self.matcher.check(self.matcher.loose, &dir.join(&name)) {
-                    self.hits.lock().unwrap().push(Hit { rule: self.matcher.loose, path: dir.join(&name), sum: one });
-                }
-                kinds[kind(&lossy)] += size;
-                if size >= MB && m.is_file() {
-                    let path = dir.join(&name);
-                    if !claimed && let Some(rule) = self.matcher.find(&path).filter(|r| size >= r.min) {
-                        self.hits.lock().unwrap().push(Hit { rule, path: path.clone(), sum: one });
+                let nread = nread as usize;
+                worker.entries.clear();
+                let mut pos = 0usize;
+                while pos + 19 <= nread {
+                    let base = unsafe { worker.dent_buf.as_ptr().add(pos) };
+                    let d_ino = unsafe { std::ptr::read_unaligned(base as *const u64) };
+                    let d_reclen = unsafe { std::ptr::read_unaligned(base.add(16) as *const u16) } as usize;
+                    if d_reclen < 19 || pos + d_reclen > nread {
+                        break;
                     }
-                    let mut top = self.top.lock().unwrap();
-                    if top.len() < TOP_FILES || top.peek().is_some_and(|x| x.0.0 < size) {
-                        top.push(Reverse((size, one.used, path)));
-                        if top.len() > TOP_FILES {
-                            top.pop();
+                    let name_start = pos + 19;
+                    let max_end = pos + d_reclen;
+                    let name_len = worker.dent_buf[name_start..max_end]
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(max_end - name_start);
+                    let name = &worker.dent_buf[name_start..name_start + name_len];
+                    if name != b"." && name != b".." && !name.is_empty() {
+                        worker.entries.push((d_ino, name_start, name_len));
+                    }
+                    pos += d_reclen;
+                }
+
+                // Asked in the order the disk stores them, a cold disk answers much faster.
+                worker.entries.sort_unstable_by_key(|e| e.0);
+
+                for idx in 0..worker.entries.len() {
+                    let (_, name_start, name_len) = worker.entries[idx];
+                    let name_bytes = &worker.dent_buf[name_start..name_start + name_len];
+                    let os_name = OsStr::from_bytes(name_bytes);
+                    if holds_mounts && self.mounts.contains(&dir.join(os_name)) {
+                        continue;
+                    }
+                    // d_name in getdents64 is NUL-terminated right inside dent_buf.
+                    let cname_ptr = unsafe { worker.dent_buf.as_ptr().add(name_start) as *const libc::c_char };
+                    let Some(cm) = fstatat_raw(dirfd, cname_ptr) else { continue };
+                    if cm.is_dir() {
+                        found_subs.push(SubEntry {
+                            name: os_name.into(),
+                            ino: cm.ino,
+                            own: cm.own_bytes(),
+                            meta: Some(cm),
+                        });
+                        continue;
+                    }
+                    let is_file = cm.is_file();
+                    let mut size = cm.own_bytes();
+                    if cm.nlink > 1 && is_file && !self.links.lock().unwrap().insert((cm.dev, cm.ino)) {
+                        size = 0;
+                    }
+                    let at = cm.touched();
+                    quiet &= size < MB && (cm.nlink == 1 || !is_file) && at < self.now - QUIET;
+                    // `git status` reads these files, also when this program runs it.
+                    let used = if in_git || name_bytes.starts_with(b".git") { at } else { cm.atime };
+                    let mut one = self.sum_of(size, 1, at, used);
+                    if in_git {
+                        (one.idle, one.read) = (0, 0);
+                    }
+                    sum.add(&one);
+                    if home && size < MB {
+                        let path = dir.join(os_name);
+                        if self.matcher.check_known(self.matcher.loose, &path, Some(is_file)) {
+                            worker.hits.push(Hit { rule: self.matcher.loose, path, sum: one });
                         }
                     }
-                }
-                if size >= self.min_node && (depth < self.detail || self.detail == 0) {
-                    nodes.push(Node { name: lossy.into(), sum: one, dir: false, kids: vec![] });
+                    kinds[kind(name_bytes)] += size;
+                    if size >= self.min_node && (depth < self.detail || self.detail == 0) {
+                        nodes.push(Node { name: os_name.to_string_lossy().into(), sum: one, dir: false, kids: vec![] });
+                    }
+                    if size >= MB && is_file {
+                        let path = dir.join(os_name);
+                        if !claimed
+                            && let Some(rule) = self.matcher.find_known(&path, Some(true)).filter(|r| size >= r.min)
+                        {
+                            worker.hits.push(Hit { rule, path: path.clone(), sum: one });
+                        }
+                        worker.record_top(size, one.used, path);
+                    }
                 }
             }
-        }
-        if quiet && !holds_mounts {
-            self.remember(meta, &sum, kinds, &subs);
-        }
+            // Close dirfd before recursing so open FDs never grow with tree depth.
+            unsafe { libc::close(dirfd) };
+
+            if quiet && !holds_mounts {
+                self.remember(&m, &sum, kinds, &found_subs);
+            }
+            found_subs
+        };
+
         self.files.fetch_add(sum.files, Relaxed);
         self.bytes.fetch_add(sum.bytes, Relaxed);
         for (k, v) in self.kinds.iter().zip(kinds) {
@@ -284,57 +630,79 @@ impl Ctx<'_> {
         // Build output says nothing about when a project was last used, so its dates stay out.
         let mut outputs: Vec<Hit> = Vec::new();
         let next = AtomicUsize::new(0);
-        let work = || {
+        let run_subs = |w: &mut Worker| {
             let (mut s, mut n, mut out) = (Sum::default(), Vec::new(), Vec::new());
-            while let Some((name, own, meta)) = subs.get(next.fetch_add(1, Relaxed)) {
-                let path = dir.join(name);
-                let rule = if claimed { None } else { self.matcher.find(&path) };
+            while let Some(sub_ent) = subs.get(next.fetch_add(1, Relaxed)) {
+                let path = dir.join(&sub_ent.name);
+                let rule = if claimed { None } else { self.matcher.find_known(&path, Some(false)) };
+                let child_in_git = in_git || sub_ent.name.as_bytes() == b".git";
+                let child_dev = sub_ent.meta.map_or(dev, |m| m.dev);
                 // Worktrees do not claim: one that must stay can still hold a node_modules that may go.
-                let (mut sub, kids) = self.walk(&path, meta, claimed || rule.is_some_and(|r| !r.worktree), depth + 1);
-                sub.bytes += own;
+                let (mut sub, kids) = self.walk(
+                    &path,
+                    child_dev,
+                    sub_ent.ino,
+                    sub_ent.meta,
+                    claimed || rule.is_some_and(|r| !r.worktree),
+                    depth + 1,
+                    child_in_git,
+                    w,
+                );
+                sub.bytes += sub_ent.own;
                 if sub.swept() {
                     sub.used = sub.newest;
                 }
                 let output = rule.is_some_and(|r| !r.beside.is_empty());
                 s.add(&if output { Sum { newest: 0, used: 0, idle: 0, read: 0, ..sub } } else { sub });
                 if (sub.bytes >= self.min_node || sub.files >= CROWD) && (depth < self.detail || self.detail == 0) {
-                    n.push(Node { name: name.to_string_lossy().into(), sum: sub, dir: true, kids });
+                    n.push(Node { name: sub_ent.name.to_string_lossy().into(), sum: sub, dir: true, kids });
                 }
                 if let Some(rule) = rule.filter(|r| sub.bytes >= r.min) {
                     let hit = Hit { rule, path, sum: sub };
-                    if output { out.push(hit) } else { self.hits.lock().unwrap().push(hit) }
+                    if output { out.push(hit) } else { w.hits.push(hit) }
                 }
             }
             (s, n, out)
         };
+
         // A helper thread joins only near the top of the tree, where it stays busy for a while.
         let help = depth < 6
             && subs.len() > 1
             && self.spare.try_update(Relaxed, Relaxed, |n| (n > 0).then_some(n - 1)).is_ok();
-        let mut parts = Vec::with_capacity(2);
         if help {
-            std::thread::scope(|sc| {
-                let h = std::thread::Builder::new().stack_size(32 << 20).spawn_scoped(sc, || {
-                    let part = work();
+            let (p1, p2) = std::thread::scope(|sc| {
+                let h = std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(sc, || {
+                    let mut hw = Worker::new();
+                    let part = run_subs(&mut hw);
                     self.spare.fetch_add(1, Relaxed);
-                    part
+                    (part, hw)
                 });
-                parts.push(work());
-                parts.extend(h.ok().and_then(|h| h.join().ok()));
+                let p1 = run_subs(worker);
+                let p2 = h.ok().and_then(|h| h.join().ok());
+                (p1, p2)
             });
+            sum.add(&p1.0);
+            nodes.extend(p1.1);
+            outputs.extend(p1.2);
+            if let Some(((s, n, out), hw)) = p2 {
+                sum.add(&s);
+                nodes.extend(n);
+                outputs.extend(out);
+                worker.merge(hw);
+            }
         } else {
-            parts.push(work());
-        }
-        for (s, n, out) in parts {
+            let (s, n, out) = run_subs(worker);
             sum.add(&s);
             nodes.extend(n);
             outputs.extend(out);
         }
+        // Release subs memory before returning up the recursion.
+        subs.clear();
+
         if !outputs.is_empty() {
-            let mut hits = self.hits.lock().unwrap();
             for mut h in outputs {
                 (h.sum.newest, h.sum.used) = (sum.newest, sum.used);
-                hits.push(h);
+                worker.hits.push(h);
             }
         }
         (sum, nodes)
@@ -373,7 +741,7 @@ fn item(h: &Hit, open: &system::OpenFiles, siblings: &[&Hit]) -> Value {
 }
 
 /// Reads only what changed when a full scan from the last day is there, unless `full` is asked for.
-pub fn run(threads: usize, full: bool, emit: impl Fn(&Value) + Sync) {
+pub fn run(threads: usize, full: bool, emit: impl Fn(&Out<'_>) + Sync) {
     let start = Instant::now();
     let matcher = Matcher::load();
     let mounts = system::mounts();
@@ -381,7 +749,10 @@ pub fn run(threads: usize, full: bool, emit: impl Fn(&Value) + Sync) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let used: u64 = disks.iter().map(|d| d.used).sum();
     let cache_path = cache::path();
+    let watch_path = watch::state_path();
     let old = if full { None } else { cache::Old::load(&cache_path, (now - DAY) as u64) };
+    let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id));
+    let watch_id = watch::DirtySet::active_session(&watch_path);
     let full_time = old.as_ref().map_or(now as u64, |o| o.full);
     let mut ctx = Ctx {
         now,
@@ -394,59 +765,86 @@ pub fn run(threads: usize, full: bool, emit: impl Fn(&Value) + Sync) {
         bytes: AtomicU64::new(0),
         errors: AtomicU64::new(0),
         links: Mutex::default(),
-        hits: Mutex::default(),
-        top: Mutex::default(),
         kinds: Default::default(),
         detail: 0,
         old,
-        new: Mutex::new(cache::New::create(&cache_path, full_time).ok()),
+        dirty,
+        new: Mutex::new(cache::New::create(&cache_path, full_time, watch_id).ok()),
     };
     let quick = ctx.old.is_some();
     let mut trees = Vec::new();
     let mut total = Sum::default();
+    let mut root_worker = Worker::new();
     for d in &disks {
         ctx.min_node = (d.used / 10_000).max(MB);
         let done = AtomicBool::new(false);
         let ctx = &ctx;
-        let (sum, kids) = std::thread::scope(|s| {
+        let (sum, kids, w) = std::thread::scope(|s| {
             let ticker = s.spawn(|| {
                 while !done.load(Relaxed) {
-                    emit(&json!({"t": "progress", "files": ctx.files.load(Relaxed), "bytes": ctx.bytes.load(Relaxed), "used": used}));
+                    emit(&Out::Progress(ProgressOut {
+                        t: "progress",
+                        phase: None,
+                        files: ctx.files.load(Relaxed),
+                        bytes: ctx.bytes.load(Relaxed),
+                        used,
+                    }));
                     std::thread::park_timeout(Duration::from_millis(500));
                 }
             });
             let r = std::thread::Builder::new()
-                .stack_size(32 << 20)
-                .spawn_scoped(s, || Some(ctx.walk(&d.mount, &std::fs::symlink_metadata(&d.mount).ok()?, false, 0)))
+                .stack_size(8 << 20)
+                .spawn_scoped(s, || {
+                    let mut w = Worker::new();
+                    let m = lstat_path(&d.mount)?;
+                    let (sum, kids) = ctx.walk(&d.mount, m.dev, m.ino, Some(m), false, 0, false, &mut w);
+                    Some((sum, kids, w))
+                })
                 .ok()
                 .and_then(|h| h.join().ok()?)
-                .unwrap_or_default();
+                .unwrap_or_else(|| (Sum::default(), Vec::new(), Worker::new()));
             done.store(true, Relaxed);
             ticker.thread().unpark();
             r
         });
         total.add(&sum);
-        trees.push(Node { name: d.mount.to_string_lossy().into(), sum, dir: true, kids }.json());
+        root_worker.merge(w);
+        let mut node = Node { name: d.mount.to_string_lossy().into(), sum, dir: true, kids };
+        node.sort_kids();
+        trees.push(node);
     }
     if let Some(n) = ctx.new.lock().unwrap().take() {
         let _ = n.finish();
     }
-    emit(&json!({"t": "progress", "phase": "Checking what is in use", "files": ctx.files.load(Relaxed), "bytes": ctx.bytes.load(Relaxed), "used": used}));
+    emit(&Out::Progress(ProgressOut {
+        t: "progress",
+        phase: Some("Checking what is in use"),
+        files: ctx.files.load(Relaxed),
+        bytes: ctx.bytes.load(Relaxed),
+        used,
+    }));
 
-    let open = system::OpenFiles::load();
-    let hits = ctx.hits.into_inner().unwrap();
+    // Run /proc open-file scan and all external command probes concurrently.
+    let (open, mut probes) = std::thread::scope(|s| {
+        let h_probes = s.spawn(system::probe_all);
+        let open = system::OpenFiles::load();
+        let probes = h_probes.join().unwrap_or_default();
+        (open, probes)
+    });
+
+    let hits = root_worker.hits;
     let mut groups = Vec::new();
     let mut free_worktrees: Vec<PathBuf> = Vec::new();
     // Worktree rules come first in the table, so nested matches can be dropped below.
     for rule in RULES {
-        let mut mine: Vec<&Hit> = hits.iter().filter(|h| std::ptr::eq(h.rule, rule)).collect();
         if rule.how == How::Command {
-            if let Some(v) = system::probe(rule.id) {
+            if let Some(v) = probes.remove(rule.id) {
                 groups.push(group(rule, vec![v]));
             }
             continue;
         }
-        mine.sort_by_key(|h| Reverse(h.sum.bytes));
+        let mut mine: Vec<&Hit> = hits.iter().filter(|h| std::ptr::eq(h.rule, rule)).collect();
+        mine.sort_unstable_by_key(|h| Reverse(h.sum.bytes));
         let items: Vec<Value> = mine
             .iter()
             .take(if rule.id == "home-loose" { MAX_LOOSE } else { MAX_ITEMS })
@@ -465,30 +863,33 @@ pub fn run(threads: usize, full: bool, emit: impl Fn(&Value) + Sync) {
             groups.push(group(rule, items));
         }
     }
-    let mut top: Vec<_> = ctx.top.into_inner().unwrap().into_vec();
-    top.sort();
-    let top: Vec<Value> = top.iter().map(|Reverse((s, m, p))| json!({"path": p.to_string_lossy(), "size": s, "last": m})).collect();
-    let kinds: Vec<Value> = KINDS.iter().zip(&ctx.kinds).map(|(k, v)| json!({"name": k, "size": v.load(Relaxed)})).collect();
+    let mut top: Vec<_> = root_worker.top.into_vec();
+    top.sort_unstable();
+    let top: Vec<TopOut> = top
+        .into_iter()
+        .map(|Reverse((size, last, p))| TopOut { path: p.to_string_lossy().into_owned(), size, last })
+        .collect();
+    let kinds: Vec<KindOut> = KINDS.iter().zip(&ctx.kinds).map(|(&name, v)| KindOut { name, size: v.load(Relaxed) }).collect();
     let disks = system::disks(&mounts);
-    emit(&json!({
-        "t": "result",
-        "host": system::hostname(),
-        "os": system::os_name(),
-        "wsl": system::is_wsl(),
-        "root": unsafe { libc::geteuid() } == 0,
-        "time": now,
-        "quick": quick,
-        "tracks_use": system::tracks_use(&mounts),
-        "ms": start.elapsed().as_millis() as u64,
-        "files": total.files,
-        "unreadable": ctx.errors.load(Relaxed),
-        "disks": disks,
-        "ages": {"total": total.bytes, "older": total.older},
-        "kinds": kinds,
-        "groups": groups,
-        "top": top,
-        "ghosts": open.ghosts,
-        "trees": trees,
+    emit(&Out::Result(ResultOut {
+        t: "result",
+        host: system::hostname(),
+        os: system::os_name(),
+        wsl: system::is_wsl(),
+        root: unsafe { libc::geteuid() } == 0,
+        time: now,
+        quick,
+        tracks_use: system::tracks_use(&mounts),
+        ms: start.elapsed().as_millis() as u64,
+        files: total.files,
+        unreadable: ctx.errors.load(Relaxed),
+        disks,
+        ages: AgesOut { total: total.bytes, older: total.older },
+        kinds,
+        groups,
+        top,
+        ghosts: open.ghosts,
+        trees,
     }));
 }
 
@@ -497,9 +898,9 @@ const MAX_KIDS: usize = 300;
 const MAX_KIDS_BELOW: usize = 40;
 
 /// A close look at one folder: everything in it and one level further down, whatever its size.
-pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Value) + Sync) -> Result<(), String> {
+pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Out<'_>) + Sync) -> Result<(), String> {
     let plain = path.is_absolute() && std::fs::canonicalize(path).is_ok_and(|p| p == path);
-    let meta = std::fs::symlink_metadata(path).ok().filter(|m| plain && m.is_dir()).ok_or("This folder is not there any more.")?;
+    let meta = lstat_path(path).filter(|m| plain && m.is_dir()).ok_or("This folder is not there any more.")?;
     let mounts = system::mounts();
     let disks = system::disks(&mounts);
     // Windows drives, network folders and /proc are no disks of this server.
@@ -510,6 +911,8 @@ pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Value) + Sync) -> Resu
     let start = Instant::now();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let matcher = Matcher::new(vec![]);
+    let old = cache::Old::load(&cache::path(), (now - DAY) as u64);
+    let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch::state_path(), o.watch_id));
     let ctx = Ctx {
         now,
         matcher: &matcher,
@@ -521,42 +924,52 @@ pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Value) + Sync) -> Resu
         bytes: AtomicU64::new(0),
         errors: AtomicU64::new(0),
         links: Mutex::default(),
-        hits: Mutex::default(),
-        top: Mutex::default(),
         kinds: Default::default(),
         detail: 2,
-        old: cache::Old::load(&cache::path(), (now - DAY) as u64),
+        old,
+        dirty,
         new: Mutex::default(),
     };
+    let in_git = path.components().any(|c| c.as_os_str() == ".git");
     // A deep tree needs more stack than the main thread has.
-    let (sum, mut kids) = std::thread::scope(|s| {
-        let walk = std::thread::Builder::new().stack_size(32 << 20).spawn_scoped(s, || ctx.walk(path, &meta, true, 0));
+    let (sum, mut kids, worker) = std::thread::scope(|s| {
+        let walk = std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(s, || {
+            let mut w = Worker::new();
+            let (sum, kids) = ctx.walk(path, meta.dev, meta.ino, Some(meta), true, 0, in_git, &mut w);
+            (sum, kids, w)
+        });
         walk.ok().and_then(|h| h.join().ok())
     })
     .ok_or("The folder could not be read.")?;
     let largest = |v: &mut Vec<Node>, n: usize| {
-        v.sort_by_key(|k| Reverse(k.sum.files));
+        v.sort_unstable_by_key(|k| Reverse(k.sum.files));
         let more = v.split_off(n.min(v.len()));
         v.extend(more.into_iter().filter(|k| k.sum.bytes >= MB));
-        v.sort_by_key(|k| Reverse(k.sum.bytes));
+        v.sort_unstable_by_key(|k| Reverse(k.sum.bytes));
         v.truncate(2 * n);
     };
     largest(&mut kids, MAX_KIDS);
     kids.iter_mut().for_each(|k| largest(&mut k.kids, MAX_KIDS_BELOW));
-    let mut top = ctx.top.into_inner().unwrap().into_vec();
-    top.sort();
-    let top: Vec<Value> = top.iter().take(20).map(|Reverse((s, m, p))| json!({"path": p.to_string_lossy(), "size": s, "last": m})).collect();
-    let kinds: Vec<Value> = KINDS.iter().zip(&ctx.kinds).map(|(k, v)| json!({"name": k, "size": v.load(Relaxed)})).collect();
-    emit(&json!({
-        "t": "folder",
-        "path": path.to_string_lossy(),
-        "time": now,
-        "ms": start.elapsed().as_millis() as u64,
-        "unreadable": ctx.errors.load(Relaxed),
-        "ages": {"total": sum.bytes, "older": sum.older},
-        "kinds": kinds,
-        "top": top,
-        "node": Node { name: path.file_name().map_or("/".into(), |n| n.to_string_lossy().into()), sum, dir: true, kids }.json(),
+    let mut top = worker.top.into_vec();
+    top.sort_unstable();
+    let top: Vec<TopOut> = top
+        .into_iter()
+        .take(20)
+        .map(|Reverse((size, last, p))| TopOut { path: p.to_string_lossy().into_owned(), size, last })
+        .collect();
+    let kinds: Vec<KindOut> = KINDS.iter().zip(&ctx.kinds).map(|(&name, v)| KindOut { name, size: v.load(Relaxed) }).collect();
+    let mut node = Node { name: path.file_name().map_or("/".into(), |n| n.to_string_lossy().into()), sum, dir: true, kids };
+    node.sort_kids();
+    emit(&Out::Folder(FolderOut {
+        t: "folder",
+        path: path.to_string_lossy().into_owned(),
+        time: now,
+        ms: start.elapsed().as_millis() as u64,
+        unreadable: ctx.errors.load(Relaxed),
+        ages: AgesOut { total: sum.bytes, older: sum.older },
+        kinds,
+        top,
+        node,
     }));
     Ok(())
 }
@@ -569,6 +982,7 @@ fn group(r: &Rule, items: Vec<Value>) -> Value {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::fs::MetadataExt;
 
     #[test]
     fn walk_counts_links_once_and_finds_project_output() {
@@ -593,22 +1007,22 @@ mod tests {
             bytes: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             links: Mutex::default(),
-            hits: Mutex::default(),
-            top: Mutex::default(),
             kinds: Default::default(),
             detail: 0,
             old: None,
+            dirty: None,
             new: Mutex::default(),
         };
         fs::create_dir(app.join("mounted")).unwrap();
         fs::write(app.join("mounted/huge"), vec![1u8; 5 << 20]).unwrap();
-        let (sum, nodes) = ctx.walk(&root, &fs::metadata(&root).unwrap(), false, 0);
+        let mut w = Worker::new();
+        let m = lstat_path(&root).unwrap();
+        let (sum, nodes) = ctx.walk(&root, m.dev, m.ino, Some(m), false, 0, false, &mut w);
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(sum.files, 5);
         assert!(sum.bytes >= 2 << 20 && sum.bytes < 3 << 20, "{}", sum.bytes);
         assert!(sum.older[3] >= 2 << 20);
-        let hits = ctx.hits.into_inner().unwrap();
-        let found: Vec<_> = hits.iter().map(|h| (h.rule.id, h.path.file_name().unwrap().to_str().unwrap())).collect();
+        let found: Vec<_> = w.hits.iter().map(|h| (h.rule.id, h.path.file_name().unwrap().to_str().unwrap())).collect();
         assert_eq!(found, [("home-loose", "shot.png"), ("dev-node-modules", "node_modules")]);
         assert_eq!(&*nodes[0].name, "work");
         assert_eq!(ctx.spare.load(Relaxed), 3);
@@ -637,14 +1051,15 @@ mod tests {
                 bytes: AtomicU64::new(0),
                 errors: AtomicU64::new(0),
                 links: Mutex::default(),
-                hits: Mutex::default(),
-                top: Mutex::default(),
                 kinds: Default::default(),
                 detail: 0,
                 old,
-                new: Mutex::new(cache::New::create(&cache_path, 1).ok()),
+                dirty: None,
+                new: Mutex::new(cache::New::create(&cache_path, 1, 0).ok()),
             };
-            let (s, _) = ctx.walk(&root, &fs::metadata(&root).unwrap(), false, 0);
+            let mut w = Worker::new();
+            let m = lstat_path(&root).unwrap();
+            let (s, _) = ctx.walk(&root, m.dev, m.ino, Some(m), false, 0, false, &mut w);
             ctx.new.lock().unwrap().take().unwrap().finish().unwrap();
             (s.bytes, s.files, s.older, s.newest, s.used, ctx.kinds.map(|k| k.into_inner()))
         };
@@ -653,7 +1068,7 @@ mod tests {
         let m = fs::metadata(root.join("a/b")).unwrap();
         let at = |s, n| nanos(s, n);
         let old = cache::Old::load(&cache_path, 0).unwrap();
-        assert_eq!(old.get(m.dev(), m.ino(), at(m.mtime(), m.mtime_nsec()), at(m.ctime(), m.ctime_nsec())).unwrap().files, 1);
+        assert_eq!(old.get(m.dev(), m.ino(), at(m.mtime(), m.mtime_nsec()), at(m.ctime(), m.ctime_nsec())).unwrap().0.files, 1);
         assert_eq!(go(), first);
         fs::write(root.join("a/b/three"), "x").unwrap();
         assert_eq!(go().1, 4);
@@ -670,6 +1085,19 @@ mod tests {
     }
 
     #[test]
+    fn kind_classifies_extensions_and_versioned_shared_libs() {
+        assert_eq!(kind(b"movie.MKV"), 0);
+        assert_eq!(kind(b"photo.WebP"), 1);
+        assert_eq!(kind(b"archive.tar.gz"), 2);
+        assert_eq!(kind(b"data.sqlite3"), 3);
+        assert_eq!(kind(b"app.log"), 4);
+        assert_eq!(kind(b"main.rs"), 5);
+        assert_eq!(kind(b"libfoo.so.1.2"), 6);
+        assert_eq!(kind(b"model.safetensors"), 7);
+        assert_eq!(kind(b"README"), 8);
+    }
+
+    #[test]
     fn a_close_look_lists_small_things_two_levels_deep() {
         // Not in the temp folder, which can be a memory disk.
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/look-{}", std::process::id()));
@@ -677,7 +1105,7 @@ mod tests {
         fs::write(root.join("a/b/c/deep"), vec![1u8; 9000]).unwrap();
         fs::write(root.join("small"), "x").unwrap();
         let out = Mutex::new(Value::Null);
-        let r = folder(2, &root, |v| *out.lock().unwrap() = v.clone());
+        let r = folder(2, &root, |v| *out.lock().unwrap() = serde_json::to_value(v).unwrap());
         std::os::unix::fs::symlink(root.join("a"), root.join("link")).unwrap();
         let bad = [root.join("link"), root.join("gone"), "/proc".into(), "a".into()].map(|p| folder(1, &p, |_| ()).is_err());
         fs::remove_dir_all(&root).unwrap();

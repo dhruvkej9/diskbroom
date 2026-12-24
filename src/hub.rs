@@ -4,7 +4,7 @@ use crate::remote::{self, Agents, Auth, Server};
 use crate::smart;
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Request, State};
-use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -16,12 +16,15 @@ use std::collections::BTreeMap;
 use std::io::{Error, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::broadcast;
 use tokio::task::AbortHandle;
 
 /// File in the data folder that says where the running hub listens.
 pub const ADDRESS: &str = "address";
+const ASSET_ETAG: &str = concat!("\"", env!("CARGO_PKG_VERSION"), "\"");
 
 #[derive(Clone)]
 pub struct Config {
@@ -47,6 +50,8 @@ struct Entry {
     server: Server,
     status: Status,
     summary: Option<Value>,
+    /// Cached serialized JSON for `/api/servers/{id}/plan`, invalidated on scan or keep changes.
+    plan_json: Option<Arc<String>>,
     job: Option<AbortHandle>,
     /// Paths removed since the last scan, `rule:<id>` for commands.
     gone: Vec<String>,
@@ -58,6 +63,8 @@ struct Hub {
     agents: Agents,
     list: Mutex<Vec<Entry>>,
     looking: tokio::sync::Mutex<()>,
+    seq: AtomicU64,
+    events: broadcast::Sender<u64>,
 }
 type App = Arc<Hub>;
 
@@ -149,6 +156,11 @@ fn summarize(raw: &str) -> Option<(Value, Value)> {
 }
 
 impl Hub {
+    fn notify(&self) {
+        let next = self.seq.fetch_add(1, Relaxed) + 1;
+        let _ = self.events.send(next);
+    }
+
     fn scan_path(&self, id: &str) -> PathBuf {
         self.cfg.data.join("scans").join(format!("{id}.json"))
     }
@@ -198,6 +210,7 @@ impl Hub {
         self.with(id, |e| {
             e.status = Status { phase: e.status.phase, note: p.phase, files: p.files, bytes: p.bytes, used: p.used, error: None }
         });
+        self.notify();
     }
 
     async fn scan(&self, s: &Server, full: bool) -> Result<(), String> {
@@ -216,7 +229,12 @@ impl Hub {
         let total: u64 = summary["disks"].as_array().into_iter().flatten().filter_map(|d| d["total"].as_u64()).sum();
         let find = json!({"t": "scan", "time": now(), "used": used, "total": total, "files": summary["files"], "ms": summary["ms"], "groups": groups});
         self.log(&s.id, &find);
-        self.with(&s.id, |e| (e.summary, e.gone) = (Some(summary), vec![]));
+        self.with(&s.id, |e| {
+            e.summary = Some(summary);
+            e.gone.clear();
+            e.plan_json = None;
+        });
+        self.notify();
         Ok(())
     }
 
@@ -231,6 +249,7 @@ impl Hub {
                     if v["error"].is_null() {
                         let key = smart::keep_key(v["rule"].as_str().unwrap_or(""), v["path"].as_str().unwrap_or(""));
                         self.with(&s.id, |e| e.gone.push(key));
+                        self.notify();
                     }
                     done.push(json!({"rule": v["rule"], "path": v["path"], "freed": v["freed"], "error": v["error"]}));
                 }
@@ -262,6 +281,7 @@ impl Hub {
             if let Some(items) = items {
                 r = hub.clean(&s, &items).await;
                 hub.with(&s.id, |e| e.status = Status { phase: "scan", note: "Connecting".into(), ..Default::default() });
+                hub.notify();
             }
             let scan = hub.scan(&s, full).await;
             r = r.and(scan);
@@ -269,8 +289,11 @@ impl Hub {
                 e.status = Status { phase: "idle", error: r.err(), ..Default::default() };
                 e.job = None;
             });
+            hub.notify();
         });
         e.job = Some(task.abort_handle());
+        drop(list);
+        self.notify();
         Ok(())
     }
 }
@@ -348,6 +371,7 @@ async fn login(State(hub): State<App>, h: HeaderMap, Json(v): Json<Value>) -> Re
 }
 
 async fn state(State(hub): State<App>) -> Json<Value> {
+    let seq = hub.seq.load(Relaxed);
     let list = hub.list.lock().unwrap();
     let servers: Vec<Value> = list
         .iter()
@@ -360,7 +384,27 @@ async fn state(State(hub): State<App>) -> Json<Value> {
             })
         })
         .collect();
-    Json(json!({"version": env!("CARGO_PKG_VERSION"), "login": hub.cfg.login, "servers": servers}))
+    Json(json!({"version": env!("CARGO_PKG_VERSION"), "login": hub.cfg.login, "seq": seq, "servers": servers}))
+}
+
+/// Long-poll endpoint: returns immediately when hub state changed since `since`, or after 25s.
+async fn events(State(hub): State<App>, uri: Uri) -> Json<Value> {
+    let since = uri
+        .query()
+        .and_then(|q| q.split('&').find_map(|p| p.strip_prefix("since=")))
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let cur = hub.seq.load(Relaxed);
+    if cur != since {
+        return Json(json!({"seq": cur, "changed": true}));
+    }
+    let mut rx = hub.events.subscribe();
+    let cur = hub.seq.load(Relaxed);
+    if cur != since {
+        return Json(json!({"seq": cur, "changed": true}));
+    }
+    let changed = tokio::time::timeout(Duration::from_secs(25), rx.recv()).await.is_ok();
+    Json(json!({"seq": hub.seq.load(Relaxed), "changed": changed}))
 }
 
 /// Adds a server, or changes it when `id` is known. Empty secrets keep the stored ones.
@@ -406,6 +450,8 @@ async fn put_server(State(hub): State<App>, Json(mut s): Json<Server>) -> Result
         None => list.push(Entry { server: s, status: Status { phase: "idle", ..Default::default() }, ..Default::default() }),
     }
     hub.save_servers(&list)?;
+    drop(list);
+    hub.notify();
     Ok(Json(json!({"id": id})))
 }
 
@@ -417,9 +463,11 @@ async fn delete_server(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> 
     }
     list.remove(i);
     hub.save_servers(&list)?;
+    drop(list);
     for p in [hub.scan_path(&id), hub.history_path(&id), hub.keep_path(&id), remote::key_path(&hub.cfg.data, &id)] {
         let _ = std::fs::remove_file(p);
     }
+    hub.notify();
     Ok(Json(json!({})))
 }
 
@@ -457,17 +505,22 @@ async fn clean(State(hub): State<App>, UrlPath(id): UrlPath<String>, Json(v): Js
 }
 
 async fn cancel(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<Json<Value>, Fail> {
-    hub.with(&id, |e| {
-        if e.status.phase == "clean" {
-            return Err(Fail(StatusCode::CONFLICT, "A cleanup finishes what it started.".into()));
-        }
-        if let Some(j) = e.job.take() {
-            j.abort();
-            e.status = Status { phase: "idle", ..Default::default() };
-        }
-        Ok(Json(json!({})))
-    })
-    .unwrap_or(Err(Fail(StatusCode::NOT_FOUND, "unknown server".into())))
+    let res = hub
+        .with(&id, |e| {
+            if e.status.phase == "clean" {
+                return Err(Fail(StatusCode::CONFLICT, "A cleanup finishes what it started.".into()));
+            }
+            if let Some(j) = e.job.take() {
+                j.abort();
+                e.status = Status { phase: "idle", ..Default::default() };
+            }
+            Ok(Json(json!({})))
+        })
+        .unwrap_or(Err(Fail(StatusCode::NOT_FOUND, "unknown server".into())));
+    if res.is_ok() {
+        hub.notify();
+    }
+    res
 }
 
 async fn result(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<Response, Fail> {
@@ -482,12 +535,17 @@ async fn history(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result
     Ok(Json(hub.history(&id)))
 }
 
-async fn plan(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<Json<Value>, Fail> {
+async fn plan(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<Response, Fail> {
     let none = || Fail(StatusCode::NOT_FOUND, "not scanned yet".into());
-    hub.with(&id, |_| ()).ok_or_else(none)?;
+    let cached = hub.with(&id, |e| e.plan_json.clone()).ok_or_else(none)?;
+    if let Some(json_str) = cached {
+        return Ok(([(header::CONTENT_TYPE, "application/json")], Body::from(json_str.as_bytes().to_vec())).into_response());
+    }
     let raw = std::fs::read(hub.scan_path(&id)).map_err(|_| none())?;
     let scan: smart::Scan = serde_json::from_slice(&raw).map_err(|_| none())?;
-    Ok(Json(json!(smart::plan(&scan, &hub.history(&id), hub.keep(&id)))))
+    let body = Arc::new(serde_json::to_string(&smart::plan(&scan, &hub.history(&id), hub.keep(&id))).map_err(|_| none())?);
+    hub.with(&id, |e| e.plan_json = Some(body.clone()));
+    Ok(([(header::CONTENT_TYPE, "application/json")], Body::from(body.as_bytes().to_vec())).into_response())
 }
 
 #[derive(Deserialize)]
@@ -500,16 +558,19 @@ struct Keep {
 /// Marks something as "always keep", or takes the mark away.
 async fn keep(State(hub): State<App>, UrlPath(id): UrlPath<String>, Json(k): Json<Keep>) -> Result<Json<Value>, Fail> {
     // Held to the end, so two changes at once cannot lose one.
-    let servers = hub.list.lock().unwrap();
-    if !servers.iter().any(|e| e.server.id == id) {
+    let mut servers = hub.list.lock().unwrap();
+    let Some(entry) = servers.iter_mut().find(|e| e.server.id == id) else {
         return Err(Fail(StatusCode::NOT_FOUND, "unknown server".into()));
-    }
+    };
     let (key, mut list) = (smart::keep_key(&k.rule, &k.path), hub.keep(&id));
     list.retain(|x| *x != key);
     if k.on {
         list.push(key);
     }
     save(&hub.keep_path(&id), json!(list).to_string().as_bytes())?;
+    entry.plan_json = None;
+    drop(servers);
+    hub.notify();
     Ok(Json(json!({"keep": list})))
 }
 
@@ -577,8 +638,19 @@ fn index() -> String {
     include_str!("../ui/index.html").replace("VERSION", env!("CARGO_PKG_VERSION"))
 }
 
-fn asset(kind: &'static str, body: impl IntoResponse) -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-cache")], body)
+fn asset(h: &HeaderMap, kind: &'static str, body: impl IntoResponse) -> Response {
+    if h.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v == ASSET_ETAG) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [(header::ETAG, ASSET_ETAG), (header::CACHE_CONTROL, "no-cache")],
+        )
+            .into_response();
+    }
+    (
+        [(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-cache"), (header::ETAG, ASSET_ETAG)],
+        body,
+    )
+        .into_response()
 }
 
 fn load(cfg: Config) -> Result<App, Error> {
@@ -590,11 +662,21 @@ fn load(cfg: Config) -> Result<App, Error> {
         Ok(b) => serde_json::from_slice(&b)?,
         Err(_) => vec![Server { id: random_hex()?, name: crate::system::hostname(), auth: Auth::Local, ..Default::default() }],
     };
-    let hub = Hub { agents: Agents::new(&cfg.data), cfg, token, list: Mutex::default(), looking: Default::default() };
+    let (events, _) = broadcast::channel(32);
+    let hub = Hub {
+        agents: Agents::new(&cfg.data),
+        cfg,
+        token,
+        list: Mutex::default(),
+        looking: Default::default(),
+        seq: AtomicU64::new(1),
+        events,
+    };
     let list: Vec<Entry> = servers
         .into_iter()
         .map(|server| Entry {
             summary: std::fs::read_to_string(hub.scan_path(&server.id)).ok().and_then(|t| Some(summarize(&t)?.0)),
+            plan_json: None,
             server,
             status: Status { phase: "idle", ..Default::default() },
             job: None,
@@ -616,6 +698,9 @@ pub fn serve(cfg: Config, ready: Option<std::sync::mpsc::Sender<std::net::Socket
             return Err(Error::other("--no-login only works on a loopback address such as 127.0.0.1"));
         }
         let hub = load(cfg)?;
+        if hub.list.lock().unwrap().iter().any(|e| e.server.auth == Auth::Local) {
+            crate::watch::start_background();
+        }
         match ready {
             Some(tx) => drop(tx.send(addr)),
             None => {
@@ -624,12 +709,13 @@ pub fn serve(cfg: Config, ready: Option<std::sync::mpsc::Sender<std::net::Socket
             }
         }
         let app = Router::new()
-            .route("/", get(|| async { asset("text/html; charset=utf-8", index()) }))
-            .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", include_str!("../ui/app.js")) }))
-            .route("/style.css", get(|| async { asset("text/css; charset=utf-8", include_str!("../ui/style.css")) }))
-            .route("/icon.svg", get(|| async { asset("image/svg+xml", include_str!("../ui/icon.svg")) }))
+            .route("/", get(|h: HeaderMap| async move { asset(&h, "text/html; charset=utf-8", index()) }))
+            .route("/app.js", get(|h: HeaderMap| async move { asset(&h, "text/javascript; charset=utf-8", include_str!("../ui/app.js")) }))
+            .route("/style.css", get(|h: HeaderMap| async move { asset(&h, "text/css; charset=utf-8", include_str!("../ui/style.css")) }))
+            .route("/icon.svg", get(|h: HeaderMap| async move { asset(&h, "image/svg+xml", include_str!("../ui/icon.svg")) }))
             .route("/api/login", post(login))
             .route("/api/state", get(state))
+            .route("/api/events", get(events))
             .route("/api/discover", get(discover))
             .route("/api/servers", post(put_server))
             .route("/api/servers/{id}", axum::routing::delete(delete_server))

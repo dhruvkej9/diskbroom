@@ -7,8 +7,9 @@ mod scan;
 mod smart;
 mod system;
 mod tui;
+mod watch;
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, BufWriter, Write};
 use std::path::PathBuf;
 
 const HELP: &str = "\
@@ -23,13 +24,15 @@ diskbroom - see what fills your servers' disks and clean it from a web page or t
   diskbroom token          print the access token
   diskbroom agent scan     scan this machine, JSON to stdout
   diskbroom agent scan full  the same, but reads every file again
+  diskbroom agent watch    watch dirty folders via fanotify for near-instant quick scans
   diskbroom --version
 ";
 
-/// One JSON object per line. When the reader is gone there is nobody left to work for.
-fn emit(v: &serde_json::Value) {
-    let mut out = std::io::stdout().lock();
-    if writeln!(out, "{v}").and_then(|_| out.flush()).is_err() {
+/// Streams any Serializable JSON object directly to stdout (one line per object, zero intermediate DOM).
+fn emit<T: serde::Serialize + ?Sized>(v: &T) {
+    let stdout = std::io::stdout();
+    let mut out = BufWriter::with_capacity(64 << 10, stdout.lock());
+    if serde_json::to_writer(&mut out, v).is_err() || out.write_all(b"\n").is_err() || out.flush().is_err() {
         std::process::exit(1);
     }
 }
@@ -41,14 +44,14 @@ fn agent(args: &[String]) {
         Some("scan") => {
             system::be_nice();
             let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-            scan::run(cpus.min(2), args.get(1).is_some_and(|a| a == "full"), emit);
+            scan::run(cpus.clamp(2, 4), args.get(1).is_some_and(|a| a == "full"), |v| emit(v));
         }
         Some("folder") => {
             system::be_nice();
             let line = std::io::stdin().lock().lines().map_while(Result::ok).find(|l| l.starts_with('{'));
             let req: serde_json::Value = line.and_then(|l| serde_json::from_str(&l).ok()).unwrap_or_default();
             let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-            if let Err(e) = scan::folder(cpus.min(2), std::path::Path::new(req["path"].as_str().unwrap_or("")), emit) {
+            if let Err(e) = scan::folder(cpus.clamp(2, 4), std::path::Path::new(req["path"].as_str().unwrap_or("")), |v| emit(v)) {
                 emit(&serde_json::json!({"t": "folder", "error": e}));
             }
         }
@@ -57,8 +60,14 @@ fn agent(args: &[String]) {
             // Skips a sudo password line that sudo did not need to read.
             let line = std::io::stdin().lock().lines().map_while(Result::ok).find(|l| l.starts_with('{'));
             match line.map(|l| serde_json::from_str(&l)) {
-                Some(Ok(req)) => clean::run(req, emit),
+                Some(Ok(req)) => clean::run(req, |v| emit(v)),
                 _ => fail("bad request"),
+            }
+        }
+        Some("watch") => {
+            system::be_nice();
+            if let Err(e) = watch::run() {
+                fail(&format!("diskbroom watch: {e}"));
             }
         }
         _ => fail(HELP),

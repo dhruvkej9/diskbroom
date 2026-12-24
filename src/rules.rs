@@ -1,5 +1,6 @@
 //! The list of known space hogs. A path can only be cleaned "by rule" if it matches a pattern here.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -378,11 +379,32 @@ const PROJECT_DIRS: &[&str] = &["/.claude/worktrees/", "/.worktrees/", "/.codex/
 pub struct Matcher {
     pub homes: Vec<String>,
     pub loose: &'static Rule,
+    /// Rules indexed by exact final path component (O(1) lookup).
+    by_name: HashMap<&'static str, Vec<usize>>,
+    /// Rules with wildcard final path components (checked in RULES order).
+    wild: Vec<usize>,
 }
 
 impl Matcher {
     pub fn new(homes: Vec<String>) -> Self {
-        Matcher { homes, loose: find("home-loose").expect("rule is in the table") }
+        let mut by_name: HashMap<&'static str, Vec<usize>> = HashMap::new();
+        let mut wild: Vec<usize> = Vec::new();
+        for (idx, r) in RULES.iter().enumerate() {
+            for &pat in r.pats {
+                let last = pat.rsplit('/').next().unwrap_or(pat);
+                if last.contains('*') {
+                    if wild.last() != Some(&idx) {
+                        wild.push(idx);
+                    }
+                } else {
+                    let v = by_name.entry(last).or_default();
+                    if v.last() != Some(&idx) {
+                        v.push(idx);
+                    }
+                }
+            }
+        }
+        Matcher { homes, loose: find("home-loose").expect("rule is in the table"), by_name, wild }
     }
 
     /// Homes of root and of people (uid 1000 and up), from /etc/passwd.
@@ -430,18 +452,47 @@ impl Matcher {
         !parent.contains("/.")
     }
 
-    pub fn check(&self, rule: &Rule, path: &Path) -> bool {
+    pub fn check_known(&self, rule: &Rule, path: &Path, is_file: Option<bool>) -> bool {
         let Some(s) = path.to_str() else { return false };
         rule.pats.iter().any(|p| self.pat_matches(p, s))
             && !(rule.id == "sys-tmp" && s.contains("/systemd-private-"))
-            && (rule.id != "home-loose" || !s.contains("/.") && path.symlink_metadata().is_ok_and(|m| m.is_file()))
+            && (rule.id != "home-loose"
+                || !s.contains("/.")
+                    && is_file.unwrap_or_else(|| path.symlink_metadata().is_ok_and(|m| m.is_file())))
             && (rule.beside.is_empty()
                 || self.in_project_area(s)
                     && path.parent().is_some_and(|d| rule.beside.iter().any(|b| d.join(b).is_file())))
     }
 
+    pub fn check(&self, rule: &Rule, path: &Path) -> bool {
+        self.check_known(rule, path, None)
+    }
+
+    /// Finds the highest-priority matching rule using O(1) basename indexing.
+    pub fn find_known(&self, path: &Path, is_file: Option<bool>) -> Option<&'static Rule> {
+        let base = path.file_name().and_then(|n| n.to_str())?;
+        let named = self.by_name.get(base).map(Vec::as_slice).unwrap_or(&[]);
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < named.len() || j < self.wild.len() {
+            let idx = match (named.get(i), self.wild.get(j)) {
+                (Some(&a), Some(&b)) if a < b => { i += 1; a }
+                (Some(&a), Some(&b)) if b < a => { j += 1; b }
+                (Some(&a), Some(_)) => { i += 1; j += 1; a }
+                (Some(&a), None) => { i += 1; a }
+                (None, Some(&b)) => { j += 1; b }
+                (None, None) => break,
+            };
+            let r = &RULES[idx];
+            if self.check_known(r, path, is_file) {
+                return Some(r);
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
     pub fn find(&self, path: &Path) -> Option<&'static Rule> {
-        RULES.iter().find(|r| self.check(r, path))
+        self.find_known(path, None)
     }
 }
 

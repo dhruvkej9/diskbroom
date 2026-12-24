@@ -137,9 +137,12 @@ struct Client {
 
 impl Client {
     fn call(&self, path: &str, body: Option<&Value>) -> Result<Vec<u8>, String> {
+        self.call_timeout(path, body, 20)
+    }
+    fn call_timeout(&self, path: &str, body: Option<&Value>, timeout_secs: u64) -> Result<Vec<u8>, String> {
         let run = || -> Result<Vec<u8>, Error> {
             let mut c = TcpStream::connect_timeout(&self.addr, Duration::from_secs(3))?;
-            c.set_read_timeout(Some(Duration::from_secs(20)))?;
+            c.set_read_timeout(Some(Duration::from_secs(timeout_secs)))?;
             let (method, body) = body.map_or(("GET", String::new()), |b| ("POST", b.to_string()));
             write!(
                 c,
@@ -163,6 +166,9 @@ impl Client {
     }
     fn get(&self, path: &str) -> Result<Value, String> {
         serde_json::from_slice(&self.call(path, None)?).map_err(|e| e.to_string())
+    }
+    fn get_timeout(&self, path: &str, timeout_secs: u64) -> Result<Value, String> {
+        serde_json::from_slice(&self.call_timeout(path, None, timeout_secs)?).map_err(|e| e.to_string())
     }
 }
 
@@ -600,8 +606,9 @@ impl App {
     /// Drops what a new scan no longer offers and updates the sizes of the rest.
     fn refresh_basket(&mut self) {
         let old = std::mem::take(&mut self.basket);
+        let kept = self.keep();
         let l = self.loaded.as_ref().unwrap();
-        let mut now: BTreeMap<_, _> = l.scan.groups.iter().flat_map(|g| g.items.iter().filter_map(|i| self.item_pick(g, i)))
+        let mut now: BTreeMap<_, _> = l.scan.groups.iter().flat_map(|g| g.items.iter().filter_map(|i| self.item_pick_with(&kept, g, i)))
             .map(|p| ((p.rule.clone(), p.path.clone()), p)).collect();
         now.extend(self.smart_picks().into_iter().map(|(p, _)| ((p.rule.clone(), p.path.clone()), p)));
         self.basket = old.into_iter().filter_map(|(k, p)| if k.0 == "custom" { Some((k, p)) } else { now.remove(&k).map(|p| (k, p)) }).collect();
@@ -616,8 +623,12 @@ impl App {
     }
 
     fn item_pick(&self, g: &smart::Group, i: &smart::Item) -> Option<Pick> {
+        self.item_pick_with(&self.keep(), g, i)
+    }
+
+    fn item_pick_with(&self, kept: &[String], g: &smart::Group, i: &smart::Item) -> Option<Pick> {
         let (size, days) = i.older.map_or((i.size, 0), |o| (o[self.days], DAYS[self.days]));
-        (i.blocked.is_none() && size > 0 && !self.gone(&g.id, &i.path) && !smart::is_kept(&self.keep(), &g.id, &i.path)).then(|| Pick {
+        (i.blocked.is_none() && size > 0 && !self.gone(&g.id, &i.path) && !smart::is_kept(kept, &g.id, &i.path)).then(|| Pick {
             rule: g.id.clone(),
             path: i.path.clone(),
             title: g.title.clone(),
@@ -656,9 +667,10 @@ impl App {
                 }
             }
             CLEAN => {
+                let kept = self.keep();
                 let mut groups: Vec<(usize, u64)> = l.scan.groups.iter().enumerate()
-                    .map(|(n, g)| (n, g.items.iter().filter_map(|i| self.item_pick(g, i)).map(|p| p.size).sum())).collect();
-                groups.sort_by_key(|(n, s)| (!l.scan.groups[*n].safe, std::cmp::Reverse(*s)));
+                    .map(|(n, g)| (n, g.items.iter().filter_map(|i| self.item_pick_with(&kept, g, i)).map(|p| p.size).sum())).collect();
+                groups.sort_unstable_by_key(|(n, s)| (!l.scan.groups[*n].safe, std::cmp::Reverse(*s)));
                 let top = groups.iter().map(|g| g.1).max().unwrap_or(1).max(1);
                 for (n, total) in groups {
                     let g = &l.scan.groups[n];
@@ -675,13 +687,15 @@ impl App {
                     if !(open || !self.filter.is_empty()) || single {
                         continue;
                     }
-                    let mut items: Vec<&smart::Item> = g.items.iter().collect();
-                    items.sort_by_key(|i| std::cmp::Reverse(self.item_pick(g, i).map_or(0, |p| p.size)));
-                    for i in items.into_iter().filter(|i| !self.gone(&g.id, &i.path)) {
-                        let pick = self.item_pick(g, i);
+                    let mut items: Vec<(&smart::Item, Option<Pick>)> = g.items.iter()
+                        .filter(|i| !self.gone(&g.id, &i.path))
+                        .map(|i| (i, self.item_pick_with(&kept, g, i)))
+                        .collect();
+                    items.sort_unstable_by_key(|(_, p)| std::cmp::Reverse(p.as_ref().map_or(0, |x| x.size)));
+                    for (i, pick) in items {
                         let note = match &i.blocked {
                             Some(b) => format!("kept: {b}"),
-                            None if smart::is_kept(&self.keep(), &g.id, &i.path) => "you always keep this".into(),
+                            None if smart::is_kept(&kept, &g.id, &i.path) => "you always keep this".into(),
                             None => used(i.last, i.swept),
                         };
                         let size = pick.as_ref().map_or(i.size, |p| p.size);
@@ -1643,11 +1657,12 @@ pub fn run(cfg: hub::Config) -> Result<(), Error> {
     r
 }
 
-/// Asks for the state often while something runs, and seldom otherwise.
+/// Waits on /api/events for instant push updates with zero idle polling, falling back to timers on error.
 fn poll(client: &Client, tx: &Sender<Msg>, woken: &Receiver<()>) {
     let mut before = Value::Null;
     loop {
         let r = client.get("state");
+        let seq = r.as_ref().ok().and_then(|v| v["seq"].as_u64()).unwrap_or(0);
         let busy = r.as_ref().is_ok_and(|v| v["servers"].as_array().into_iter().flatten().any(|s| s["status"]["phase"] != "idle"));
         let same = r.as_ref().is_ok_and(|v| *v == before);
         if !same {
@@ -1655,6 +1670,10 @@ fn poll(client: &Client, tx: &Sender<Msg>, woken: &Receiver<()>) {
             if tx.send(Msg::State(r)).is_err() {
                 return;
             }
+        }
+        while woken.try_recv().is_ok() {}
+        if seq > 0 && client.get_timeout(&format!("events?since={seq}"), 30).is_ok() {
+            continue;
         }
         let _ = woken.recv_timeout(Duration::from_secs(if busy { 1 } else { 10 }));
     }

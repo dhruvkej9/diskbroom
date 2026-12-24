@@ -3,8 +3,9 @@
 use crate::rules::Rule;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
@@ -148,54 +149,78 @@ fn planned() -> Vec<(String, String)> {
     files.into_iter().filter(|(_, p)| small(p)).filter_map(|(h, p)| Some((h, std::fs::read_to_string(p).ok()?))).collect()
 }
 
+fn read_into(path: &Path, buf: &mut String) -> bool {
+    buf.clear();
+    std::fs::File::open(path).and_then(|mut f| f.read_to_string(buf)).is_ok()
+}
+
 /// Paths that running programs hold, plus deleted files that still take space.
+/// Interns process names to avoid cloning thousands of Strings while scanning /proc/*/maps.
 #[derive(Default)]
 pub struct OpenFiles {
-    paths: BTreeMap<PathBuf, String>,
+    names: Vec<String>,
+    paths: BTreeMap<PathBuf, u32>,
     pub ghosts: Vec<Value>,
 }
 
 impl OpenFiles {
+    fn intern(&mut self, name: String) -> u32 {
+        let id = self.names.len() as u32;
+        self.names.push(name);
+        id
+    }
+
     pub fn load() -> Self {
         let mut o = OpenFiles::default();
         let mut seen = HashSet::new();
         let me = std::process::id().to_string();
+        let swap_id = o.intern("swap".into());
+        let svc_id = o.intern("a service or cron job".into());
+
         for l in std::fs::read_to_string("/proc/swaps").unwrap_or_default().lines().skip(1) {
             if let Some(p) = l.split_whitespace().next() {
-                o.paths.insert(p.into(), "swap".into());
+                o.paths.insert(p.into(), swap_id);
             }
         }
         for (home, text) in planned() {
             for t in text.replace("%h", &home).split(|c: char| c.is_whitespace() || "\"'=;,:|&<>()`".contains(c)) {
                 let t = t.trim_end_matches('/');
                 if t.starts_with('/') && t.matches('/').count() >= 2 {
-                    o.paths.entry(t.into()).or_insert_with(|| "a service or cron job".into());
+                    o.paths.entry(t.into()).or_insert(svc_id);
                 }
             }
         }
+        let mut buf = String::with_capacity(16 << 10);
         for p in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
             let pid = p.file_name().to_string_lossy().into_owned();
             if !pid.bytes().all(|b| b.is_ascii_digit()) || pid == me {
                 continue;
             }
             let dir = p.path();
-            let name = std::fs::read_to_string(dir.join("comm")).unwrap_or_default().trim().to_string();
+            let name = if read_into(&dir.join("comm"), &mut buf) { buf.trim().to_string() } else { String::new() };
+            let name_id = o.intern(name.clone());
+
             for l in ["cwd", "exe"] {
                 if let Ok(t) = std::fs::read_link(dir.join(l)) {
-                    o.paths.entry(t).or_insert_with(|| name.clone());
+                    o.paths.entry(t).or_insert(name_id);
                 }
             }
             // A script is closed once it is loaded, so its path is taken from the command line.
-            let args = std::fs::read_to_string(dir.join("cmdline")).unwrap_or_default();
-            for a in args.split('\0').filter(|a| a.starts_with('/') && a.len() < 400 && !a.contains([' ', '\n'])) {
-                o.paths.entry(a.into()).or_insert_with(|| name.clone());
+            if read_into(&dir.join("cmdline"), &mut buf) {
+                for a in buf.split('\0').filter(|a| a.starts_with('/') && a.len() < 400 && !a.contains([' ', '\n'])) {
+                    if !o.paths.contains_key(Path::new(a)) {
+                        o.paths.insert(a.into(), name_id);
+                    }
+                }
             }
             // Loaded libraries show up here, not among the open files.
-            for line in std::fs::read_to_string(dir.join("maps")).unwrap_or_default().lines() {
-                if let Some(i) = line.find('/') {
-                    let path = Path::new(&line[i..]);
-                    if !o.paths.contains_key(path) {
-                        o.paths.insert(path.into(), name.clone());
+            if read_into(&dir.join("maps"), &mut buf) {
+                for line in buf.lines() {
+                    if let Some(i) = line.find('/') {
+                        let path = Path::new(&line[i..]);
+                        if !o.paths.contains_key(path) {
+                            o.paths.insert(path.into(), name_id);
+                        }
                     }
                 }
             }
@@ -213,7 +238,7 @@ impl OpenFiles {
                         o.ghosts.push(json!({"path": gone, "size": size, "pid": pid, "process": name}));
                     }
                 } else {
-                    o.paths.entry(t).or_insert_with(|| name.clone());
+                    o.paths.entry(t).or_insert(name_id);
                 }
             }
         }
@@ -222,7 +247,11 @@ impl OpenFiles {
 
     /// Name of a program that uses `path` or something inside it.
     pub fn user_of(&self, path: &Path) -> Option<&str> {
-        self.paths.range(path.to_path_buf()..).next().filter(|(p, _)| p.starts_with(path)).map(|(_, n)| n.as_str())
+        self.paths
+            .range(path.to_path_buf()..)
+            .next()
+            .filter(|(p, _)| p.starts_with(path))
+            .map(|(_, &id)| self.names[id as usize].as_str())
     }
 
     /// For build output the whole project counts: Node closes its source files right after loading them.
@@ -266,8 +295,7 @@ fn dir_size(p: &str) -> u64 {
         .sum()
 }
 
-fn docker_df(kind: &str) -> Option<(u64, String)> {
-    let text = tool(30, &["docker", "system", "df", "--format", "{{json .}}"])?;
+fn docker_df_from(text: &str, kind: &str) -> Option<(u64, String)> {
     let row: Value = text.lines().filter_map(|l| serde_json::from_str(l).ok()).find(|v: &Value| v["Type"] == kind)?;
     let (total, active) = (row["TotalCount"].as_str()?, row["Active"].as_str()?);
     // Docker also reports shared layers as reclaimable, even when every image is in use.
@@ -286,35 +314,78 @@ fn old_snaps() -> Vec<(String, String)> {
         .collect()
 }
 
-/// Size and details for a command rule, or None when there is nothing to gain.
-pub fn probe(id: &str) -> Option<Value> {
+fn probe_val(pair: Option<(u64, String)>) -> Option<Value> {
+    let (size, note) = pair?;
+    (size >= 1 << 20).then(|| json!({"path": "", "size": size, "note": note}))
+}
+
+/// Runs all command probes in parallel and calls `docker system df` once instead of three times.
+pub fn probe_all() -> HashMap<&'static str, Value> {
     let root = unsafe { libc::geteuid() } == 0;
-    let (size, note) = match id {
-        "docker-builder" => docker_df("Build Cache")?,
-        "docker-containers" => docker_df("Containers")?,
-        "docker-images" => docker_df("Images")?,
-        "docker-dangling" => {
+    let mut out = HashMap::new();
+    std::thread::scope(|s| {
+        let h_docker_df = s.spawn(|| {
+            let text = tool(30, &["docker", "system", "df", "--format", "{{json .}}"])?;
+            let mut m = Vec::new();
+            for (id, kind) in [("docker-builder", "Build Cache"), ("docker-containers", "Containers"), ("docker-images", "Images")] {
+                if let Some(v) = probe_val(docker_df_from(&text, kind)) {
+                    m.push((id, v));
+                }
+            }
+            Some(m)
+        });
+        let h_dangling = s.spawn(|| {
             let text = tool(30, &["docker", "images", "-f", "dangling=true", "--format", "{{.Size}}"])?;
-            (text.lines().map(parse_size).sum(), format!("{} images, shared layers counted twice", text.lines().count()))
-        }
-        _ if !root => return None,
-        "sys-apt" => (dir_size("/var/cache/apt/archives"), "/var/cache/apt/archives".into()),
-        "sys-journal" => (dir_size("/var/log/journal").saturating_sub(JOURNAL_KEEP), "/var/log/journal".into()),
-        "sys-snap" => {
+            let size: u64 = text.lines().map(parse_size).sum();
+            probe_val(Some((size, format!("{} images, shared layers counted twice", text.lines().count()))))
+        });
+        let h_apt = s.spawn(|| {
+            root.then(|| probe_val(Some((dir_size("/var/cache/apt/archives"), "/var/cache/apt/archives".into())))).flatten()
+        });
+        let h_journal = s.spawn(|| {
+            root.then(|| probe_val(Some((dir_size("/var/log/journal").saturating_sub(JOURNAL_KEEP), "/var/log/journal".into())))).flatten()
+        });
+        let h_snap = s.spawn(|| {
+            if !root {
+                return None;
+            }
             let snaps = old_snaps();
-            let size = snaps.iter().filter_map(|(n, r)| std::fs::metadata(format!("/var/lib/snapd/snaps/{n}_{r}.snap")).ok());
-            (size.map(|m| m.blocks() * 512).sum(), snaps.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(", "))
-        }
-        "sys-autoremove" => {
+            let size: u64 = snaps
+                .iter()
+                .filter_map(|(n, r)| std::fs::metadata(format!("/var/lib/snapd/snaps/{n}_{r}.snap")).ok())
+                .map(|m| m.blocks() * 512)
+                .sum();
+            probe_val(Some((size, snaps.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(", "))))
+        });
+        let h_autoremove = s.spawn(|| {
+            if !root {
+                return None;
+            }
             let text = tool(40, &["apt-get", "--assume-no", "--purge", "autoremove"])?;
             let line = text.lines().find(|l| l.contains("disk space will be freed") || l.contains("Freed space:"))?;
             let at = line.find(|c: char| c.is_ascii_digit())?;
             let count = text.lines().find_map(|l| l.split_once(" to remove")?.0.split_whitespace().last());
-            (parse_size(&line[at..]), format!("packages to remove: {}", count.unwrap_or("?")))
+            probe_val(Some((parse_size(&line[at..]), format!("packages to remove: {}", count.unwrap_or("?")))))
+        });
+
+        if let Ok(Some(list)) = h_docker_df.join() {
+            for (id, v) in list {
+                out.insert(id, v);
+            }
         }
-        _ => return None,
-    };
-    (size >= 1 << 20).then(|| json!({"path": "", "size": size, "note": note}))
+        for (id, res) in [
+            ("docker-dangling", h_dangling.join()),
+            ("sys-apt", h_apt.join()),
+            ("sys-journal", h_journal.join()),
+            ("sys-snap", h_snap.join()),
+            ("sys-autoremove", h_autoremove.join()),
+        ] {
+            if let Ok(Some(v)) = res {
+                out.insert(id, v);
+            }
+        }
+    });
+    out
 }
 
 pub fn run_command(id: &str) -> Result<(), String> {

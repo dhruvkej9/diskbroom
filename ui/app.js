@@ -85,7 +85,30 @@ function route() {
 const current = () => state?.servers.find(x => x.id === view.id);
 
 /* Which scan the page was last drawn with. */
-let shown = null;
+let shown = null, eventSeq = 0, watchCtl = null;
+
+function stopWatch() {
+  if (watchCtl) { watchCtl.abort(); watchCtl = null; }
+}
+async function watchEvents() {
+  if (watchCtl || needLogin || document.hidden) return;
+  const ctl = watchCtl = new AbortController();
+  try {
+    while (!needLogin && !document.hidden && watchCtl === ctl) {
+      const ev = await api(`events?since=${eventSeq}`, undefined, 'GET', AbortSignal.any([ctl.signal, AbortSignal.timeout(35000)]));
+      if (watchCtl !== ctl) return;
+      if (ev.changed || (ev.seq && ev.seq !== eventSeq)) {
+        eventSeq = ev.seq || eventSeq;
+        await refresh();
+      }
+    }
+  } catch {
+    if (watchCtl === ctl) {
+      watchCtl = null;
+      if (!needLogin && !document.hidden) { clearTimeout(timer); timer = setTimeout(refresh, 3000); }
+    }
+  }
+}
 
 async function refresh() {
   clearTimeout(timer);
@@ -95,6 +118,7 @@ async function refresh() {
     const shape = v => JSON.stringify(v && v.servers.map(x => [x, x.status.phase, x.status.error].map((y, i) => i ? y : { ...y, status: 0 })));
     const same = shape(next) === shape(state);
     state = next;
+    if (next.seq) eventSeq = next.seq;
     needLogin = false;
     await loadScan();
     same && shown === scanKey && app.querySelector('.shell') ? tick() : render();
@@ -104,7 +128,9 @@ async function refresh() {
   }
   const busy = state?.servers.some(x => x.status.phase !== 'idle');
   clearTimeout(timer);
-  if (!needLogin) timer = setTimeout(refresh, document.hidden ? 60000 : failed ? 3000 : busy ? 1000 : 20000);
+  if (needLogin) stopWatch();
+  else if (failed) timer = setTimeout(refresh, 3000);
+  else if (!document.hidden) watchEvents();
   if (!failed && !needLogin && !busy) warm();
 }
 /* A full scan is fetched once and kept, so changing servers needs no wait. */
@@ -244,7 +270,20 @@ function layout(items, W, H) {
 /* ---- Selection ---- */
 const dayIndex = () => DAYS.indexOf(ui.days);
 /* What a cleanup already took away stays hidden until the next scan is done. */
-const isGone = (path, rule) => (current()?.gone || []).some(k => path ? path === k || path.startsWith(k + '/') : k === 'rule:' + rule);
+let goneRef = null, goneExact = null, goneDirs = [];
+function isGone(path, rule) {
+  const list = current()?.gone;
+  if (!list || !list.length) return false;
+  if (list !== goneRef) {
+    goneRef = list;
+    goneExact = new Set(list);
+    goneDirs = list.filter(k => !k.startsWith('rule:')).map(k => k + '/');
+  }
+  if (!path) return goneExact.has('rule:' + rule);
+  if (goneExact.has(path)) return true;
+  for (let i = 0; i < goneDirs.length; i++) if (path.startsWith(goneDirs[i])) return true;
+  return false;
+}
 const value = it => it.blocked || isGone(it.path, it.rule) ? 0 : it.older ? it.older[dayIndex()] : it.size;
 const keyOf = (rule, path) => rule + '|' + path;
 function pick(g, it, on) {
@@ -446,25 +485,37 @@ function summaryPanel() {
 const FULL = { calm: 'There is plenty of room, so only clear cases are selected.', watch: 'The disk is filling up, so more is selected.', urgent: 'The disk is almost full, so everything safe is selected.' };
 const isOn = p => ui.smart.get(keyOf(p.rule, p.path)) ?? p.on;
 function smartPanel() {
-  const all = plan.picks.filter(p => !isGone(p.path, p.rule)), chosen = all.filter(isOn), whole = chosen.filter(p => p.path && !p.days).map(p => p.path + '/'),
+  const all = plan.picks.filter(p => !isGone(p.path, p.rule)), show = ui.more ? all : all.slice(0, 6), busy = current()?.status.phase === 'clean';
+  const calc = () => {
+    const chosen = all.filter(isOn), whole = chosen.filter(p => p.path && !p.days).map(p => p.path + '/');
     /* Something inside a chosen folder goes with it. */
-    on = chosen.filter(p => !whole.some(w => p.path.startsWith(w))), total = on.reduce((a, p) => a + p.size, 0), show = ui.more ? all : all.slice(0, 6), busy = current()?.status.phase === 'clean';
+    const on = chosen.filter(p => !whole.some(w => p.path.startsWith(w)));
+    return { on, total: on.reduce((a, p) => a + p.size, 0) };
+  };
+  let cur = calc();
+  const goBtn = all.length > 0 && h('button', { className: 'btn main', 'data-k': 'smartgo', disabled: !cur.on.length || busy,
+    onclick: () => confirmClean(cur.on.map(p => ({ g: { id: p.rule, title: p.title, safe: p.safe }, it: { path: p.path }, v: p.size, days: p.days })), cur.total) }, icon('trash'), `Clean ${size(cur.total)}`);
   const facts = [
     plan.full_in_days != null && plan.full_in_days < 730 ? [h('b', {}, plan.full_in_days < 1 ? 'Full within a day' : `Full in about ${plan.full_in_days} ${plan.full_in_days === 1 ? 'day' : 'days'}`), ` at ${size(plan.per_day)} a day`] : plan.per_day != null && ['Used space is steady'],
     plan.growing[0] && [h('b', {}, plan.growing[0].title), ` grows ${size(plan.growing[0].per_day)} a day`],
     [plan.cleanups ? `Learned from ${plan.cleanups} past ${plan.cleanups === 1 ? 'cleanup' : 'cleanups'}` : 'Learns from what you clean and what you skip'],
   ].filter(Boolean);
   return h('section', { className: 'panel smart' },
-    h('div', { className: 'smhead' }, h('div', { className: 'grow' }, h('h2', {}, 'Smart pick for this server'), h('p', { className: 'dim small' }, all.length ? FULL[plan.level] : 'Nothing worth cleaning right now.')),
-      all.length > 0 && h('button', { className: 'btn main', 'data-k': 'smartgo', disabled: !on.length || busy, onclick: () => confirmClean(on.map(p => ({ g: { id: p.rule, title: p.title, safe: p.safe }, it: { path: p.path }, v: p.size, days: p.days })), total) }, icon('trash'), `Clean ${size(total)}`)),
+    h('div', { className: 'smhead' }, h('div', { className: 'grow' }, h('h2', {}, 'Smart pick for this server'), h('p', { className: 'dim small' }, all.length ? FULL[plan.level] : 'Nothing worth cleaning right now.')), goBtn),
     h('ul', {}, show.map(p => {
       const k = keyOf(p.rule, p.path);
-      return h('li', { className: isOn(p) ? '' : 'off' }, h('label', {},
-        h('input', { type: 'checkbox', 'data-k': 's' + k, checked: isOn(p), onchange: e => { ui.smart.set(k, e.target.checked); render(); } }),
+      const li = h('li', { className: isOn(p) ? '' : 'off' }, h('label', {},
+        h('input', { type: 'checkbox', 'data-k': 's' + k, checked: isOn(p), onchange: e => {
+          ui.smart.set(k, e.target.checked);
+          li.className = e.target.checked ? '' : 'off';
+          cur = calc();
+          if (goBtn) { goBtn.disabled = !cur.on.length || busy; goBtn.lastChild.textContent = `Clean ${size(cur.total)}`; }
+        } }),
         h('span', { className: 'body' }, h('span', { className: 'ttl' }, h('span', { className: 'dot', style: { background: `var(--${p.cat})` } }), p.title, tag(p.safe)),
           p.path && h('span', { className: 'mono small' }, p.path), h('span', { className: 'dim small' }, p.reasons.join(' · '))),
         h('span', { className: 'num' }, size(p.size))),
         h('button', { className: 'btn flat small', 'aria-label': `Always keep ${p.path || p.title}`, title: 'Never suggest or delete this here', onclick: setKeep(p.rule, p.path, true) }, 'Keep'));
+      return li;
     })),
     all.length > 6 && h('button', { className: 'btn flat', 'data-k': 'more', onclick: () => { ui.more = !ui.more; render(); } }, ui.more ? 'Show fewer' : `Show ${all.length - 6} more`),
     h('div', { className: 'facts small' }, facts.map(f => h('span', {}, f))),
@@ -522,23 +573,32 @@ function looseTools(g) {
     return h('button', { 'data-k': 'l' + name, 'aria-pressed': String(all), onclick: () => { for (const i of items) pick(g, i, !all); render(); } }, `${name} ${items.length}`);
   }));
 }
+function syncGroup(g, free, headBox, ul) {
+  const n = free.reduce((a, i) => a + (ui.picked.has(keyOf(g.id, i.path)) ? 1 : 0), 0);
+  headBox.checked = free.length > 0 && n === free.length;
+  headBox.indeterminate = n > 0 && n < free.length;
+  if (ul) for (const cb of ul.querySelectorAll('input[type="checkbox"]')) if (!cb.disabled) cb.checked = ui.picked.has(cb.dataset.p);
+  drawBar();
+}
 function groupRow(g, top) {
   const free = g.items.filter(i => value(i) > 0), on = free.filter(i => ui.picked.has(keyOf(g.id, i.path))), open = ui.open.has(g.id), single = g.how === 'command';
   const toggle = () => { open ? ui.open.delete(g.id) : ui.open.add(g.id); render(); };
+  let ul = null;
+  const headBox = h('input', { type: 'checkbox', 'data-k': 'g' + g.id, 'aria-label': `Select ${g.title}`, disabled: !free.length, checked: free.length > 0 && on.length === free.length, indeterminate: on.length > 0 && on.length < free.length,
+    onchange: e => { for (const i of free) pick(g, i, e.target.checked); if (g.id === 'home-loose') return render(); syncGroup(g, free, headBox, ul); for (const i of free) { const c = app.querySelector(`[data-k="${CSS.escape('c' + i.path)}"]`); if (c) c.checked = e.target.checked; } } });
+  ul = open && !single && h('ul', { className: 'items' }, [...g.items].sort((a, b) => value(b) - value(a)).map(i => h('li', {}, h('label', { className: value(i) ? '' : 'off' },
+      h('input', { type: 'checkbox', 'data-k': 'i' + g.id + i.path, 'data-p': keyOf(g.id, i.path), disabled: !value(i), checked: ui.picked.has(keyOf(g.id, i.path)), onchange: e => { pick(g, i, e.target.checked); if (g.id === 'home-loose') return render(); syncGroup(g, free, headBox, null); const c = app.querySelector(`[data-k="${CSS.escape('c' + i.path)}"]`); if (c) c.checked = e.target.checked; } }),
+      h('span', { className: 'mono' }, i.path, i.blocked && h('div', { className: 'small dim' }, 'Kept: ' + i.blocked)),
+      h('span', { className: 'dim small age' }, i.last ? `${verb(i)} ${ago(i.last)}` : ''),
+      h('span', { className: 'num', title: i.older ? `${size(i.size)} in total` : '' }, size(i.older ? value(i) : i.size))))));
   return h('div', { className: 'group' },
-    h('div', { className: 'ghead' },
-      h('input', { type: 'checkbox', 'data-k': 'g' + g.id, 'aria-label': `Select ${g.title}`, disabled: !free.length, checked: free.length > 0 && on.length === free.length, indeterminate: on.length > 0 && on.length < free.length, onchange: e => { for (const i of free) pick(g, i, e.target.checked); render(); } }),
+    h('div', { className: 'ghead' }, headBox,
       h(single ? 'div' : 'button', { className: 'name', onclick: !single && toggle }, h('span', { className: 'dot', title: CATS[g.cat], style: { background: `var(--${g.cat})` } }), h('span', {}, g.title), !single && h('span', { className: 'dim small num', style: { fontWeight: 450, flex: 'none' } }, g.items.length)),
       h('div', { className: 'size num' }, size(g.v)),
       !single && h('button', { className: 'open', 'data-k': 'o' + g.id, 'aria-expanded': String(open), 'aria-label': `Show items of ${g.title}`, onclick: toggle }, icon('chev')),
       h('div', { className: 'why' }, g.why, single && g.items[0].note && h('div', { className: 'small' }, g.items[0].note)),
       h('div', { className: 'share' }, h('i', { style: { width: 100 * g.v / top + '%', background: `var(--${g.cat})` } }))),
-    g.id === 'home-loose' && looseTools(g),
-    open && !single && h('ul', { className: 'items' }, [...g.items].sort((a, b) => value(b) - value(a)).map(i => h('li', {}, h('label', { className: value(i) ? '' : 'off' },
-      h('input', { type: 'checkbox', 'data-k': 'i' + g.id + i.path, disabled: !value(i), checked: ui.picked.has(keyOf(g.id, i.path)), onchange: e => { pick(g, i, e.target.checked); render(); } }),
-      h('span', { className: 'mono' }, i.path, i.blocked && h('div', { className: 'small dim' }, 'Kept: ' + i.blocked)),
-      h('span', { className: 'dim small age' }, i.last ? `${verb(i)} ${ago(i.last)}` : ''),
-      h('span', { className: 'num', title: i.older ? `${size(i.size)} in total` : '' }, size(i.older ? value(i) : i.size)))))));
+    g.id === 'home-loose' && looseTools(g), ul);
 }
 
 /* Hand-picked files and folders. The server checks each one again before deleting. */
@@ -793,7 +853,8 @@ function loginPage() {
 theme();
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', theme);
 addEventListener('hashchange', () => { const before = view?.id; render(); if (view.id !== before) { scrollTo(0, 0); refresh(); } });
-addEventListener('resize', () => { if (view?.tab === 'folders' && scan) drawMap(); if (view?.tab === 'charts' && scan) render(); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+let resizeRaf = 0;
+addEventListener('resize', () => { cancelAnimationFrame(resizeRaf); resizeRaf = requestAnimationFrame(() => { if (view?.tab === 'folders' && scan) drawMap(); if (view?.tab === 'charts' && scan) render(); }); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) stopWatch(); else refresh(); });
 view = route();
 refresh();
