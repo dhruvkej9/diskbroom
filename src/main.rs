@@ -1,6 +1,7 @@
 mod cache;
 mod clean;
 mod hub;
+mod pool;
 mod remote;
 mod rules;
 mod scan;
@@ -11,6 +12,10 @@ mod watch;
 
 use std::io::{BufRead, BufWriter, Write};
 use std::path::PathBuf;
+
+#[cfg(not(test))]
+#[global_allocator]
+static ALLOC: pool::Pool = pool::Pool;
 
 const HELP: &str = "\
 diskbroom - see what fills your servers' disks and clean it from a web page or the terminal
@@ -42,11 +47,15 @@ fn agent(args: &[String]) {
     unsafe { std::env::set_var("PATH", system::native_path(&std::env::var("PATH").unwrap_or_default())) };
     match args.first().map(String::as_str) {
         Some("scan") => {
+            // SAFETY: no other thread runs yet.
+            unsafe { pool::turn_on() };
             system::be_nice();
             let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
             scan::run(cpus.clamp(2, 4), args.get(1).is_some_and(|a| a == "full"), |v| emit(v));
         }
         Some("folder") => {
+            // SAFETY: no other thread runs yet.
+            unsafe { pool::turn_on() };
             system::be_nice();
             let line = std::io::stdin().lock().lines().map_while(Result::ok).find(|l| l.starts_with('{'));
             let req: serde_json::Value = line.and_then(|l| serde_json::from_str(&l).ok()).unwrap_or_default();

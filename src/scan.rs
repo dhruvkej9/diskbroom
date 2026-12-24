@@ -2,13 +2,14 @@
 //! Uses raw Linux openat/getdents64/fstatat syscalls, mmap folder cache, and optional fanotify dirty tracking.
 
 use crate::cache::{self, Folder, Sub};
+use crate::pool;
 use crate::rules::{How, Matcher, RULES, Rule};
 use crate::system::{self, Disk};
 use crate::watch;
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -176,7 +177,7 @@ struct Node {
 
 impl Node {
     fn sort_kids(&mut self) {
-        self.kids.sort_unstable_by_key(|k| Reverse(k.sum.bytes));
+        self.kids.sort_unstable_by(by_size);
         for k in &mut self.kids {
             if k.dir {
                 k.sort_kids();
@@ -293,7 +294,90 @@ struct SubEntry {
     meta: Option<Stat>,
 }
 
+/// Largest first. Names decide between equals, so the same folder always gives the same list.
+fn by_size(a: &Node, b: &Node) -> Ordering {
+    b.sum.bytes.cmp(&a.sum.bytes).then_with(|| a.name.cmp(&b.name))
+}
+
+/// The nodes of one folder that can still be shown. Without a limit that is all of them.
+///
+/// A close look shows the `limit` nodes with the most files, plus everything from 1 MB on, and of those the
+/// `2 * limit` largest. A folder can hold millions of files, so the others are dropped on the way.
+struct Best {
+    limit: usize,
+    /// The first `full` are the best so far, the worst of them last. New ones follow.
+    list: Vec<Node>,
+    full: usize,
+    /// From 1 MB on, but with too few files for `list`.
+    large: Vec<Node>,
+}
+
+impl Best {
+    fn new(limit: usize) -> Self {
+        Self { limit, list: Vec::new(), full: 0, large: Vec::new() }
+    }
+
+    /// Among nodes with as many files, those below 1 MB come first: the larger ones are shown anyway.
+    fn rank<'n>(sum: &Sum, name: &'n [u8]) -> (Reverse<u64>, bool, Reverse<u64>, &'n [u8]) {
+        (Reverse(sum.files), sum.bytes >= MB, Reverse(sum.bytes), name)
+    }
+
+    /// False when the node cannot be shown any more. Most files end here, before any memory is taken for them.
+    #[inline]
+    fn wants(&self, sum: &Sum, name: &[u8]) -> bool {
+        if self.full == 0 || sum.bytes >= MB {
+            return true;
+        }
+        let worst = &self.list[self.full - 1];
+        Self::rank(sum, name) < Self::rank(&worst.sum, worst.name.as_bytes())
+    }
+
+    #[inline]
+    fn push(&mut self, node: Node) {
+        self.list.push(node);
+        if self.list.len() >= self.limit.saturating_mul(2) {
+            self.trim();
+        }
+    }
+
+    fn trim(&mut self) {
+        let n = self.limit;
+        if self.list.len() <= n {
+            return;
+        }
+        self.list.select_nth_unstable_by(n - 1, |a, b| Self::rank(&a.sum, a.name.as_bytes()).cmp(&Self::rank(&b.sum, b.name.as_bytes())));
+        self.full = n;
+        self.large.extend(self.list.drain(n..).filter(|k| k.sum.bytes >= MB));
+        if self.large.len() > 2 * n {
+            self.large.select_nth_unstable_by(2 * n - 1, by_size);
+            self.large.truncate(2 * n);
+        }
+    }
+
+    fn merge(&mut self, other: Best) {
+        for n in other.list.into_iter().chain(other.large) {
+            if self.wants(&n.sum, n.name.as_bytes()) {
+                self.push(n);
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<Node> {
+        if self.limit != usize::MAX {
+            self.trim();
+            self.list.append(&mut self.large);
+            self.list.sort_unstable_by(by_size);
+            self.list.truncate(2 * self.limit);
+            self.list.shrink_to_fit();
+        }
+        self.list
+    }
+}
+
 struct Worker {
+    /// Sizes per kind, and progress not reported yet.
+    kinds: [u64; 9],
+    seen: (u64, u64),
     dent_buf: Vec<u8>,
     entries: Vec<(u64, usize, usize)>,
     hits: Vec<Hit>,
@@ -303,6 +387,8 @@ struct Worker {
 impl Worker {
     fn new() -> Self {
         Self {
+            kinds: [0; 9],
+            seen: (0, 0),
             dent_buf: vec![0u8; DENT_BUF],
             entries: Vec::with_capacity(512),
             hits: Vec::new(),
@@ -322,6 +408,9 @@ impl Worker {
 
     fn merge(&mut self, other: Worker) {
         self.hits.extend(other.hits);
+        for (a, b) in self.kinds.iter_mut().zip(other.kinds) {
+            *a += b;
+        }
         for Reverse((s, u, p)) in other.top {
             self.record_top(s, u, p);
         }
@@ -339,7 +428,6 @@ struct Ctx<'a> {
     bytes: AtomicU64,
     errors: AtomicU64,
     links: Mutex<HashSet<(u64, u64)>>,
-    kinds: [AtomicU64; 9],
     /// How many levels list everything in them, for the close look at one folder. 0 in a normal scan.
     detail: u32,
     old: Option<cache::Old>,
@@ -411,7 +499,7 @@ impl Ctx<'_> {
         at: Place,
         sum: &mut Sum,
         kinds: &mut [u64; 9],
-        nodes: &mut Vec<Node>,
+        nodes: &mut Best,
         worker: &mut Worker,
     ) {
         let os_name = OsStr::from_bytes(name);
@@ -435,7 +523,7 @@ impl Ctx<'_> {
                 worker.hits.push(Hit { rule: self.matcher.loose, path, dir: false, sum: one });
             }
         }
-        if size >= self.min_node && (at.depth < self.detail || self.detail == 0) {
+        if size >= self.min_node && (at.depth < self.detail || self.detail == 0) && nodes.wants(&one, name) {
             nodes.push(Node { name: os_name.to_string_lossy().into(), sum: one, dir: false, kids: vec![] });
         }
         if size >= MB && is_file {
@@ -447,6 +535,12 @@ impl Ctx<'_> {
             }
             worker.record_top(size, one.used, path);
         }
+    }
+
+    fn report(&self, w: &mut Worker) {
+        let (files, bytes) = std::mem::take(&mut w.seen);
+        self.files.fetch_add(files, Relaxed);
+        self.bytes.fetch_add(bytes, Relaxed);
     }
 
     /// Files a scan must always ask the disk about: a program can hold one open and write to it,
@@ -501,7 +595,7 @@ impl Ctx<'_> {
         at: Place,
         sum: &mut Sum,
         kinds: &mut [u64; 9],
-        nodes: &mut Vec<Node>,
+        nodes: &mut Best,
         worker: &mut Worker,
     ) -> Option<(Vec<SubEntry>, &'o [u8])> {
         let old = self.old.as_ref()?;
@@ -570,7 +664,11 @@ impl Ctx<'_> {
         worker: &mut Worker,
     ) -> (Sum, Vec<Node>) {
         let mut sum = Sum::default();
-        let mut nodes = Vec::new();
+        let mut nodes = Best::new(match (self.detail, depth) {
+            (0, _) => usize::MAX,
+            (_, 0) => MAX_KIDS,
+            _ => MAX_KIDS_BELOW,
+        });
         let mut kinds = [0u64; 9];
         let home = !claimed && depth < 4 && self.matcher.homes.iter().any(|h| Path::new(h) == dir);
         let listed = depth < self.detail || home;
@@ -581,7 +679,7 @@ impl Ctx<'_> {
         if !watch_clean && meta.is_none() {
             meta = lstat_path(dir);
             if meta.is_none() {
-                return (sum, nodes);
+                return (sum, nodes.finish());
             }
         }
 
@@ -613,7 +711,7 @@ impl Ctx<'_> {
                 Some(m) => m,
                 None => match lstat_path(dir) {
                     Some(m) => m,
-                    None => return (sum, nodes),
+                    None => return (sum, nodes.finish()),
                 },
             };
             // A folder that changed a moment ago may change again with the same time stamp.
@@ -622,9 +720,11 @@ impl Ctx<'_> {
             let (mut calm, mut calm_kinds, mut live) = (Sum::default(), [0u64; 9], Vec::new());
             let Some(fd) = open_dir(dir) else {
                 self.errors.fetch_add(1, Relaxed);
-                return (sum, nodes);
+                return (sum, nodes.finish());
             };
             let dirfd = fd.as_raw_fd();
+            // Only a scan of everything writes the cache.
+            let caches = self.detail == 0;
             // Taken out while files are added to the worker, and given back before the subfolders need them.
             let (mut dent_buf, mut entries) = (std::mem::take(&mut worker.dent_buf), std::mem::take(&mut worker.entries));
 
@@ -690,7 +790,9 @@ impl Ctx<'_> {
                         continue;
                     }
                     if self.is_live(&cm) {
-                        live.push(name_bytes.to_vec());
+                        if caches {
+                            live.push(name_bytes.to_vec());
+                        }
                         self.file(dir, name_bytes, &cm, at, &mut sum, &mut kinds, &mut nodes, worker);
                     } else {
                         self.file(dir, name_bytes, &cm, at, &mut calm, &mut calm_kinds, &mut nodes, worker);
@@ -705,25 +807,27 @@ impl Ctx<'_> {
             for (k, v) in kinds.iter_mut().zip(calm_kinds) {
                 *k += v;
             }
-            if quiet && !holds_mounts {
+            if caches && quiet && !holds_mounts {
                 self.remember(&m, &calm, calm_kinds, &found_subs, live);
             }
             found_subs
         };
 
-        self.files.fetch_add(sum.files, Relaxed);
-        self.bytes.fetch_add(sum.bytes, Relaxed);
-        for (k, v) in self.kinds.iter().zip(kinds) {
-            if v > 0 {
-                k.fetch_add(v, Relaxed);
-            }
+        for (k, v) in worker.kinds.iter_mut().zip(kinds) {
+            *k += v;
+        }
+        // Reported in larger steps, or the threads would wait for each other here.
+        worker.seen.0 += sum.files;
+        worker.seen.1 += sum.bytes;
+        if worker.seen.0 > 4096 {
+            self.report(worker);
         }
 
         // Build output says nothing about when a project was last used, so its dates stay out.
         let mut outputs: Vec<Hit> = Vec::new();
         let next = AtomicUsize::new(0);
         let run_subs = |w: &mut Worker| {
-            let (mut s, mut n, mut out) = (Sum::default(), Vec::new(), Vec::new());
+            let (mut s, mut n, mut out) = (Sum::default(), Best::new(nodes.limit), Vec::new());
             while let Some(sub_ent) = subs.get(next.fetch_add(1, Relaxed)) {
                 let path = dir.join(&sub_ent.name);
                 let rule = if claimed { None } else { self.matcher.find_known(&path, Some(false)) };
@@ -746,7 +850,10 @@ impl Ctx<'_> {
                 }
                 let output = rule.is_some_and(|r| !r.beside.is_empty());
                 s.add(&if output { Sum { newest: 0, used: 0, idle: 0, read: 0, ..sub } } else { sub });
-                if (sub.bytes >= self.min_node || sub.files >= CROWD) && (depth < self.detail || self.detail == 0) {
+                if (sub.bytes >= self.min_node || sub.files >= CROWD)
+                    && (depth < self.detail || self.detail == 0)
+                    && n.wants(&sub, sub_ent.name.as_bytes())
+                {
                     n.push(Node { name: sub_ent.name.to_string_lossy().into(), sum: sub, dir: true, kids });
                 }
                 if let Some(rule) = rule.filter(|r| sub.bytes >= r.min) {
@@ -766,7 +873,9 @@ impl Ctx<'_> {
                 let h = std::thread::Builder::new().stack_size(STACK).spawn_scoped(sc, || {
                     let mut hw = Worker::new();
                     let part = run_subs(&mut hw);
+                    self.report(&mut hw);
                     self.spare.fetch_add(1, Relaxed);
+                    pool::leave();
                     (part, hw)
                 });
                 let p1 = run_subs(worker);
@@ -774,22 +883,22 @@ impl Ctx<'_> {
                 (p1, p2)
             });
             sum.add(&p1.0);
-            nodes.extend(p1.1);
+            nodes.merge(p1.1);
             outputs.extend(p1.2);
             if let Some(((s, n, out), hw)) = p2 {
                 sum.add(&s);
-                nodes.extend(n);
+                nodes.merge(n);
                 outputs.extend(out);
                 worker.merge(hw);
             }
         } else {
             let (s, n, out) = run_subs(worker);
             sum.add(&s);
-            nodes.extend(n);
+            nodes.merge(n);
             outputs.extend(out);
         }
         if depth >= DEEPEST {
-            nodes.clear();
+            nodes = Best::new(1);
         }
         // Release subs memory before returning up the recursion.
         subs.clear();
@@ -800,7 +909,7 @@ impl Ctx<'_> {
                 worker.hits.push(h);
             }
         }
-        (sum, nodes)
+        (sum, nodes.finish())
     }
 }
 
@@ -867,7 +976,6 @@ pub fn run(threads: usize, full: bool, emit: impl Fn(&Out<'_>) + Sync) {
         bytes: AtomicU64::new(0),
         errors: AtomicU64::new(0),
         links: Mutex::default(),
-        kinds: Default::default(),
         detail: 0,
         old,
         dirty,
@@ -881,7 +989,7 @@ pub fn run(threads: usize, full: bool, emit: impl Fn(&Out<'_>) + Sync) {
         ctx.min_node = (d.used / 10_000).max(MB);
         let done = AtomicBool::new(false);
         let ctx = &ctx;
-        let (sum, kids, w) = std::thread::scope(|s| {
+        let (sum, kids, mut w) = std::thread::scope(|s| {
             let ticker = s.spawn(|| {
                 while !done.load(Relaxed) {
                     emit(&Out::Progress(ProgressOut {
@@ -909,6 +1017,7 @@ pub fn run(threads: usize, full: bool, emit: impl Fn(&Out<'_>) + Sync) {
             ticker.thread().unpark();
             r
         });
+        ctx.report(&mut w);
         total.add(&sum);
         root_worker.merge(w);
         let mut node = Node { name: d.mount.to_string_lossy().into(), sum, dir: true, kids };
@@ -971,7 +1080,7 @@ pub fn run(threads: usize, full: bool, emit: impl Fn(&Out<'_>) + Sync) {
         .into_iter()
         .map(|Reverse((size, last, p))| TopOut { path: p.to_string_lossy().into_owned(), size, last })
         .collect();
-    let kinds: Vec<KindOut> = KINDS.iter().zip(&ctx.kinds).map(|(&name, v)| KindOut { name, size: v.load(Relaxed) }).collect();
+    let kinds: Vec<KindOut> = KINDS.iter().zip(root_worker.kinds).map(|(&name, size)| KindOut { name, size }).collect();
     let disks = system::disks(&mounts);
     emit(&Out::Result(ResultOut {
         t: "result",
@@ -1025,7 +1134,6 @@ pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Out<'_>) + Sync) -> Re
         bytes: AtomicU64::new(0),
         errors: AtomicU64::new(0),
         links: Mutex::default(),
-        kinds: Default::default(),
         detail: 2,
         old,
         dirty: None,
@@ -1033,7 +1141,7 @@ pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Out<'_>) + Sync) -> Re
     };
     let in_git = path.components().any(|c| c.as_os_str() == ".git");
     // A deep tree needs more stack than the main thread has.
-    let (sum, mut kids, worker) = std::thread::scope(|s| {
+    let (sum, kids, worker) = std::thread::scope(|s| {
         let walk = std::thread::Builder::new().stack_size(STACK).spawn_scoped(s, || {
             let mut w = Worker::new();
             let (sum, kids) = ctx.walk(path, meta.dev, meta.ino, Some(meta), true, 0, in_git, &mut w);
@@ -1042,15 +1150,6 @@ pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Out<'_>) + Sync) -> Re
         walk.ok().and_then(|h| h.join().ok())
     })
     .ok_or("The folder could not be read.")?;
-    let largest = |v: &mut Vec<Node>, n: usize| {
-        v.sort_unstable_by_key(|k| Reverse(k.sum.files));
-        let more = v.split_off(n.min(v.len()));
-        v.extend(more.into_iter().filter(|k| k.sum.bytes >= MB));
-        v.sort_unstable_by_key(|k| Reverse(k.sum.bytes));
-        v.truncate(2 * n);
-    };
-    largest(&mut kids, MAX_KIDS);
-    kids.iter_mut().for_each(|k| largest(&mut k.kids, MAX_KIDS_BELOW));
     let mut top = worker.top.into_vec();
     top.sort_unstable();
     let top: Vec<TopOut> = top
@@ -1058,7 +1157,7 @@ pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Out<'_>) + Sync) -> Re
         .take(20)
         .map(|Reverse((size, last, p))| TopOut { path: p.to_string_lossy().into_owned(), size, last })
         .collect();
-    let kinds: Vec<KindOut> = KINDS.iter().zip(&ctx.kinds).map(|(&name, v)| KindOut { name, size: v.load(Relaxed) }).collect();
+    let kinds: Vec<KindOut> = KINDS.iter().zip(worker.kinds).map(|(&name, size)| KindOut { name, size }).collect();
     let mut node = Node { name: path.file_name().map_or("/".into(), |n| n.to_string_lossy().into()), sum, dir: true, kids };
     node.sort_kids();
     emit(&Out::Folder(FolderOut {
@@ -1108,7 +1207,6 @@ mod tests {
             bytes: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             links: Mutex::default(),
-            kinds: Default::default(),
             detail: 0,
             old: None,
             dirty: None,
@@ -1154,7 +1252,6 @@ mod tests {
                 bytes: AtomicU64::new(0),
                 errors: AtomicU64::new(0),
                 links: Mutex::default(),
-                kinds: Default::default(),
                 detail: 0,
                 old,
                 dirty: None,
@@ -1166,7 +1263,7 @@ mod tests {
             assert_eq!(nodes.len(), 1);
             serde_json::from_str::<Value>(&serde_json::to_string(&json!({"trees": [{"c": nodes}]})).unwrap()).unwrap();
             ctx.new.lock().unwrap().take().unwrap().finish().unwrap();
-            (s.bytes, s.files, s.older, s.newest, s.used, ctx.kinds.map(|k| k.into_inner()))
+            (s.bytes, s.files, s.older, s.newest, s.used, w.kinds)
         };
         let first = go();
         assert_eq!(first.1, 3);
@@ -1194,6 +1291,45 @@ mod tests {
         std::process::Command::new("rm").arg("-rf").arg(&root).status().unwrap();
         r.unwrap();
         assert_eq!(out.into_inner().unwrap()["node"]["f"], 1);
+    }
+
+    #[test]
+    fn a_bounded_list_equals_sorting_everything() {
+        let mut x = 7u64;
+        let mut rnd = |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        for round in 0..400 {
+            let limit = 1 + rnd(12) as usize;
+            let mut all: Vec<Node> = (0..rnd(200))
+                .map(|i| {
+                    // Few different values, so that many are equal.
+                    let bytes = rnd(4) * 4096 + rnd(3) / 2 * (MB + rnd(3) * 4096);
+                    let sum = Sum { files: rnd(4), bytes, ..Default::default() };
+                    Node { name: format!("n{i}").into(), sum, dir: false, kids: vec![] }
+                })
+                .collect();
+            let (mut one, mut two) = (Best::new(limit), Best::new(limit));
+            for n in &all {
+                let part = if round % 2 == 0 || rnd(2) == 0 { &mut one } else { &mut two };
+                if part.wants(&n.sum, n.name.as_bytes()) {
+                    part.push(Node { name: n.name.clone(), sum: n.sum, dir: false, kids: vec![] });
+                }
+                assert!(part.list.len() <= 2 * limit && part.large.len() <= 3 * limit);
+            }
+            one.merge(two);
+            let got: Vec<_> = one.finish().into_iter().map(|n| n.name).collect();
+            all.sort_by(|a, b| {
+                let rank = |k: &Node| (Reverse(k.sum.files), k.sum.bytes >= MB, Reverse(k.sum.bytes));
+                rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name))
+            });
+            let rest = all.split_off(limit.min(all.len()));
+            all.extend(rest.into_iter().filter(|k| k.sum.bytes >= MB));
+            all.sort_by(by_size);
+            all.truncate(2 * limit);
+            assert_eq!(got, all.into_iter().map(|n| n.name).collect::<Vec<_>>());
+        }
     }
 
     #[test]
@@ -1321,7 +1457,6 @@ mod tests {
                 bytes: AtomicU64::new(0),
                 errors: AtomicU64::new(0),
                 links: Mutex::default(),
-                kinds: Default::default(),
                 detail: 0,
                 old,
                 dirty,
@@ -1333,7 +1468,7 @@ mod tests {
             ctx.new.lock().unwrap().take().unwrap().finish().unwrap();
             let mut top: Vec<_> = w.top.into_vec().into_iter().map(|Reverse((sz, _, p))| (sz, p)).collect();
             top.sort();
-            (s.bytes, s.files, s.older, ctx.kinds.map(|k| k.into_inner()), top)
+            (s.bytes, s.files, s.older, w.kinds, top)
         };
 
         let full = run_once(false);

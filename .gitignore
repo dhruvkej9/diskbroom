@@ -2,3 +2,4 @@
 /dist
 /bench/tui/*/target
 *.local.md
+bench/suite/launch
