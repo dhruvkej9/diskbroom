@@ -1,5 +1,5 @@
 {
- "date": "2026-12-24T17:45:27+00:00",
+ "date": "2026-12-24T17:49:05+00:00",
  "kernel": "7.0.0-1020-azure",
  "arch": "aarch64",
  "cores": 4,
@@ -14,36 +14,36 @@
      "ops": 2401,
      "ops_per_s": 40.02,
      "p50_ms": 0.012,
-     "p95_ms": 0.031,
-     "p99_ms": 0.038
+     "p95_ms": 0.056,
+     "p99_ms": 0.068
     },
     "log_write": {
      "ops": 24001,
      "ops_per_s": 400.02,
      "p50_ms": 0.001,
-     "p95_ms": 0.004,
-     "p99_ms": 0.011
+     "p95_ms": 0.003,
+     "p99_ms": 0.007
     },
     "unpack": {
      "ops": 301,
      "ops_per_s": 5.02,
-     "p50_ms": 1.417,
-     "p95_ms": 1.639,
-     "p99_ms": 1.839
+     "p50_ms": 1.616,
+     "p95_ms": 1.874,
+     "p99_ms": 2.052
     },
     "delete": {
      "ops": 300,
      "ops_per_s": 5.0,
-     "p50_ms": 0.5,
-     "p95_ms": 0.751,
-     "p99_ms": 0.958
+     "p50_ms": 0.704,
+     "p95_ms": 0.98,
+     "p99_ms": 1.448
     },
     "compile": {
      "ops": 241,
      "ops_per_s": 4.02,
-     "p50_ms": 9.007,
-     "p95_ms": 9.43,
-     "p99_ms": 12.388
+     "p50_ms": 10.625,
+     "p95_ms": 11.548,
+     "p99_ms": 15.56
     }
    },
    "watcher_cpu_ms": 0.0,
@@ -53,46 +53,46 @@
    "quick_scans": [
     {
      "ok": true,
-     "wall_ms": 265.75,
-     "total_bytes": 3031040,
+     "wall_ms": 276.29,
+     "total_bytes": 3035136,
      "quick": true
     },
     {
      "ok": true,
-     "wall_ms": 187.1,
-     "total_bytes": 5697536,
+     "wall_ms": 268.58,
+     "total_bytes": 5722112,
      "quick": true
     },
     {
      "ok": true,
-     "wall_ms": 264.36,
-     "total_bytes": 7421952,
+     "wall_ms": 268.09,
+     "total_bytes": 7434240,
      "quick": true
     },
     {
      "ok": true,
-     "wall_ms": 214.83,
-     "total_bytes": 8404992,
+     "wall_ms": 274.92,
+     "total_bytes": 8417280,
      "quick": true
     },
     {
      "ok": true,
-     "wall_ms": 266.95,
-     "total_bytes": 9404416,
+     "wall_ms": 210.02,
+     "total_bytes": 9416704,
      "quick": true
     }
    ],
-   "quick_scan_median_ms": 264.4,
-   "quick_scan_p95_ms": 266.7,
+   "quick_scan_median_ms": 268.6,
+   "quick_scan_p95_ms": 276.0,
    "final_quick": {
     "ok": true,
-    "wall_ms": 267.76,
+    "wall_ms": 203.25,
     "total_bytes": 6107136,
     "quick": true
    },
    "final_full": {
     "ok": true,
-    "wall_ms": 596.32,
+    "wall_ms": 618.62,
     "total_bytes": 6107136,
     "quick": false
    },
@@ -105,86 +105,86 @@
     "db_commit": {
      "ops": 2401,
      "ops_per_s": 40.02,
-     "p50_ms": 0.014,
-     "p95_ms": 0.032,
-     "p99_ms": 0.04
+     "p50_ms": 0.012,
+     "p95_ms": 0.06,
+     "p99_ms": 0.082
     },
     "log_write": {
      "ops": 24001,
      "ops_per_s": 400.02,
      "p50_ms": 0.001,
-     "p95_ms": 0.005,
-     "p99_ms": 0.011
+     "p95_ms": 0.004,
+     "p99_ms": 0.008
     },
     "unpack": {
      "ops": 301,
      "ops_per_s": 5.02,
-     "p50_ms": 1.505,
-     "p95_ms": 1.679,
-     "p99_ms": 1.877
+     "p50_ms": 1.654,
+     "p95_ms": 1.855,
+     "p99_ms": 1.958
     },
     "delete": {
      "ops": 300,
      "ops_per_s": 5.0,
-     "p50_ms": 0.549,
-     "p95_ms": 0.782,
-     "p99_ms": 1.148
+     "p50_ms": 0.746,
+     "p95_ms": 0.923,
+     "p99_ms": 1.035
     },
     "compile": {
      "ops": 241,
      "ops_per_s": 4.02,
-     "p50_ms": 9.097,
-     "p95_ms": 9.67,
-     "p99_ms": 16.531
+     "p50_ms": 10.627,
+     "p95_ms": 10.975,
+     "p99_ms": 15.566
     }
    },
-   "watcher_cpu_ms": 60.0,
+   "watcher_cpu_ms": 80.0,
    "watcher_pss_peak_mb": 1.92,
-   "watcher_rss_peak_mb": 3.28,
+   "watcher_rss_peak_mb": 3.27,
    "lost_events": 0,
    "quick_scans": [
     {
      "ok": true,
-     "wall_ms": 165.03,
+     "wall_ms": 169.62,
      "total_bytes": 3010560,
      "quick": true
     },
     {
      "ok": true,
-     "wall_ms": 168.26,
+     "wall_ms": 165.23,
      "total_bytes": 5668864,
      "quick": true
     },
     {
      "ok": true,
-     "wall_ms": 166.26,
-     "total_bytes": 7401472,
+     "wall_ms": 164.15,
+     "total_bytes": 7405568,
      "quick": true
     },
     {
      "ok": true,
-     "wall_ms": 163.63,
+     "wall_ms": 156.08,
      "total_bytes": 8380416,
      "quick": true
     },
     {
      "ok": true,
-     "wall_ms": 162.73,
+     "wall_ms": 159.86,
      "total_bytes": 9371648,
      "quick": true
     }
    ],
-   "quick_scan_median_ms": 165.0,
-   "quick_scan_p95_ms": 167.9,
+   "quick_scan_median_ms": 164.2,
+   "quick_scan_p95_ms": 168.7,
    "final_quick": {
     "ok": true,
-    "wall_ms": 165.77,
+    "wall_ms": 166.13,
     "total_bytes": 6107136,
     "quick": true
    },
    "final_full": {
     "ok": true,
-    "wall_ms": 573.99,
+    "wall_ms": 609.66,
     "total_bytes": 6107136,
     "quick": false
    },
@@ -197,86 +197,86 @@
     "db_commit": {
      "ops": 2401,
      "ops_per_s": 40.02,
-     "p50_ms": 0.014,
-     "p95_ms": 0.031,
-     "p99_ms": 0.039
+     "p50_ms": 0.012,
+     "p95_ms": 0.059,
+     "p99_ms": 0.073
     },
     "log_write": {
      "ops": 24001,
      "ops_per_s": 400.02,
-     "p50_ms": 0.001,
-     "p95_ms": 0.005,
-     "p99_ms": 0.011
+     "p50_ms": 0.002,
+     "p95_ms": 0.004,
+     "p99_ms": 0.007
     },
     "unpack": {
      "ops": 301,
      "ops_per_s": 5.02,
-     "p50_ms": 1.451,
-     "p95_ms": 1.638,
-     "p99_ms": 1.692
+     "p50_ms": 1.643,
+     "p95_ms": 1.857,
+     "p99_ms": 1.963
     },
     "delete": {
      "ops": 300,
      "ops_per_s": 5.0,
-     "p50_ms": 0.486,
-     "p95_ms": 0.637,
-     "p99_ms": 0.739
+     "p50_ms": 0.733,
+     "p95_ms": 0.916,
+     "p99_ms": 1.034
     },
     "compile": {
-     "ops": 241,
-     "ops_per_s": 4.02,
-     "p50_ms": 9.037,
-     "p95_ms": 10.314,
-     "p99_ms": 21.952
+     "ops": 240,
+     "ops_per_s": 4.0,
+     "p50_ms": 10.71,
+     "p95_ms": 11.859,
+     "p99_ms": 15.892
     }
    },
-   "watcher_cpu_ms": 60.0,
-   "watcher_pss_peak_mb": 1.91,
-   "watcher_rss_peak_mb": 3.28,
-   "lost_events": 0,
+   "watcher_cpu_ms": 80.0,
+   "watcher_pss_peak_mb": 1.92,
+   "watcher_rss_peak_mb": 3.27,
+   "lost_events": 1,
    "quick_scans": [
     {
      "ok": true,
-     "wall_ms": 175.32,
+     "wall_ms": 180.19,
      "total_bytes": 3010560,
      "quick": true
     },
     {
      "ok": true,
-     "wall_ms": 257.43,
-     "total_bytes": 5689344,
+     "wall_ms": 169.51,
+     "total_bytes": 5668864,
      "quick": true
     },
     {
      "ok": true,
-     "wall_ms": 179.8,
-     "total_bytes": 7413760,
+     "wall_ms": 184.55,
+     "total_bytes": 7405568,
      "quick": true
     },
     {
      "ok": true,
-     "wall_ms": 187.34,
-     "total_bytes": 8388608,
+     "wall_ms": 263.38,
+     "total_bytes": 8392704,
      "quick": true
     },
     {
      "ok": true,
-     "wall_ms": 175.25,
+     "wall_ms": 179.9,
      "total_bytes": 9388032,
      "quick": true
     }
    ],
-   "quick_scan_median_ms": 179.8,
-   "quick_scan_p95_ms": 243.4,
+   "quick_scan_median_ms": 180.2,
+   "quick_scan_p95_ms": 247.6,
    "final_quick": {
     "ok": true,
-    "wall_ms": 175.95,
+    "wall_ms": 269.2,
     "total_bytes": 6107136,
     "quick": true
    },
    "final_full": {
     "ok": true,
-    "wall_ms": 563.8,
+    "wall_ms": 646.42,
     "total_bytes": 6107136,
     "quick": false
    },
