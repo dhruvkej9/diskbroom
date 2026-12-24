@@ -542,7 +542,8 @@ async fn plan(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<Re
         return Ok(([(header::CONTENT_TYPE, "application/json")], Body::from(json_str.as_bytes().to_vec())).into_response());
     }
     let raw = std::fs::read(hub.scan_path(&id)).map_err(|_| none())?;
-    let scan: smart::Scan = serde_json::from_slice(&raw).map_err(|_| none())?;
+    let scan: smart::Scan = serde_json::from_slice(&raw)
+        .map_err(|e| Fail(StatusCode::INTERNAL_SERVER_ERROR, format!("The saved scan cannot be read, scan again: {e}")))?;
     let body = Arc::new(serde_json::to_string(&smart::plan(&scan, &hub.history(&id), hub.keep(&id))).map_err(|_| none())?);
     hub.with(&id, |e| e.plan_json = Some(body.clone()));
     Ok(([(header::CONTENT_TYPE, "application/json")], Body::from(body.as_bytes().to_vec())).into_response())

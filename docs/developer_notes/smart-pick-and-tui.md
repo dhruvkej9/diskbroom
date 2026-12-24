@@ -58,7 +58,7 @@ sequenceDiagram
 - Every clickable place is saved while drawing, with the key it stands for. A click sends that key, so mouse and keyboard share one path.
 - A mouse move only redraws when it reaches another item.
 - A test sends 4,000 random keys, clicks and window sizes.
-- State is asked for every second while a job runs and every 10 seconds otherwise.
+- `/api/events` answers as soon as something changes, then the state is read again. A timer steps in when that fails.
 - Colors come from the 256-color palette, which works over SSH where true color is seldom announced.
 - With its own hub, leaving during a job asks first, because the job would end.
 

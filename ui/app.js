@@ -100,6 +100,8 @@ async function watchEvents() {
       if (ev.changed || (ev.seq && ev.seq !== eventSeq)) {
         eventSeq = ev.seq || eventSeq;
         await refresh();
+        /* A running job reports often. Twice a second is enough to look live. */
+        await new Promise(r => setTimeout(r, 500));
       }
     }
   } catch {

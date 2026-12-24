@@ -125,9 +125,9 @@ impl Folder {
             *o = f.bytes.checked_sub(take(&mut b)?.checked_mul(512)?)?;
         }
         let used = take(&mut b)?;
-        for i in 0..9 {
+        for (i, k) in f.kinds.iter_mut().enumerate() {
             if (used >> i) & 1 == 1 {
-                f.kinds[i] = take(&mut b)?.checked_mul(512)?;
+                *k = take(&mut b)?.checked_mul(512)?;
             }
         }
         let sub_count = take(&mut b)? as usize;

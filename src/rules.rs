@@ -541,6 +541,23 @@ pub fn program(path: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_name_index_finds_what_reading_the_whole_table_finds() {
+        let m = Matcher::new(vec!["/home/me".into()]);
+        let mut hits = 0;
+        for pat in RULES.iter().flat_map(|r| r.pats) {
+            for fill in ["x", "1.2.3", "a.log", "node_modules"] {
+                let p = pat.replacen("~/", "/home/me/", 1).replacen("**/", "/home/me/work/", 1).replace('*', fill);
+                for p in [p.clone(), format!("{p}/target"), format!("{p}x")] {
+                    let slow = RULES.iter().find(|r| m.check(r, Path::new(&p))).map(|r| r.id);
+                    assert_eq!(m.find(Path::new(&p)).map(|r| r.id), slow, "{p}");
+                    hits += usize::from(slow.is_some());
+                }
+            }
+        }
+        assert!(hits > 300, "{hits}");
+    }
+
     fn m() -> Matcher {
         Matcher::new(vec!["/home/u".into(), "/root".into()])
     }

@@ -24,7 +24,7 @@ diskbroom - see what fills your servers' disks and clean it from a web page or t
   diskbroom token          print the access token
   diskbroom agent scan     scan this machine, JSON to stdout
   diskbroom agent scan full  the same, but reads every file again
-  diskbroom agent watch    watch dirty folders via fanotify for near-instant quick scans
+  diskbroom agent watch    remember which folders change, for faster quick scans (needs root)
   diskbroom --version
 ";
 
@@ -60,12 +60,11 @@ fn agent(args: &[String]) {
             // Skips a sudo password line that sudo did not need to read.
             let line = std::io::stdin().lock().lines().map_while(Result::ok).find(|l| l.starts_with('{'));
             match line.map(|l| serde_json::from_str(&l)) {
-                Some(Ok(req)) => clean::run(req, |v| emit(v)),
+                Some(Ok(req)) => clean::run(req, emit),
                 _ => fail("bad request"),
             }
         }
         Some("watch") => {
-            system::be_nice();
             if let Err(e) = watch::run() {
                 fail(&format!("diskbroom watch: {e}"));
             }

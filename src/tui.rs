@@ -1673,6 +1673,7 @@ fn poll(client: &Client, tx: &Sender<Msg>, woken: &Receiver<()>) {
         }
         while woken.try_recv().is_ok() {}
         if seq > 0 && client.get_timeout(&format!("events?since={seq}"), 30).is_ok() {
+            std::thread::sleep(Duration::from_millis(if busy { 300 } else { 0 }));
             continue;
         }
         let _ = woken.recv_timeout(Duration::from_secs(if busy { 1 } else { 10 }));

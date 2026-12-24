@@ -28,8 +28,12 @@ const MAX_ITEMS: usize = 300;
 const MAX_LOOSE: usize = 2000;
 /// A folder with this many files is shown however small it is.
 const CROWD: u64 = 3000;
+/// Folders below this level are only counted. JSON readers stop at 128 levels and a folder takes two.
+const DEEPEST: u32 = 48;
 /// Buffer size for getdents64 per worker thread.
 const DENT_BUF: usize = 64 << 10;
+/// A path can hold 2,000 nested folders. Only the part that is used takes memory.
+const STACK: usize = 32 << 20;
 pub const KINDS: [&str; 9] = ["Video & audio", "Images", "Archives", "Databases", "Logs", "Code & text", "Programs & libraries", "AI models", "Other"];
 
 #[derive(Clone, Copy)]
@@ -47,30 +51,32 @@ struct Stat {
 }
 
 impl Stat {
+    // The link count is 32 bits wide on arm64 and 64 on x86_64.
+    #[allow(clippy::unnecessary_cast)]
     #[inline]
     fn from_libc(st: &libc::stat) -> Self {
         Self {
-            dev: st.st_dev as u64,
-            ino: st.st_ino as u64,
-            mtime: st.st_mtime as i64,
-            mtime_nsec: st.st_mtime_nsec as i64,
-            ctime: st.st_ctime as i64,
-            ctime_nsec: st.st_ctime_nsec as i64,
-            atime: st.st_atime as i64,
+            dev: st.st_dev,
+            ino: st.st_ino,
+            mtime: st.st_mtime,
+            mtime_nsec: st.st_mtime_nsec,
+            ctime: st.st_ctime,
+            ctime_nsec: st.st_ctime_nsec,
+            atime: st.st_atime,
             blocks: st.st_blocks.max(0) as u64,
             nlink: st.st_nlink as u64,
-            mode: st.st_mode as u32,
+            mode: st.st_mode,
         }
     }
 
     #[inline]
     fn is_dir(&self) -> bool {
-        (self.mode & libc::S_IFMT as u32) == libc::S_IFDIR as u32
+        (self.mode & libc::S_IFMT) == libc::S_IFDIR
     }
 
     #[inline]
     fn is_file(&self) -> bool {
-        (self.mode & libc::S_IFMT as u32) == libc::S_IFREG as u32
+        (self.mode & libc::S_IFMT) == libc::S_IFREG
     }
 
     #[inline]
@@ -406,6 +412,7 @@ impl Ctx<'_> {
 
     /// Subfolders and totals of a folder that did not change since the last scan.
     /// Returns `Some((subs, raw_bytes))` on cache hit.
+    #[allow(clippy::too_many_arguments)]
     fn recall<'o>(
         &'o self,
         dir: &Path,
@@ -417,12 +424,15 @@ impl Ctx<'_> {
         kinds: &mut [u64; 9],
     ) -> Option<(Vec<SubEntry>, &'o [u8])> {
         let old = self.old.as_ref()?;
-        let watch_clean = self.dirty.as_ref().is_some_and(|d| !d.is_dirty(dev, ino));
-        let (f, raw) = if watch_clean {
-            old.get_unchecked(dev, ino)?
-        } else {
-            let m = meta?;
-            old.get(m.dev, m.ino, nanos(m.mtime, m.mtime_nsec), nanos(m.ctime, m.ctime_nsec))?
+        // A file that grew in place leaves no trace in the dates of its folder.
+        if self.dirty.as_ref().is_some_and(|d| d.is_dirty(dev, ino)) {
+            return None;
+        }
+        let clean = |ino| self.dirty.as_ref().is_some_and(|d| d.is_clean(dev, ino));
+        // With its dates at hand they are compared as well: a new folder can get the number of a deleted one.
+        let (f, raw) = match meta {
+            Some(m) => old.get(m.dev, m.ino, nanos(m.mtime, m.mtime_nsec), nanos(m.ctime, m.ctime_nsec))?,
+            None => old.get_unchecked(dev, ino)?,
         };
         *sum = Sum {
             bytes: f.bytes,
@@ -443,8 +453,8 @@ impl Ctx<'_> {
             if holds_mounts && self.mounts.contains(&dir.join(os_name)) {
                 continue;
             }
-            if watch_clean {
-                // Zero-syscall path: child stat is deferred unless the child is dirty or uncached.
+            if clean(ino) && clean(s.ino) {
+                // The disk is not asked at all here.
                 subs.push(SubEntry { name: os_name.into(), ino: s.ino, own: s.own, meta: None });
             } else {
                 let path = dir.join(os_name);
@@ -457,6 +467,7 @@ impl Ctx<'_> {
     }
 
     /// Totals of `dir`. Inside a `claimed` folder a rule already matched, so nested matches are skipped.
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         &self,
         dir: &Path,
@@ -476,7 +487,7 @@ impl Ctx<'_> {
         // A mount point is skipped before it is touched: a sleeping network or Windows drive would stall the scan.
         let holds_mounts = self.mount_parents.contains(dir);
 
-        let watch_clean = !listed && self.dirty.as_ref().is_some_and(|d| !d.is_dirty(dev, ino));
+        let watch_clean = !listed && self.dirty.as_ref().is_some_and(|d| d.is_clean(dev, ino));
         if !watch_clean && meta.is_none() {
             meta = lstat_path(dir);
             if meta.is_none() {
@@ -511,7 +522,7 @@ impl Ctx<'_> {
                 return (sum, nodes);
             };
             let dirfd = unsafe {
-                libc::openat(libc::AT_FDCWD, cdir.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                libc::openat(libc::AT_FDCWD, cdir.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             };
             if dirfd < 0 {
                 self.errors.fetch_add(1, Relaxed);
@@ -528,6 +539,11 @@ impl Ctx<'_> {
                     )
                 };
                 if nread <= 0 {
+                    if nread < 0 {
+                        // Half a folder must not be remembered as the whole one.
+                        quiet = false;
+                        self.errors.fetch_add(1, Relaxed);
+                    }
                     break;
                 }
                 let nread = nread as usize;
@@ -671,7 +687,7 @@ impl Ctx<'_> {
             && self.spare.try_update(Relaxed, Relaxed, |n| (n > 0).then_some(n - 1)).is_ok();
         if help {
             let (p1, p2) = std::thread::scope(|sc| {
-                let h = std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(sc, || {
+                let h = std::thread::Builder::new().stack_size(STACK).spawn_scoped(sc, || {
                     let mut hw = Worker::new();
                     let part = run_subs(&mut hw);
                     self.spare.fetch_add(1, Relaxed);
@@ -695,6 +711,9 @@ impl Ctx<'_> {
             sum.add(&s);
             nodes.extend(n);
             outputs.extend(out);
+        }
+        if depth >= DEEPEST {
+            nodes.clear();
         }
         // Release subs memory before returning up the recursion.
         subs.clear();
@@ -751,8 +770,11 @@ pub fn run(threads: usize, full: bool, emit: impl Fn(&Out<'_>) + Sync) {
     let cache_path = cache::path();
     let watch_path = watch::state_path();
     let old = if full { None } else { cache::Old::load(&cache_path, (now - DAY) as u64) };
-    let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id));
     let watch_id = watch::DirtySet::active_session(&watch_path);
+    if watch_id != 0 && old.is_some() {
+        std::thread::sleep(watch::SETTLE);
+    }
+    let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id));
     let full_time = old.as_ref().map_or(now as u64, |o| o.full);
     let mut ctx = Ctx {
         now,
@@ -793,7 +815,7 @@ pub fn run(threads: usize, full: bool, emit: impl Fn(&Out<'_>) + Sync) {
                 }
             });
             let r = std::thread::Builder::new()
-                .stack_size(8 << 20)
+                .stack_size(STACK)
                 .spawn_scoped(s, || {
                     let mut w = Worker::new();
                     let m = lstat_path(&d.mount)?;
@@ -912,7 +934,6 @@ pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Out<'_>) + Sync) -> Re
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let matcher = Matcher::new(vec![]);
     let old = cache::Old::load(&cache::path(), (now - DAY) as u64);
-    let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch::state_path(), o.watch_id));
     let ctx = Ctx {
         now,
         matcher: &matcher,
@@ -927,13 +948,13 @@ pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Out<'_>) + Sync) -> Re
         kinds: Default::default(),
         detail: 2,
         old,
-        dirty,
+        dirty: None,
         new: Mutex::default(),
     };
     let in_git = path.components().any(|c| c.as_os_str() == ".git");
     // A deep tree needs more stack than the main thread has.
     let (sum, mut kids, worker) = std::thread::scope(|s| {
-        let walk = std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(s, || {
+        let walk = std::thread::Builder::new().stack_size(STACK).spawn_scoped(s, || {
             let mut w = Worker::new();
             let (sum, kids) = ctx.walk(path, meta.dev, meta.ino, Some(meta), true, 0, in_git, &mut w);
             (sum, kids, w)
@@ -1034,7 +1055,9 @@ mod tests {
         fs::create_dir_all(root.join("a/b")).unwrap();
         fs::write(root.join("a/one.rs"), vec![1u8; 9000]).unwrap();
         fs::write(root.join("a/b/two.log"), vec![1u8; 5000]).unwrap();
-        fs::write(root.join("big"), vec![1u8; 2 << 20]).unwrap();
+        let far = root.join(vec!["d"; 80].join("/"));
+        fs::create_dir_all(&far).unwrap();
+        fs::write(far.join("big"), vec![1u8; 2 << 20]).unwrap();
         let (cache_path, matcher) = (root.join("cache/folders"), Matcher::new(vec![]));
         // Ten days from now, so everything here counts as quiet.
         let now = fs::metadata(&root).unwrap().mtime() + 10 * DAY;
@@ -1059,7 +1082,9 @@ mod tests {
             };
             let mut w = Worker::new();
             let m = lstat_path(&root).unwrap();
-            let (s, _) = ctx.walk(&root, m.dev, m.ino, Some(m), false, 0, false, &mut w);
+            let (s, nodes) = ctx.walk(&root, m.dev, m.ino, Some(m), false, 0, false, &mut w);
+            assert_eq!(nodes.len(), 1);
+            serde_json::from_str::<Value>(&serde_json::to_string(&json!({"trees": [{"c": nodes}]})).unwrap()).unwrap();
             ctx.new.lock().unwrap().take().unwrap().finish().unwrap();
             (s.bytes, s.files, s.older, s.newest, s.used, ctx.kinds.map(|k| k.into_inner()))
         };
@@ -1075,6 +1100,20 @@ mod tests {
         fs::remove_dir_all(root.join("a/b")).unwrap();
         assert_eq!(go().1, 2);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_very_deep_tree_is_read_to_the_end() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/deep-{}", std::process::id()));
+        let deep = root.join(vec!["d"; 1900].join("/"));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("f"), "x").unwrap();
+        let out = Mutex::new(Value::Null);
+        let r = folder(1, &root, |v| *out.lock().unwrap() = serde_json::to_value(v).unwrap());
+        // The standard library keeps every level open while it deletes, which are too many here.
+        std::process::Command::new("rm").arg("-rf").arg(&root).status().unwrap();
+        r.unwrap();
+        assert_eq!(out.into_inner().unwrap()["node"]["f"], 1);
     }
 
     #[test]

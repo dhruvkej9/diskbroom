@@ -18,11 +18,36 @@ flowchart TD
 | Point | Value |
 |---|---|
 | File | `/var/cache/diskbroom/folders`, or `~/.cache/diskbroom/folders` without root |
-| Kept per folder | Direct files only: count, bytes, ages, kinds, last use, subfolder names. About 40 bytes |
+| Kept per folder | Direct files only: count, bytes, ages, kinds, last use, and the name, inode and own size of each subfolder |
 | Which folders | "Quiet" ones: every file below 1 MB, one hard link, untouched for 2 days |
 | Damaged or old file | Ignored, the scan reads everything |
 
 Large files are never remembered, so growing logs and databases are always measured. A small old file that grows in place is missed until the next full scan, at most a day later. **Full scan** asks for one at once.
+
+## The watcher
+
+`sudo diskbroom agent watch` is optional. It asks the kernel (fanotify) which folders change, so a quick scan reads only those and does not even check the dates of the others. A hub that runs as root with this machine in its list starts it by itself.
+
+```mermaid
+flowchart LR
+  K[Kernel events] --> W[Watcher]
+  W -->|changed folders, every 250 ms| S[(watch.state)]
+  W -->|holds a lock while it lives| L[(watch.lock)]
+  S --> Q[Quick scan]
+  L --> Q
+```
+
+| Case | What the quick scan does |
+|---|---|
+| Watcher runs, folder not in the list | Takes it from the cache |
+| Folder in the list | Reads it again, so a small file that grew in place is seen too |
+| No watcher, or the lock is free | Compares dates, as without a watcher |
+| Watcher started again, events lost or over 250,000 changed folders | New session. The older cache counts by its dates only |
+| Disk the watcher does not cover | Compares dates |
+
+- It needs root and Linux 5.9 or newer. Only one can run per machine.
+- A scan waits 0.6 seconds first, so the last changes are on the list. On a small disk that costs more than it saves.
+- Better run it as its own service than run a hub that faces the internet as root.
 
 ## Last use
 
