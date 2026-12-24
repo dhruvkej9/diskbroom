@@ -3,7 +3,7 @@
 ## 0.8.0
 
 - A disk can be unmounted while the watcher runs. The watcher notices disks that come, go or are swapped, and the next scan compares folder dates again.
-- The watcher works in small batches and uses about a seventh of the processor time it did. In incremental mode a small write now costs programs half as much extra. Numbers for databases, builds and logs: `docs/developer_notes/comparison.md`.
+- The watcher works in small batches and uses between a half and a seventh of the processor time it did, depending on the work. In incremental mode a small write now costs programs half as much extra. Numbers for databases, builds and logs: `docs/developer_notes/comparison.md`.
 - Quick scans find open files with several threads, and keep the saved folder data as it is when little changed.
 - Folders with many subfolders use all helper threads, up to 4, instead of 2.
 - An unchanged answer of the web service is recognised before the file is read, not after.

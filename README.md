@@ -163,17 +163,29 @@ There are very good disk tools already. diskbroom is for one case they do not fo
 
 ## Benchmarks
 
-Real scans, every file on the machine, cold cache on cloud disks:
+The size of a folder, files already in memory, median of 15 runs (7 for the million) in random order. Released binary 0.8.0 on GitHub's x86-64 machine with 4 CPUs:
 
-| Machine | Files | Time | CPU time | Peak memory |
-|---|---:|---:|---:|---:|
-| arm64, 2 CPUs, 207 GB disk | 2,161,340 | 173 s | 39 s | about 10 MB |
-| x86_64, 2 CPUs, 61 GB disk | 1,066,546 | 82 s | not measured | about 6 MB |
-| the same, files already in memory | about 1 million | 27.9 s | 14.7 s | 10 MB |
-| **the same, quick scan** | about 1 million | **5.6 s** | 5.4 s | 16 MB |
-| x86_64, 4 CPUs, warm cache | 718,653 | 1.2 s | 1.8 s | 7.3 MB |
+| ms, lower is better | 30K files in one folder | 3,000 small folders | `/usr`, 747K | 1M files | Peak memory |
+|---|---:|---:|---:|---:|---:|
+| **diskbroom** | **41** | **23** | 718 | **353** | 12.5 MB |
+| gdu | 57 | 32 | **636** | 540 | 47 MB |
+| du | 53 | 51 | 1206 | 1230 | 31 MB |
+| ncdu | 44 | 54 | 1272 | 1330 | **3.5 MB** |
+| dua | 56 | 48 | 1679 | 1397 | 8.7 MB |
+| dust | 90 | 98 | 2566 | 2341 | 232 MB |
 
-A quick scan reuses what the last one knew about folders that did not change. The page always opens the last scan at once, in about 15 ms. When the saved data is over a day old, or when you ask for it, the scan reads everything again. A small old file that grows without its folder changing is only noticed then. On a big server, the optional `sudo diskbroom agent watch` service lets the kernel report changed folders, which catches those files too ([details](docs/developer_notes/quick-scan-and-last-use.md)).
+All totals were checked against `du`. The lead comes from using all CPUs; the total CPU time is close to that of `du`. [ARM64, cold disks, duc, QDirStat, the cost of the watcher and every single run](docs/developer_notes/comparison.md).
+
+Real servers, version 0.8.0, warm:
+
+| Machine | Files | Full scan | Quick scan |
+|---|---:|---:|---:|
+| arm64, 2 CPUs, busy | 2.2 million | 5.8 to 6.6 s | 0.46 s, best 0.37 s |
+| x86_64, 2 CPUs | 958,000 | 29 and 55 s | about 0.4 s |
+
+With a cold cache the disk decides: version 0.4 needed 173 s for 2.2 million files on a cloud disk.
+
+A quick scan reuses what the last one knew about folders that did not change. The page always opens the last scan at once, in about 15 ms. When the saved data is over a day old, or when you ask for it, the scan reads everything again. A small old file that grows without its folder changing is only noticed then. On a big server, the optional `sudo diskbroom agent watch` service lets the kernel report changed folders, which catches those files too ([details](docs/developer_notes/quick-scan-and-last-use.md)). The quick scans above ran with it and with [incremental mode](docs/developer_notes/incremental-scan.md).
 
 The web service used 3.7 MB, of which 0.5 MB is its own data and the rest is the program file. The terminal screen used 4.2 MB and no measurable CPU time while idle.
 

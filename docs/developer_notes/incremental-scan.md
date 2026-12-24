@@ -85,24 +85,53 @@ Result: 6 seeds, each on tmpfs and ext4, 3,600 rounds and 54,980 random changes:
 
 It found five faults while this was built: a stale record after a change through another name, a name that came and went between two scans, writes through a deleted name, moves of a file with several names, and a watcher that answered a scan before it read the newest events. The last one was in earlier versions too.
 
+`tests/watcher.sh` covers what random changes cannot: unmounting, swapped disks, lost events, a watcher that is killed, damaged caches and a program that writes during the scan. It uses two small disk images in a view of the system of its own. Both tests run on every change to the code, on x86-64 and ARM64, and count as failed when they did not run.
+
 ## Cost
 
-ARM server, 2.2 million files, 280,000 folders, warm:
+ARM server, 2.2 million files, 280,000 folders, warm, incremental mode on, 12 scans each, taking turns:
 
-| | Wall p50 | Best | CPU | Memory |
-|---|---|---|---|---|
-| v0.5.1 quick scan | 1.64 s | 1.30 s | 1.74 s | 40 MB |
-| This version, incremental off | 1.78 s | 1.29 s | 1.79 s | 45 MB |
-| Incremental on | 1.16 s | 0.69 s | 0.90 s | 54 MB |
+| | Best | Median | CPU, median |
+|---|---|---|---|
+| 0.7.2 | 0.50 s | 0.58 s | 0.76 s |
+| 0.8.0 | 0.37 s | 0.46 s | 0.68 s |
 
-21 scans each, taking turns on a busy server, so the best time and the CPU time say more than the median. Questions to the disk fall from 600,000 to 15,000. The rest is the walk over 280,000 cached folders and about 0.2 s to find open files in `/proc`. The cache file grows from 29 MB to 44 MB.
+### Where the time goes
 
-A watcher for incremental mode also hears of every single write (`FAN_MODIFY`), and that is not free. `bench/suite/writes.c`, 100 bytes per write:
+One quick scan of 0.36 s:
+
+| Step | Time |
+|---|---|
+| Load rules, mounts and the cache, ask the watcher | 2 ms |
+| Find files that programs have open (`/proc`) | 100 ms |
+| Go through 280,000 saved folders, ask about 15,000 large files | 260 ms |
+| Write the cache | 0 ms with fewer than 2,000 changes, else about 30 ms |
+| Build the suggestions | 1 ms |
+
+Saved totals for whole subtrees could shorten the third step. They are left out: ages depend on today's date, each large file still has to be asked about, and one wrong total would stay unnoticed.
+
+### Where the memory goes
+
+| Peak of a quick scan, MB | 0.7.2 | 0.8.0 |
+|---|---|---|
+| Resident (RSS) | 54.1 | 50.2 |
+| of that, the cache file, shown directly from the disk cache | 44.4 | 43.6 |
+| of that, own memory | 9.8 | 6.0 |
+
+The cache file is read in place, not copied. The kernel can drop those pages at any time without writing anything, so only the last row takes memory from other programs. A full scan has no such file, which is why it looks smaller.
+
+### What programs pay
+
+A watcher for incremental mode also hears of every single write (`FAN_MODIFY`). It reads events in batches, 20 ms apart. `bench/suite/writes.c`, 100 bytes per write, on a fresh ext4 image:
 
 | Watcher | One write | Make, write and delete a file |
 |---|---|---|
-| None | 0.63 us | 111 us |
-| Without incremental mode | 0.61 us | 117 us |
-| With incremental mode | 2.58 us | 65 to 120 us (noise) |
+| None | 0.57 us | 19.4 us |
+| 0.7.2, normal | 0.60 us | 49.3 us |
+| 0.7.2, incremental | 2.20 us | 36.8 us |
+| 0.8.0, normal | 0.61 us | 25.5 us |
+| 0.8.0, incremental | 1.21 us | 25.3 us |
 
-So the watcher asks for these events only when incremental mode is on as it starts. Restart it after turning the mode on or off. A scan does not trust single files when its watcher runs without them.
+The watcher used about a seventh of the processor time in this test. Whole programs, such as a database or a compiler: [comparison](comparison.md#what-the-watcher-costs).
+
+The watcher asks for single writes only when incremental mode is on as it starts. Restart it after turning the mode on or off. A scan does not trust single files when its watcher runs without them.
