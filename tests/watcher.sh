@@ -53,6 +53,7 @@ often "$root/disk/x/d300/f2" 10 300000
 # A write through a mapping tells the watcher nothing, and a container knows the file under another path.
 truncate -s 500000 "$root/data/d1000/map"; touch -d "200 days ago" "$root/data/d1000/map"; sync "$root/data/d1000"
 mkdir "$tmp/inside" "$tmp/turn"
+# shellcheck disable=SC2016
 unshare --mount sh -c 'mount --bind "$1" "$2" && exec python3 -c "$4" "$2/map" "$3"' _ "$root/data/d1000" "$tmp/inside" "$tmp/turn" '
 import mmap, os, sys, time
 with open(sys.argv[1], "r+b") as f: m = mmap.mmap(f.fileno(), 0)
@@ -63,7 +64,7 @@ open(sys.argv[2] + "/done", "w").close()
 time.sleep(60)' & mapper=$!
 turn() { for _ in $(seq 200); do [ -e "$tmp/turn/$1" ] && return; sleep .05; done; echo "FAILED: no $1"; exit 1; }
 turn ready; sleep 3; scan full > /dev/null
-touch "$tmp/turn/go"; turn done
+touch "$tmp/turn/go"; turn "done"
 same "a mapped file written from inside a container" quick
 kill "$mapper"; wait "$mapper" 2> /dev/null || true
 
