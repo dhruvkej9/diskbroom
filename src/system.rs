@@ -4,8 +4,9 @@ use crate::rules::Rule;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::CString;
+use std::ffi::{CString, OsStr, OsString};
 use std::io::Read;
+use std::ops::Bound;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
@@ -149,6 +150,11 @@ fn planned() -> Vec<(String, String)> {
     files.into_iter().filter(|(_, p)| small(p)).filter_map(|(h, p)| Some((h, std::fs::read_to_string(p).ok()?))).collect()
 }
 
+/// Without doubled or trailing slashes, so that equal paths have equal bytes.
+fn plain(p: impl AsRef<Path>) -> OsString {
+    p.as_ref().components().collect::<PathBuf>().into()
+}
+
 fn read_into(path: &Path, buf: &mut String) -> bool {
     buf.clear();
     std::fs::File::open(path).and_then(|mut f| f.read_to_string(buf)).is_ok()
@@ -159,12 +165,13 @@ fn read_into(path: &Path, buf: &mut String) -> bool {
 #[derive(Default)]
 pub struct OpenFiles {
     names: Vec<String>,
-    paths: BTreeMap<PathBuf, u32>,
+    /// Ordered and compared by their bytes, which is much faster than part by part.
+    paths: BTreeMap<OsString, u32>,
     pub ghosts: Vec<Value>,
     /// Files open for writing or mapped for shared writing, by disk and number, and the folders they lie in.
     /// A path is as the program sees it, which can differ inside a container. The number is the same everywhere.
     pub writing: HashSet<(u64, u64)>,
-    pub writing_dirs: HashSet<PathBuf>,
+    pub writing_dirs: HashSet<OsString>,
 }
 
 impl OpenFiles {
@@ -190,7 +197,7 @@ impl OpenFiles {
             for t in text.replace("%h", &home).split(|c: char| c.is_whitespace() || "\"'=;,:|&<>()`".contains(c)) {
                 let t = t.trim_end_matches('/');
                 if t.starts_with('/') && t.matches('/').count() >= 2 {
-                    o.paths.entry(t.into()).or_insert(svc_id);
+                    o.paths.entry(plain(t)).or_insert(svc_id);
                 }
             }
         }
@@ -206,37 +213,35 @@ impl OpenFiles {
 
             for l in ["cwd", "exe"] {
                 if let Ok(t) = std::fs::read_link(dir.join(l)) {
-                    o.paths.entry(t).or_insert(name_id);
+                    o.paths.entry(t.into()).or_insert(name_id);
                 }
             }
             // A script is closed once it is loaded, so its path is taken from the command line.
             if read_into(&dir.join("cmdline"), &mut buf) {
                 for a in buf.split('\0').filter(|a| a.starts_with('/') && a.len() < 400 && !a.contains([' ', '\n'])) {
-                    if !o.paths.contains_key(Path::new(a)) {
-                        o.paths.insert(a.into(), name_id);
-                    }
+                    o.paths.entry(plain(a)).or_insert(name_id);
                 }
             }
             // Loaded libraries show up here, not among the open files.
             if read_into(&dir.join("maps"), &mut buf) {
+                let mut last = "";
                 for line in buf.lines() {
-                    if let Some(i) = line.find('/') {
-                        let path = Path::new(&line[i..]);
-                        // address, permissions, offset, device as major:minor in hex, file number
-                        let f: Vec<&str> = line[..i].split_whitespace().collect();
-                        if let [_, perms, _, dev, ino] = f[..]
-                            && perms.contains('w')
-                            && perms.ends_with('s')
-                            && let (Some((ma, mi)), Ok(ino)) = (dev.split_once(':'), ino.parse::<u64>())
-                            && let (Ok(ma), Ok(mi)) = (u32::from_str_radix(ma, 16), u32::from_str_radix(mi, 16))
-                        {
-                            o.writing.insert((libc::makedev(ma, mi), ino));
-                            o.writing_dirs.extend(path.parent().map(Path::to_path_buf));
-                        }
-                        if !o.paths.contains_key(path) {
-                            o.paths.insert(path.into(), name_id);
-                        }
+                    let Some(i) = line.find('/') else { continue };
+                    let (head, path) = line.split_at(i);
+                    // address, permissions, offset, device as major:minor in hex, file number
+                    let mut f = head.split_ascii_whitespace().skip(1);
+                    if f.next().is_some_and(|p| p.contains('w') && p.ends_with('s'))
+                        && let (Some((ma, mi)), Some(Ok(ino))) = (f.nth(1).and_then(|d| d.split_once(':')), f.next().map(str::parse::<u64>))
+                        && let (Ok(ma), Ok(mi)) = (u32::from_str_radix(ma, 16), u32::from_str_radix(mi, 16))
+                    {
+                        o.writing.insert((libc::makedev(ma, mi), ino));
+                        o.writing_dirs.extend(Path::new(path).parent().map(Into::into));
                     }
+                    // A library has several lines in a row.
+                    if path != last && !o.paths.contains_key(OsStr::new(path)) {
+                        o.paths.insert(path.into(), name_id);
+                    }
+                    last = path;
                 }
             }
             for f in std::fs::read_dir(dir.join("fd")).into_iter().flatten().flatten() {
@@ -259,9 +264,9 @@ impl OpenFiles {
                         && m.is_file()
                     {
                         o.writing.insert((m.dev(), m.ino()));
-                        o.writing_dirs.extend(t.parent().map(Path::to_path_buf));
+                        o.writing_dirs.extend(t.parent().map(Into::into));
                     }
-                    o.paths.entry(t).or_insert(name_id);
+                    o.paths.entry(t.into()).or_insert(name_id);
                 }
             }
         }
@@ -270,11 +275,16 @@ impl OpenFiles {
 
     /// Name of a program that uses `path` or something inside it.
     pub fn user_of(&self, path: &Path) -> Option<&str> {
-        self.paths
-            .range(path.to_path_buf()..)
-            .next()
-            .filter(|(p, _)| p.starts_with(path))
-            .map(|(_, &id)| self.names[id as usize].as_str())
+        let mut inside = plain(path);
+        let mut id = self.paths.get(&inside);
+        if id.is_none() {
+            if inside != "/" {
+                inside.push("/");
+            }
+            let next = self.paths.range::<OsStr, _>((Bound::Included(inside.as_os_str()), Bound::Unbounded)).next();
+            id = next.filter(|(p, _)| p.as_bytes().starts_with(inside.as_bytes())).map(|(_, id)| id);
+        }
+        id.map(|&id| self.names[id as usize].as_str())
     }
 
     /// For build output the whole project counts: Node closes its source files right after loading them.
@@ -576,6 +586,18 @@ pub fn be_nice() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_is_in_use_when_something_inside_it_is() {
+        let mut o = OpenFiles { names: vec!["node".into()], ..Default::default() };
+        o.paths.extend(["/a/b-c/x", "/a/b.d", "/srv//app/run.sh/", "/swap"].map(|p| (plain(p), 0)));
+        for p in ["/", "/a", "/a/", "/a/b-c", "/a/b-c/x", "/a/b.d", "/srv/app", "/srv/app/run.sh", "/swap"] {
+            assert_eq!(o.user_of(Path::new(p)), Some("node"), "{p}");
+        }
+        for p in ["/a/b", "/a/b-c/x/y", "/a/b-", "/sr", "/swa", "/z"] {
+            assert_eq!(o.user_of(Path::new(p)), None, "{p}");
+        }
+    }
 
     #[test]
     fn sizes() {

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.1
+
+- Quick scans use 17% less processor time in incremental mode: mount points and paths in use are looked up by their bytes, not part by part.
+
 ## 0.7.0
 
 - Saved SSH passwords, key passphrases, sudo passwords and private keys are encrypted with XChaCha20-Poly1305 and a random 256-bit key in `~/.config/diskbroom/key`. Existing logins are converted at the first start. Details and limits: `docs/developer_notes/saved-logins.md`.

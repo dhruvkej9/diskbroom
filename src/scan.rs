@@ -424,8 +424,8 @@ impl Worker {
 struct Ctx<'a> {
     now: i64,
     matcher: &'a Matcher,
-    mounts: HashSet<PathBuf>,
-    mount_parents: HashSet<PathBuf>,
+    mounts: HashSet<OsString>,
+    mount_parents: HashSet<OsString>,
     min_node: u64,
     spare: AtomicIsize,
     files: AtomicU64,
@@ -442,7 +442,7 @@ struct Ctx<'a> {
     /// Keep the dates and sizes of live files for the next incremental scan. Without it they get only their names.
     details: bool,
     /// Folders that hold a file some program has open for writing. It can grow without a word to the watcher.
-    writing: HashSet<PathBuf>,
+    writing: HashSet<OsString>,
     /// The same files by disk and number, for programs that see other paths, such as those in containers.
     writing_files: HashSet<(u64, u64)>,
     /// Upper folders of container file systems. Writes there do not reach the watcher.
@@ -686,7 +686,7 @@ impl Ctx<'_> {
                 continue;
             }
             let os_name = OsStr::from_bytes(&s.name);
-            if holds_mounts && self.mounts.contains(&dir.join(os_name)) {
+            if holds_mounts && self.mounts.contains(dir.join(os_name).as_os_str()) {
                 continue;
             }
             if clean(ino) && clean(s.ino) {
@@ -725,7 +725,7 @@ impl Ctx<'_> {
         let home = !claimed && depth < 4 && self.matcher.homes.iter().any(|h| Path::new(h) == dir);
         let listed = depth < self.detail || home;
         // A mount point is skipped before it is touched: a sleeping network or Windows drive would stall the scan.
-        let holds_mounts = self.mount_parents.contains(dir);
+        let holds_mounts = self.mount_parents.contains(dir.as_os_str());
 
         let watch_clean = !listed && self.dirty.as_ref().is_some_and(|d| d.is_clean(dev, ino));
         if !watch_clean && meta.is_none() {
@@ -737,7 +737,7 @@ impl Ctx<'_> {
 
         let at = Place { claimed, home, in_git, depth };
         // A file open for writing can grow while its folder and the watcher stay quiet.
-        let recalled = if listed || self.trust && self.writing.contains(dir) {
+        let recalled = if listed || self.trust && self.writing.contains(dir.as_os_str()) {
             None
         } else {
             self.recall(
@@ -827,7 +827,7 @@ impl Ctx<'_> {
                 for &(_, name_start, name_len) in &entries {
                     let name_bytes = &dent_buf[name_start..name_start + name_len];
                     let os_name = OsStr::from_bytes(name_bytes);
-                    if holds_mounts && self.mounts.contains(&dir.join(os_name)) {
+                    if holds_mounts && self.mounts.contains(dir.join(os_name).as_os_str()) {
                         continue;
                     }
                     // d_name in getdents64 is NUL-terminated right inside dent_buf.
@@ -1051,7 +1051,7 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
     let mut ctx = Ctx {
         now,
         matcher: &matcher,
-        mounts: mounts.iter().map(|m| m.path.clone()).collect(),
+        mounts: mounts.iter().map(|m| m.path.clone().into()).collect(),
         mount_parents: mounts.iter().filter_map(|m| Some(m.path.parent()?.into())).collect(),
         min_node: MB,
         spare: AtomicIsize::new(threads as isize - 1),
@@ -1220,7 +1220,7 @@ pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Out<'_>) + Sync) -> Re
     let ctx = Ctx {
         now,
         matcher: &matcher,
-        mounts: mounts.iter().map(|m| m.path.clone()).collect(),
+        mounts: mounts.iter().map(|m| m.path.clone().into()).collect(),
         mount_parents: mounts.iter().filter_map(|m| Some(m.path.parent()?.into())).collect(),
         min_node: 1,
         spare: AtomicIsize::new(threads as isize - 1),
@@ -1299,8 +1299,8 @@ mod tests {
         let ctx = Ctx {
             now: i64::MAX / 2,
             matcher: &matcher,
-            mounts: HashSet::from([app.join("mounted")]),
-            mount_parents: HashSet::from([app.clone()]),
+            mounts: HashSet::from([app.join("mounted").into()]),
+            mount_parents: HashSet::from([app.clone().into()]),
             min_node: MB,
             spare: AtomicIsize::new(3),
             files: AtomicU64::new(0),
@@ -1350,8 +1350,8 @@ mod tests {
             let ctx = Ctx {
                 now,
                 matcher: &matcher,
-                mounts: HashSet::from([root.join("cache")]),
-                mount_parents: HashSet::from([root.clone()]),
+                mounts: HashSet::from([root.join("cache").into()]),
+                mount_parents: HashSet::from([root.clone().into()]),
                 min_node: MB,
                 spare: AtomicIsize::new(0),
                 files: AtomicU64::new(0),
@@ -1561,8 +1561,8 @@ mod tests {
             let ctx = Ctx {
                 now,
                 matcher: &matcher,
-                mounts: HashSet::from([root.join("cache")]),
-                mount_parents: HashSet::from([root.clone()]),
+                mounts: HashSet::from([root.join("cache").into()]),
+                mount_parents: HashSet::from([root.clone().into()]),
                 min_node: MB,
                 spare: AtomicIsize::new(0),
                 files: AtomicU64::new(0),
