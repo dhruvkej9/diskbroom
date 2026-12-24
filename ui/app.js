@@ -84,6 +84,9 @@ function route() {
 }
 const current = () => state?.servers.find(x => x.id === view.id);
 
+/* Which scan the page was last drawn with. */
+let shown = null;
+
 async function refresh() {
   clearTimeout(timer);
   let failed = false;
@@ -94,7 +97,7 @@ async function refresh() {
     state = next;
     needLogin = false;
     await loadScan();
-    same && app.querySelector('.shell') ? tick() : render();
+    same && shown === scanKey && app.querySelector('.shell') ? tick() : render();
   } catch (e) {
     failed = true;
     if (!needLogin) { if (!state) app.replaceChildren(h('div', { className: 'login' }, h('p', {}, e.message))); else toast(e.message); }
@@ -306,6 +309,7 @@ const main = d => [...d.disks].sort((a, b) => pct(b) - pct(a))[0];
 
 function render() {
   view = route();
+  shown = scanKey;
   untip();
   if (needLogin) { bar.hidden = true; return app.replaceChildren(loginPage()); }
   if (!state) return;
@@ -333,7 +337,7 @@ function jobText(sv) {
 }
 function sidebar() {
   return h('nav', { className: 'side', 'aria-label': 'Servers' },
-    h('a', { className: 'brand', href: '#/' }, h('img', { src: '/icon.svg', alt: 'All servers' }), h('span', {}, 'diskbroom')),
+    h('a', { className: 'brand', href: '#/' }, h('img', { src: `/icon.svg?v=${state?.version || ''}`, alt: 'All servers' }), h('span', {}, 'diskbroom')),
     h('a', { className: `nav home ${view.id ? '' : 'on'}`, href: '#/' }, h('b', {}, 'All servers')),
     state.servers.map(sv => {
       const d = sv.summary && main(sv.summary);
@@ -355,20 +359,32 @@ const jobBox = sv => h('div', { className: 'panel job', 'aria-live': 'off' }, h(
 function homePage() {
   const list = state.servers, done = list.filter(x => x.summary), idle = list.filter(x => x.status.phase === 'idle');
   const can = done.reduce((a, x) => a + x.summary.safe + x.summary.review, 0);
+  const cats = {};
+  for (const x of done) for (const [c, v] of Object.entries(x.summary.cats)) cats[c] = (cats[c] || 0) + v;
   return [
-    h('div', { className: 'head' },
-      h('div', { className: 'grow' }, h('h1', {}, can ? `${size(can)} can go` : 'All servers'), h('p', { className: 'dim' }, done.length ? `across ${done.length} scanned ${done.length === 1 ? 'server' : 'servers'}` : 'Scan a server to see what fills it. Scanning never changes a file.')),
+    h('div', { className: 'panel total' },
+      h('div', { className: 'grow' }, can ? [h('div', { className: 'hero' }, size(can)), h('p', { className: 'dim' }, `can go across ${done.length} scanned ${done.length === 1 ? 'server' : 'servers'}`)]
+        : [h('h1', {}, 'All servers'), h('p', { className: 'dim' }, done.length ? 'Nothing to clean right now.' : 'Scan a server to see what fills it. Scanning never changes a file.')]),
       h('div', { className: 'btns' }, h('button', { className: 'btn', onclick: () => serverForm() }, icon('plus'), 'Add server'),
-        h('button', { className: 'btn main', disabled: !idle.length, onclick: attempt(async () => { await Promise.all(idle.map(x => api(`servers/${x.id}/scan`, {}))); refresh(); }) }, icon('scan'), 'Scan all'))),
-    h('div', { className: 'panel' }, list.map(sv => {
+        h('button', { className: 'btn main', disabled: !idle.length, onclick: attempt(async () => { await Promise.all(idle.map(x => api(`servers/${x.id}/scan`, {}))); refresh(); }) }, icon('scan'), 'Scan all')),
+      can > 0 && split(cats, true)),
+    h('div', { className: 'fleet' }, list.map(sv => {
       const m = sv.summary, d = m && main(m);
-      return h('div', { className: 'card' },
+      return h('div', { className: 'panel card' },
         h('div', {}, h('a', { href: `#/${sv.id}` }, sv.name), h('div', { className: 'dim small' }, m ? `scanned ${ago(m.time)}` : sv.auth === 'local' ? 'this machine' : sv.host)),
         h('div', { className: 'use' }, sv.status.phase !== 'idle' ? h('div', { 'data-job': sv.id }) : sv.status.error ? h('span', { className: 'small', style: { color: 'var(--bad)' } }, sv.status.error)
           : d ? [h('div', { className: 'small' }, `${size(d.used)} of ${size(d.total)} · `, h('b', {}, `${size(d.avail)} free`)), meter(d, true), flags(m)] : h('span', { className: 'dim' }, 'Not scanned yet')),
-        h('div', { className: 'can' }, m && [h('div', { className: 'big' }, size(m.safe + m.review)), h('div', { className: 'dim small' }, 'can go')]),
-        h('div', { className: 'btns' }, h('button', { className: 'btn', disabled: sv.status.phase !== 'idle', 'aria-label': `Scan ${sv.name}`, onclick: startScan(sv) }, 'Scan')));
+        m && m.safe + m.review > 0 && h('div', { className: 'can' }, h('div', {}, h('b', { className: 'big' }, size(m.safe + m.review)), h('span', { className: 'dim small' }, ' can go')), split(m.cats)),
+        h('div', { className: 'btns' }, h('button', { className: 'btn', disabled: sv.status.phase !== 'idle', 'aria-label': `Scan ${sv.name}`, onclick: startScan(sv) }, 'Scan'),
+          m && h('a', { className: 'btn tint', href: `#/${sv.id}`, 'aria-label': `Clean up ${sv.name}` }, 'Clean up')));
     }))];
+}
+/* What kinds of data can go, as one bar in the colours of the kinds. */
+function split(cats, names) {
+  const list = Object.keys(CATS).filter(c => cats[c] > 0);
+  return h('div', { className: 'split' },
+    h('div', { className: 'stack', role: 'img', 'aria-label': list.map(c => `${CATS[c]} ${size(cats[c])}`).join(', ') }, list.map(c => h('i', { style: { flex: cats[c], background: `var(--${c})` }, ...hover(size(cats[c]), CATS[c]) }))),
+    names && h('div', { className: 'key' }, list.map(c => h('span', {}, h('i', { className: 'dot', style: { background: `var(--${c})` } }), CATS[c], h('b', {}, size(cats[c]))))));
 }
 function flags(m) {
   const out = [];
@@ -769,7 +785,7 @@ function loginPage() {
   return h('div', { className: 'login' }, h('form', { className: 'panel', onsubmit: async e => {
     e.preventDefault();
     try { await api('login', { token: e.target.elements.token.value }); needLogin = false; refresh(); } catch (x) { err.textContent = x.message; err.hidden = false; }
-  } }, h('img', { src: '/icon.svg', width: 44, alt: '' }), h('h1', { style: { marginTop: '10px' } }, 'diskbroom'),
+  } }, h('img', { src: `/icon.svg?v=${state?.version || ''}`, width: 44, alt: '' }), h('h1', { style: { marginTop: '10px' } }, 'diskbroom'),
     h('label', { className: 'field' }, h('span', {}, 'Access token'), h('input', { name: 'token', type: 'password', autocomplete: 'current-password', required: true, autofocus: true })),
     h('p', { className: 'dim small', style: { margin: '8px 0 16px' } }, 'The installer printed it. ', h('span', { className: 'mono' }, 'diskbroom token'), ' shows it again.'), h('button', { className: 'btn main', style: { width: '100%' } }, 'Open'), err));
 }

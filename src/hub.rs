@@ -572,7 +572,12 @@ fn ssh_hosts(ssh: &Path, file: &Path, depth: u8, out: &mut Vec<Value>) {
     }
 }
 
-fn asset(kind: &'static str, body: &'static str) -> impl IntoResponse {
+/// A proxy or browser may hold on to old files, so each release loads them from a new address.
+fn index() -> String {
+    include_str!("../ui/index.html").replace("VERSION", env!("CARGO_PKG_VERSION"))
+}
+
+fn asset(kind: &'static str, body: impl IntoResponse) -> impl IntoResponse {
     ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-cache")], body)
 }
 
@@ -619,7 +624,7 @@ pub fn serve(cfg: Config, ready: Option<std::sync::mpsc::Sender<std::net::Socket
             }
         }
         let app = Router::new()
-            .route("/", get(|| async { asset("text/html; charset=utf-8", include_str!("../ui/index.html")) }))
+            .route("/", get(|| async { asset("text/html; charset=utf-8", index()) }))
             .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", include_str!("../ui/app.js")) }))
             .route("/style.css", get(|| async { asset("text/css; charset=utf-8", include_str!("../ui/style.css")) }))
             .route("/icon.svg", get(|| async { asset("image/svg+xml", include_str!("../ui/icon.svg")) }))
