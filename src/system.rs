@@ -274,8 +274,12 @@ impl OpenFiles {
                         && let (Some((ma, mi)), Some(Ok(ino))) = (f.nth(1).and_then(|d| d.split_once(':')), f.next().map(str::parse::<u64>))
                         && let (Ok(ma), Ok(mi)) = (u32::from_str_radix(ma, 16), u32::from_str_radix(mi, 16))
                     {
-                        o.writing.insert((libc::makedev(ma, mi), ino));
+                        let id = (libc::makedev(ma, mi), ino);
+                        o.writing.insert(id);
                         o.writing_dirs.extend(Path::new(path).parent().map(Into::into));
+                        if !std::fs::symlink_metadata(path).is_ok_and(|hm| (hm.dev(), hm.ino()) == id) {
+                            o.writing_dirs.insert(OsString::new());
+                        }
                     }
                     // A library has several lines in a row.
                     if path != last && !o.paths.contains_key(OsStr::new(path)) {
@@ -305,8 +309,12 @@ impl OpenFiles {
                         && let Ok(m) = std::fs::metadata(f.path())
                         && m.is_file()
                     {
-                        o.writing.insert((m.dev(), m.ino()));
+                        let id = (m.dev(), m.ino());
+                        o.writing.insert(id);
                         o.writing_dirs.extend(t.parent().map(Into::into));
+                        if !std::fs::symlink_metadata(&t).is_ok_and(|hm| (hm.dev(), hm.ino()) == id) {
+                            o.writing_dirs.insert(OsString::new());
+                        }
                     }
                     o.paths.entry(t.into()).or_insert(name_id);
                 }

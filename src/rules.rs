@@ -481,7 +481,7 @@ impl Matcher {
                     && is_file.unwrap_or_else(|| path.symlink_metadata().is_ok_and(|m| m.is_file())))
             && (rule.beside.is_empty()
                 || self.in_project_area(s)
-                    && path.parent().is_some_and(|d| rule.beside.iter().any(|b| d.join(b).is_file())))
+                    && path.parent().is_some_and(|d| rule.beside.iter().any(|b| d.join(b).symlink_metadata().is_ok_and(|m| m.is_file()))))
     }
 
     pub fn check(&self, rule: &Rule, path: &Path) -> bool {

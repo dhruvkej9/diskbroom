@@ -711,7 +711,7 @@ impl Ctx<'_> {
             idle: sum.idle,
             read: sum.read,
             kinds,
-            subs: subs.iter().map(|s| Sub { ino: s.ino, own: s.own, name: s.name.as_bytes().to_vec() }).collect(),
+            subs: subs.iter().map(|s| Sub { ino: if s.meta.is_some_and(|sm| sm.dev != m.dev) { 0 } else { s.ino }, own: s.own, name: s.name.as_bytes().to_vec() }).collect(),
             live,
         };
         if n.add(&f).is_err() {
@@ -782,6 +782,10 @@ impl Ctx<'_> {
         };
         // In incremental mode a live file is asked about only when it is large, or lies where writes do not reach the
         // watcher.
+        // A writer seen through a container or bind-mount path cannot be matched by host directory path.
+        if self.writing.contains(OsStr::new("")) && self.writing_files.iter().any(|&(d, _)| d == dev) {
+            return None;
+        }
         let trusted = self.trust && self.dirty.as_ref().is_some_and(|d| d.watches(dev)) && !self.in_upper(dir);
         // A file changed through another name, or by a program that still has it open. The record of this folder must
         // be made anew, or the next scan would trust the old values.
@@ -839,7 +843,7 @@ impl Ctx<'_> {
             if holds_mounts && self.mounts.contains(dir.join(os_name).as_os_str()) {
                 continue;
             }
-            if clean(ino) && clean(s.ino) {
+            if s.ino != 0 && clean(ino) && clean(s.ino) {
                 // The disk is not asked at all here.
                 subs.push(SubEntry { name: os_name.into(), ino: s.ino, own: s.own, meta: None, same: true });
             } else {
@@ -1805,6 +1809,355 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+
+    #[test]
+    fn symlinked_marker_file_keeps_whole_quick_walk_exact() {
+        let root = std::env::temp_dir().join(format!("diskbroom-symmark-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let work = home.join("work");
+        let proj = work.join("proj");
+        let target = proj.join("target");
+        let outside = root.join("outside");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(proj.join("old.rs"), vec![1u8; 4096]).unwrap();
+        fs::write(target.join("build.o"), vec![2u8; 16384]).unwrap();
+        // Backdate old.rs so target/build.o is strictly newer.
+        let old_ts = |path: &Path, days: i64| {
+            let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+            let t = libc::timespec { tv_sec: now_s - days * DAY, tv_nsec: 0 };
+            let c = CString::new(path.as_os_str().as_bytes()).unwrap();
+            unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), [t, t].as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+        };
+        old_ts(&proj.join("old.rs"), 100);
+        old_ts(&target.join("build.o"), -1);
+        // Dangling symlink Cargo.toml -> outside/Cargo.toml (does not exist yet).
+        std::os::unix::fs::symlink(outside.join("Cargo.toml"), proj.join("Cargo.toml")).unwrap();
+        old_ts(&proj.join("Cargo.toml"), 100);
+
+        let (cache_path, watch_path) = (root.join("state/folders"), root.join("state/watch.state"));
+        fs::create_dir_all(watch_path.parent().unwrap()).unwrap();
+        let dev = fs::metadata(&root).unwrap().dev();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + 60;
+        let session = 777u64;
+        let _lock = watch::acquire_lock_for_test(&watch_path);
+        watch::write_state_for_test(&watch_path, session, &[dev], 1, &[], &[]);
+        let matcher = Matcher::new(vec![home.to_str().unwrap().into()]);
+
+        let walk_once = |trust: bool, save: bool| {
+            let old = trust.then(|| cache::Old::load(&cache_path, 0)).flatten();
+            let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id, o.stamp));
+            let mut ctx = Ctx {
+                now,
+                matcher: &matcher,
+                mounts: HashSet::default(),
+                mount_parents: HashSet::default(),
+                min_node: MB,
+                spare: AtomicIsize::new(0),
+                files: AtomicU64::new(0),
+                bytes: AtomicU64::new(0),
+                errors: AtomicU64::new(0),
+                links: Links::default(),
+                detail: 0,
+                trust: trust && dirty.is_some(),
+                details: true,
+                old,
+                dirty,
+                new: Mutex::new((trust && save).then(|| cache::New::create(&cache_path, 1, session, 1).ok()).flatten()),
+                writing: HashSet::default(),
+                writing_files: IdSet::default(),
+                uppers: vec![],
+                met: Mutex::default(),
+                stirred: None,
+            };
+            if ctx.trust && !save && let (Some(old), Some(dirty)) = (&ctx.old, &ctx.dirty) {
+                ctx.stirred = Stirred::new(old, dirty, std::iter::empty());
+            }
+            let mut w = Worker::new();
+            let m = lstat_path(&home).unwrap();
+            let (s, _, _) = ctx.walk(&home, m.dev, m.ino, 0, Some(m), Place::top(false, false), &mut w);
+            if let Some(n) = ctx.new.lock().unwrap().take() {
+                n.finish().unwrap();
+            }
+            (s.bytes, s.files, s.newest, s.used)
+        };
+
+        // Scan 1: populates cache + Whole for `work`.
+        walk_once(true, true);
+        let cached = cache::Old::load(&cache_path, 0).unwrap();
+        let wm = fs::metadata(&work).unwrap();
+        assert!(cached.whole(wm.dev(), wm.ino()).is_some(), "work should be cached as Whole");
+
+        // Create the symlink target outside `work`; neither `work` nor `proj` is dirty.
+        fs::write(outside.join("Cargo.toml"), b"[package]\nname = \"x\"\n").unwrap();
+
+        let quick = walk_once(true, false);
+        let full = walk_once(false, false);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(quick, full, "quick scan diverged from full scan when symlinked Cargo.toml target appeared");
+    }
+
+    #[test]
+    fn foreign_path_writer_keeps_whole_quick_walk_exact() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("diskbroom-foreign-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let top = root.join("top");
+        let sub = top.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let small = sub.join("calm.db");
+        fs::write(&small, vec![1u8; 4096]).unwrap();
+        // Backdate so `calm.db` is calm (< 1 MB, nlink == 1, older than QUIET).
+        let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let t = libc::timespec { tv_sec: now_s - 30 * DAY, tv_nsec: 0 };
+        let c = CString::new(small.as_os_str().as_bytes()).unwrap();
+        unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), [t, t].as_ptr(), 0) };
+
+        let (cache_path, watch_path) = (root.join("state/folders"), root.join("state/watch.state"));
+        fs::create_dir_all(watch_path.parent().unwrap()).unwrap();
+        let dev = fs::metadata(&root).unwrap().dev();
+        let small_ino = fs::metadata(&small).unwrap().ino();
+        let now = now_s + 60;
+        let session = 777u64;
+        let _lock = watch::acquire_lock_for_test(&watch_path);
+        watch::write_state_for_test(&watch_path, session, &[dev], 1, &[], &[]);
+        let matcher = Matcher::new(vec![]);
+
+        let walk_once = |trust: bool, save: bool, writing_dirs: HashSet<OsString, crate::ids::Hash>, writing_files: IdSet| {
+            let old = trust.then(|| cache::Old::load(&cache_path, 0)).flatten();
+            let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id, o.stamp));
+            let mut ctx = Ctx {
+                now,
+                matcher: &matcher,
+                mounts: HashSet::default(),
+                mount_parents: HashSet::default(),
+                min_node: MB,
+                spare: AtomicIsize::new(0),
+                files: AtomicU64::new(0),
+                bytes: AtomicU64::new(0),
+                errors: AtomicU64::new(0),
+                links: Links::default(),
+                detail: 0,
+                trust: trust && dirty.is_some(),
+                details: true,
+                old,
+                dirty,
+                new: Mutex::new((trust && save).then(|| cache::New::create(&cache_path, 1, session, 1).ok()).flatten()),
+                writing: writing_dirs,
+                writing_files,
+                uppers: vec![],
+                met: Mutex::default(),
+                stirred: None,
+            };
+            if ctx.trust && !save && let (Some(old), Some(dirty)) = (&ctx.old, &ctx.dirty) {
+                ctx.stirred = Stirred::new(old, dirty, ctx.writing.iter().map(Path::new));
+            }
+            let mut w = Worker::new();
+            let m = lstat_path(&top).unwrap();
+            let (s, _, _) = ctx.walk(&top, m.dev, m.ino, 0, Some(m), Place::top(false, false), &mut w);
+            if let Some(n) = ctx.new.lock().unwrap().take() {
+                n.finish().unwrap();
+            }
+            (s.bytes, s.files)
+        };
+
+        // Scan 1: caches `top` as Whole (no dirty dirs).
+        walk_once(true, true, HashSet::default(), IdSet::default());
+        let cached = cache::Old::load(&cache_path, 0).unwrap();
+        let tm = fs::metadata(&top).unwrap();
+        assert!(cached.whole(tm.dev(), tm.ino()).is_some(), "top should be cached as Whole");
+
+        // Grow `calm.db` while keeping its parent dir clean in watcher state (e.g., MAP_SHARED mmap write
+        // or open writer in container/bind mount where OpenFiles sees `/container/app` instead of host path).
+        fs::OpenOptions::new().append(true).open(&small).unwrap().write_all(&vec![7u8; 65536]).unwrap();
+        let mut wdirs = HashSet::default();
+        wdirs.insert(OsString::from("/container/app"));
+        // Mark unresolvable host path just as OpenFiles::of does for container/bind-mount writers.
+        if wdirs.iter().any(|p| lstat_path(Path::new(p)).is_none()) {
+            wdirs.insert(OsString::new());
+        }
+        let mut wfiles = IdSet::default();
+        wfiles.insert((dev, small_ino));
+
+        let quick = walk_once(true, false, wdirs, wfiles);
+        let full = walk_once(false, false, HashSet::default(), IdSet::default());
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(quick, full, "quick scan missed calm file grown via container/bind-mount path");
+    }
+
+    #[test]
+    fn corrupt_truncated_and_old_dbcache6_fall_back_safely() {
+        let root = std::env::temp_dir().join(format!("diskbroom-corrupt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let tree = root.join("tree");
+        let sub = tree.join("a/b");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("f.txt"), vec![1u8; 8192]).unwrap();
+        let (cache_path, watch_path) = (root.join("state/folders"), root.join("state/watch.state"));
+        fs::create_dir_all(watch_path.parent().unwrap()).unwrap();
+        let dev = fs::metadata(&root).unwrap().dev();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + 60;
+        let session = 777u64;
+        let _lock = watch::acquire_lock_for_test(&watch_path);
+        watch::write_state_for_test(&watch_path, session, &[dev], 1, &[], &[]);
+        let matcher = Matcher::new(vec![]);
+
+        let run = |trust: bool, save: bool| {
+            let old = trust.then(|| cache::Old::load(&cache_path, 0)).flatten();
+            let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id, o.stamp));
+            let mut ctx = Ctx {
+                now,
+                matcher: &matcher,
+                mounts: HashSet::default(),
+                mount_parents: HashSet::default(),
+                min_node: MB,
+                spare: AtomicIsize::new(0),
+                files: AtomicU64::new(0),
+                bytes: AtomicU64::new(0),
+                errors: AtomicU64::new(0),
+                links: Links::default(),
+                detail: 0,
+                trust: trust && dirty.is_some(),
+                details: true,
+                old,
+                dirty,
+                new: Mutex::new((trust && save).then(|| cache::New::create(&cache_path, 1, session, 1).ok()).flatten()),
+                writing: HashSet::default(),
+                writing_files: IdSet::default(),
+                uppers: vec![],
+                met: Mutex::default(),
+                stirred: None,
+            };
+            if ctx.trust && !save && let (Some(old), Some(dirty)) = (&ctx.old, &ctx.dirty) {
+                ctx.stirred = Stirred::new(old, dirty, std::iter::empty());
+            }
+            let mut w = Worker::new();
+            let m = lstat_path(&tree).unwrap();
+            let (s, _, _) = ctx.walk(&tree, m.dev, m.ino, 0, Some(m), Place::top(false, false), &mut w);
+            if let Some(n) = ctx.new.lock().unwrap().take() {
+                n.finish().unwrap();
+            }
+            (s.bytes, s.files)
+        };
+
+        let expected = run(true, true);
+        let good = fs::read(&cache_path).unwrap();
+
+        // 1. Old dbcache6 format must be rejected.
+        let mut old_fmt = good.clone();
+        old_fmt[..8].copy_from_slice(b"dbcache6");
+        fs::write(&cache_path, &old_fmt).unwrap();
+        assert!(cache::Old::load(&cache_path, 0).is_none());
+        assert_eq!(run(true, false), expected);
+
+        // 2. Truncated at various lengths.
+        for cut in [0usize, 1, 7, 32, 59, good.len() / 2, good.len() - 1] {
+            fs::write(&cache_path, &good[..cut]).unwrap();
+            assert!(cache::Old::load(&cache_path, 0).is_none(), "cut {cut} should fail load");
+            assert_eq!(run(true, false), expected);
+        }
+
+        // 3. Flipped byte in header, record, index, and footer.
+        for pos in [0, 10, 40, good.len() / 2, good.len() - 12, good.len() - 1] {
+            let mut bad = good.clone();
+            bad[pos] ^= 0x5a;
+            fs::write(&cache_path, &bad).unwrap();
+            assert_eq!(run(true, false), expected, "flip at {pos} broke parity");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+
+    #[test]
+    fn cross_dev_sub_is_not_folded_into_whole_on_clean_recall() {
+        let root = std::env::temp_dir().join(format!("diskbroom-subvol-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let parent = root.join("parent");
+        let subvol = parent.join("subvol");
+        fs::create_dir_all(&subvol).unwrap();
+        fs::write(subvol.join("a.bin"), vec![1u8; 4096]).unwrap();
+        let pm = lstat_path(&parent).unwrap();
+        let sm = lstat_path(&subvol).unwrap();
+        let fake_subvol_dev = pm.dev.wrapping_add(999);
+        let (cache_path, watch_path) = (root.join("state/folders"), root.join("state/watch.state"));
+        fs::create_dir_all(watch_path.parent().unwrap()).unwrap();
+        let session = 777u64;
+        let _lock = watch::acquire_lock_for_test(&watch_path);
+        // Watcher watches pm.dev (btrfs root), NOT synthetic fake_subvol_dev.
+        watch::write_state_for_test(&watch_path, session, &[pm.dev], 1, &[], &[]);
+
+        // Write a cache entry as produced by remember() when subvol had cm.dev == fake_subvol_dev != pm.dev.
+        let matcher = Matcher::new(vec![]);
+        let now = pm.mtime + 60;
+        let ctx_save = Ctx {
+            now,
+            matcher: &matcher,
+            mounts: HashSet::default(),
+            mount_parents: HashSet::default(),
+            min_node: MB,
+            spare: AtomicIsize::new(0),
+            files: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            links: Links::default(),
+            detail: 0,
+            trust: false,
+            details: true,
+            old: None,
+            dirty: None,
+            new: Mutex::new(cache::New::create(&cache_path, 1, session, 1).ok()),
+            writing: HashSet::default(),
+            writing_files: IdSet::default(),
+            uppers: vec![],
+            met: Mutex::default(),
+            stirred: None,
+        };
+        let mut fake_sm = sm;
+        fake_sm.dev = fake_subvol_dev;
+        let sub_entry = SubEntry { name: OsString::from("subvol"), ino: sm.ino, own: sm.own_bytes(), meta: Some(fake_sm), same: true };
+        ctx_save.remember(&pm, 0, true, &Sum::default(), [0; 9], &[sub_entry], vec![]);
+        ctx_save.new.lock().unwrap().take().unwrap().finish().unwrap();
+
+        // Now recall `parent` when watcher reports pm.dev clean.
+        // For a cross-dev child (like an unmounted btrfs subvolume), recall MUST NOT skip lstat (meta: None),
+        // because walk() assumes `meta.map_or(dev, |m| m.dev)` and would treat subvol as being on parent's dev!
+        let old = cache::Old::load(&cache_path, 0);
+        let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id, o.stamp));
+        let ctx_read = Ctx {
+            now,
+            matcher: &matcher,
+            mounts: HashSet::default(),
+            mount_parents: HashSet::default(),
+            min_node: MB,
+            spare: AtomicIsize::new(0),
+            files: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            links: Links::default(),
+            detail: 0,
+            trust: true,
+            details: true,
+            old,
+            dirty,
+            new: Mutex::new(None),
+            writing: HashSet::default(),
+            writing_files: IdSet::default(),
+            uppers: vec![],
+            met: Mutex::default(),
+            stirred: None,
+        };
+        let mut sum = Sum::default();
+        let mut kinds = [0u64; 9];
+        let mut nodes = Best::new(10);
+        let mut w = Worker::new();
+        let rec = ctx_read.recall(&parent, pm.dev, pm.ino, 0, Some(&pm), false, Place::top(false, false), &mut sum, &mut kinds, &mut nodes, &mut w).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(rec.subs.len(), 1);
+        assert!(rec.subs[0].meta.is_some(), "cross-dev child (e.g. btrfs subvolume) must be lstat'd so child_dev is not silently set to parent dev");
+    }
+
     /// Random changes under a real watcher. After each round a trusted quick walk must equal a walk of everything.
     /// Needs root for the watcher: `sudo -E cargo test --release -- --ignored random_changes`.
     /// `DISKBROOM_FUZZ_DIR` picks the disk, `DISKBROOM_FUZZ_ROUNDS` the length.
@@ -1835,8 +2188,8 @@ mod tests {
         };
         // Odd seeds take folders as a whole, under a rule or in a home with projects.
         let (wholes, claimed, home) = (seed % 2 == 1, seed % 4 == 1, seed % 4 == 3);
-        let folder_name = |made: usize| match made % 5 {
-            i @ 0..3 if home => ["node_modules", "target", ".next"][i].to_string(),
+        let folder_name = |made: usize| match made % 7 {
+            i @ 0..5 if home => ["node_modules", "target", ".next", ".cache", ".git"][i].to_string(),
             _ => format!("s{made}"),
         };
         let old_time = |p: &Path, days: i64| {
@@ -1952,11 +2305,12 @@ mod tests {
                 made += 1;
                 changes += 1;
                 let size = if rnd(15) == 0 { (1 << 20) + rnd(1 << 20) } else { rnd(30_000) };
-                let what = rnd(15);
+                let what = rnd(19);
                 log.push(format!("{round}: {what} file {pick:?} folder {dir:?} number {made} inode {:?}", pick.as_ref().map(|p| fs::symlink_metadata(p).unwrap().ino())));
                 match (what, pick) {
                     (0 | 1, _) | (_, None) => {
-                        let p = dir.join(if home && rnd(4) == 0 { ["package.json", "Cargo.toml"][rnd(2)].into() } else { format!("n{made}.{}", ["txt", "log", "png", "bin", "db"][rnd(5)]) });
+                        let markers = ["package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.toml"];
+                        let p = dir.join(if home && rnd(3) == 0 { markers[rnd(markers.len())].into() } else { format!("n{made}.{}", ["txt", "log", "png", "bin", "db"][rnd(5)]) });
                         fs::write(&p, vec![2u8; size]).unwrap();
                         if rnd(2) == 0 {
                             old_time(&p, 1 + rnd(400) as i64);
@@ -2008,6 +2362,65 @@ mod tests {
                             open.push(h);
                         }
                     }
+                    (15, _) if dirs.len() >= 2 => {
+                        // Swap two sibling folders' names in place.
+                        let a = &dirs[rnd(dirs.len())];
+                        if let Some(pa) = a.parent() {
+                            if let Some(b) = dirs.iter().find(|d| d != &a && d.parent() == Some(pa)) {
+                                let tmp = pa.join(format!("swap_tmp_{made}"));
+                                if fs::rename(a, &tmp).is_ok() {
+                                    if fs::rename(b, a).is_ok() {
+                                        let _ = fs::rename(&tmp, b);
+                                    } else {
+                                        let _ = fs::rename(&tmp, a);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (16, _) if dir != tree => {
+                        // Rename folder in place to a rule name or chained move across two destinations.
+                        if let Some(parent) = dir.parent() {
+                            let step1 = parent.join(folder_name(made));
+                            if fs::rename(&dir, &step1).is_ok() {
+                                let to = any_dir(rnd(dirs.len() + 1));
+                                if !to.starts_with(&step1) && to != step1 {
+                                    let _ = fs::rename(&step1, to.join(folder_name(made + 1)));
+                                }
+                            }
+                        }
+                    }
+                    (17, Some(f)) => {
+                        // Grow and write a small file via MAP_SHARED mmap.
+                        if let Ok(h) = fs::OpenOptions::new().read(true).write(true).open(&f) {
+                            let new_len = (h.metadata().map(|m| m.len()).unwrap_or(0) + 4096).min(256 * 1024);
+                            if h.set_len(new_len).is_ok() && new_len > 0 {
+                                let ptr = unsafe {
+                                    libc::mmap(
+                                        std::ptr::null_mut(),
+                                        new_len as usize,
+                                        libc::PROT_READ | libc::PROT_WRITE,
+                                        libc::MAP_SHARED,
+                                        h.as_raw_fd(),
+                                        0,
+                                    )
+                                };
+                                if ptr != libc::MAP_FAILED {
+                                    unsafe {
+                                        *(ptr as *mut u8).add(new_len as usize - 1) = (made & 0xff) as u8;
+                                        libc::munmap(ptr, new_len as usize);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (18, Some(f)) => {
+                        // Hard link a file into a different directory (outside its current folder).
+                        let other = dirs.iter().find(|d| f.parent() != Some(d.as_path()));
+                        if let Some(d) = other {
+                            let _ = fs::hard_link(&f, d.join(format!("ext_hl_{made}")));
+                        }
+                    }
                     (_, _) => {
                         for h in &mut open {
                             h.write_all(&vec![5u8; 1 + rnd(9000)]).unwrap();
@@ -2018,13 +2431,25 @@ mod tests {
                     }
                 }
             }
-            if round % 10 == 9 {
-                // Damage on the disk. Folders it hits must be read again.
+            if round % 10 == 9 && cache_path.exists() {
+                // Damage on the disk: flipped bytes, truncated cache, or old dbcache6 format.
                 let mut raw = fs::read(&cache_path).unwrap();
-                for _ in 0..20 {
-                    // Damage to the index at the end makes the whole file useless, so half of the time it is spared.
-                    let i = rnd(raw.len() / (1 + round / 10 % 2));
-                    raw[i] ^= 1 << rnd(8);
+                match (round / 10) % 3 {
+                    0 => {
+                        for _ in 0..20 {
+                            let i = rnd(raw.len() / (1 + (round / 30) % 2));
+                            raw[i] ^= 1 << rnd(8);
+                        }
+                    }
+                    1 => {
+                        let cut = rnd(raw.len().max(1));
+                        raw.truncate(cut);
+                    }
+                    _ => {
+                        if raw.len() >= 8 {
+                            raw[..8].copy_from_slice(b"dbcache6");
+                        }
+                    }
                 }
                 fs::remove_file(&cache_path).unwrap();
                 fs::write(&cache_path, raw).unwrap();
