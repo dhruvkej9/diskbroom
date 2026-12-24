@@ -1,6 +1,7 @@
 //! The list of known space hogs. A path can only be cleaned "by rule" if it matches a pattern here.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -388,6 +389,8 @@ pub struct Matcher {
     by_folder: HashMap<String, Vec<(usize, usize)>>,
     /// Rules without any plain name.
     wild: Vec<usize>,
+    /// Changes when a new version or a new home could match other paths.
+    pub mark: u64,
 }
 
 impl Matcher {
@@ -419,7 +422,9 @@ impl Matcher {
                 }
             }
         }
-        Matcher { homes, loose: find("home-loose").expect("rule is in the table"), by_name, by_folder, wild }
+        let mut mark = crate::ids::Quick::default();
+        (env!("CARGO_PKG_VERSION"), &homes).hash(&mut mark);
+        Matcher { mark: mark.finish(), homes, loose: find("home-loose").expect("rule is in the table"), by_name, by_folder, wild }
     }
 
     /// Homes of root and of people (uid 1000 and up), from /etc/passwd.

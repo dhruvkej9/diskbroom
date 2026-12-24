@@ -137,10 +137,25 @@ fn open_dir(dir: &Path) -> Option<OwnedFd> {
 /// Where in the tree a file lies.
 #[derive(Clone, Copy)]
 struct Place {
+    /// A rule matched here or further up, so nested matches are skipped.
     claimed: bool,
     home: bool,
     in_git: bool,
     depth: u32,
+    /// The path is the one this folder had when the cache was written.
+    same: bool,
+    /// `Stirred::paths` may name something in here.
+    reached: bool,
+}
+
+impl Place {
+    fn top(claimed: bool, in_git: bool) -> Self {
+        Self { claimed, home: false, in_git, depth: 0, same: true, reached: true }
+    }
+
+    fn bits(self) -> u64 {
+        u64::from(self.in_git) | u64::from(self.claimed) << 1
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -333,6 +348,8 @@ struct SubEntry {
     ino: u64,
     own: u64,
     meta: Option<Stat>,
+    /// It had this name when the cache was written.
+    same: bool,
 }
 
 /// Largest first. Names decide between equals, so the same folder always gives the same list.
@@ -702,15 +719,16 @@ impl Ctx<'_> {
         }
     }
 
-    /// The dates of the record hold what else has to be the same when it is used.
-    fn remember_whole(&self, dev: u64, ino: u64, in_git: bool, sum: &Sum, whole: &Whole) {
+    /// The dates and the parent of the record hold what else has to be the same when it is used.
+    fn remember_whole(&self, dev: u64, ino: u64, at: Place, sum: &Sum, whole: &Whole) {
         let mut new = self.new.lock().unwrap();
         let Some(n) = new.as_mut() else { return };
         let f = Folder {
             dev,
             ino,
-            mtime: u64::from(in_git),
+            mtime: at.bits(),
             ctime: whole.largest,
+            parent: self.matcher.mark,
             files: sum.files,
             bytes: sum.bytes,
             older: sum.older,
@@ -771,15 +789,16 @@ impl Ctx<'_> {
         if trusted && f.live.iter().any(stale) {
             return None;
         }
-        // Under a rule nothing depends on names or places any more, so the whole folder can be taken at once.
+        // Rules look at the path. Under a rule that was met already they do not count any more.
         if trusted
-            && at.claimed
+            && (at.claimed || at.same)
             && !f.subs.is_empty()
             && let Some(s) = &self.stirred
             && !s.ids.contains(&(dev, ino))
-            && !s.paths.contains(dir.as_os_str())
+            && !at.reached
             && let Some(w) = old.whole(dev, ino)
-            && w.mtime == u64::from(at.in_git)
+            && w.mtime == at.bits()
+            && w.parent == self.matcher.mark
             && w.ctime < self.min_node
         {
             (*sum, *kinds) = (Sum::from(&w), w.kinds);
@@ -822,18 +841,18 @@ impl Ctx<'_> {
             }
             if clean(ino) && clean(s.ino) {
                 // The disk is not asked at all here.
-                subs.push(SubEntry { name: os_name.into(), ino: s.ino, own: s.own, meta: None });
+                subs.push(SubEntry { name: os_name.into(), ino: s.ino, own: s.own, meta: None, same: true });
             } else {
                 let path = dir.join(os_name);
                 if let Some(cm) = lstat_path(&path) && cm.is_dir() {
-                    subs.push(SubEntry { name: os_name.into(), ino: cm.ino, own: cm.own_bytes(), meta: Some(cm) });
+                    subs.push(SubEntry { name: os_name.into(), ino: cm.ino, own: cm.own_bytes(), meta: Some(cm), same: cm.ino == s.ino });
                 }
             }
         }
         Some(Recalled { subs, raw, plain: f.plain })
     }
 
-    /// Totals of `dir`. Inside a `claimed` folder a rule already matched, so nested matches are skipped.
+    /// Totals of `dir`.
     #[allow(clippy::too_many_arguments)]
     fn walk(
         &self,
@@ -842,11 +861,10 @@ impl Ctx<'_> {
         ino: u64,
         parent: u64,
         mut meta: Option<Stat>,
-        claimed: bool,
-        depth: u32,
-        in_git: bool,
+        mut at: Place,
         worker: &mut Worker,
     ) -> (Sum, Vec<Node>, Option<Whole>) {
+        let Place { claimed, in_git, depth, .. } = at;
         let mut sum = Sum::default();
         let mut nodes = Best::new(match (self.detail, depth) {
             (0, _) => usize::MAX,
@@ -857,7 +875,8 @@ impl Ctx<'_> {
         let home = !claimed && depth < 4 && self.matcher.homes.iter().any(|h| Path::new(h) == dir);
         let listed = depth < self.detail || home;
         // A mount point is skipped before it is touched: a sleeping network or Windows drive would stall the scan.
-        let holds_mounts = self.mount_parents.contains(dir.as_os_str());
+        at.reached = at.reached && self.stirred.as_ref().is_none_or(|s| s.paths.contains(dir.as_os_str()));
+        let holds_mounts = at.reached && self.mount_parents.contains(dir.as_os_str());
 
         let watch_clean = !listed && self.dirty.as_ref().is_some_and(|d| d.is_clean(dev, ino));
         if !watch_clean && meta.is_none() {
@@ -867,9 +886,9 @@ impl Ctx<'_> {
             }
         }
 
-        let at = Place { claimed, home, in_git, depth };
+        at.home = home;
         // A file open for writing can grow while its folder and the watcher stay quiet.
-        let recalled = if listed || self.trust && self.writing.contains(dir.as_os_str()) {
+        let recalled = if listed || self.trust && at.reached && self.writing.contains(dir.as_os_str()) {
             None
         } else {
             self.recall(
@@ -906,6 +925,13 @@ impl Ctx<'_> {
             // A folder that changed a moment ago may change again with the same time stamp.
             let mut quiet = m.touched() < self.now - 2;
             let (mut found_subs, mut plain) = (Vec::new(), true);
+            // The names the subfolders had when the cache was written.
+            let had: HashSet<(u64, Vec<u8>), Hash> = match &self.old {
+                Some(old) if self.stirred.is_some() && at.same && !claimed => {
+                    old.get_unchecked(dev, ino).map(|(f, _)| f.subs.into_iter().map(|s| (s.ino, s.name)).collect()).unwrap_or_default()
+                }
+                _ => HashSet::default(),
+            };
             let (mut calm, mut calm_kinds, mut live) = (Sum::default(), [0u64; 9], Vec::new());
             let Some(fd) = open_dir(dir) else {
                 self.errors.fetch_add(1, Relaxed);
@@ -975,6 +1001,7 @@ impl Ctx<'_> {
                             ino: cm.ino,
                             own: cm.own_bytes(),
                             meta: Some(cm),
+                            same: !had.is_empty() && had.contains(&(cm.ino, name_bytes.to_vec())),
                         });
                         continue;
                     }
@@ -1030,7 +1057,6 @@ impl Ctx<'_> {
             while let Some(sub_ent) = subs.get(next.fetch_add(1, Relaxed)) {
                 let path = dir.join(&sub_ent.name);
                 let rule = if claimed { None } else { self.matcher.find_known(&path, Some(false)) };
-                let child_in_git = in_git || sub_ent.name.as_bytes() == b".git";
                 let child_dev = sub_ent.meta.map_or(dev, |m| m.dev);
                 // Worktrees do not claim: one that must stay can still hold a node_modules that may go.
                 let (mut sub, kids, sub_whole) = self.walk(
@@ -1039,13 +1065,17 @@ impl Ctx<'_> {
                     sub_ent.ino,
                     ino,
                     sub_ent.meta,
-                    claimed || rule.is_some_and(|r| !r.worktree),
-                    depth + 1,
-                    child_in_git,
+                    Place {
+                        claimed: claimed || rule.is_some_and(|r| !r.worktree),
+                        in_git: in_git || sub_ent.name.as_bytes() == b".git",
+                        depth: depth + 1,
+                        same: at.same && sub_ent.same,
+                        ..at
+                    },
                     w,
                 );
                 sub.bytes += sub_ent.own;
-                let hidden = sub.bytes < self.min_node && sub.files < CROWD && child_dev == dev;
+                let hidden = rule.is_none() && sub.bytes < self.min_node && sub.files < CROWD && child_dev == dev;
                 whole = whole.zip(sub_whole.filter(|_| hidden)).map(|(a, b)| a.join(Whole { largest: b.largest.max(sub.bytes), ..b }));
                 if sub.swept() {
                     sub.used = sub.newest;
@@ -1094,7 +1124,7 @@ impl Ctx<'_> {
                 mine
             })
         };
-        let mut whole = (claimed && self.details && steady).then_some(Whole { kinds, largest: 0 });
+        let mut whole = (self.details && steady && !home).then_some(Whole { kinds, largest: 0 });
         let mut merge = |(s, out, more): (Sum, Vec<Hit>, Option<Whole>)| {
             whole = whole.zip(more).map(|(a, b)| a.join(b));
             sum.add(&s);
@@ -1106,7 +1136,7 @@ impl Ctx<'_> {
             worker.merge(hw);
         }
         if let Some(w) = whole.as_ref().filter(|_| !subs.is_empty()) {
-            self.remember_whole(dev, ino, in_git, &sum, w);
+            self.remember_whole(dev, ino, at, &sum, w);
         }
         let nodes = if depth >= DEEPEST { Best::new(1) } else { nodes.into_inner().unwrap() };
         // Release subs memory before returning up the recursion.
@@ -1257,7 +1287,7 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
                 .spawn_scoped(s, || {
                     let mut w = Worker::new();
                     let m = lstat_path(&d.mount)?;
-                    let (sum, kids, _) = ctx.walk(&d.mount, m.dev, m.ino, 0, Some(m), false, 0, false, &mut w);
+                    let (sum, kids, _) = ctx.walk(&d.mount, m.dev, m.ino, 0, Some(m), Place::top(false, false), &mut w);
                     Some((sum, kids, w))
                 })
                 .ok()
@@ -1401,7 +1431,7 @@ pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Out<'_>) + Sync) -> Re
     let (sum, kids, worker) = std::thread::scope(|s| {
         let walk = std::thread::Builder::new().stack_size(STACK).spawn_scoped(s, || {
             let mut w = Worker::new();
-            let (sum, kids, _) = ctx.walk(path, meta.dev, meta.ino, 0, Some(meta), true, 0, in_git, &mut w);
+            let (sum, kids, _) = ctx.walk(path, meta.dev, meta.ino, 0, Some(meta), Place::top(true, in_git), &mut w);
             (sum, kids, w)
         });
         walk.ok().and_then(|h| h.join().ok())
@@ -1480,7 +1510,7 @@ mod tests {
         fs::write(app.join("mounted/huge"), vec![1u8; 5 << 20]).unwrap();
         let mut w = Worker::new();
         let m = lstat_path(&root).unwrap();
-        let (sum, nodes, _) = ctx.walk(&root, m.dev, m.ino, 0, Some(m), false, 0, false, &mut w);
+        let (sum, nodes, _) = ctx.walk(&root, m.dev, m.ino, 0, Some(m), Place::top(false, false), &mut w);
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(sum.files, 5);
         assert!(sum.bytes >= 2 << 20 && sum.bytes < 3 << 20, "{}", sum.bytes);
@@ -1530,7 +1560,7 @@ mod tests {
             };
             let mut w = Worker::new();
             let m = lstat_path(&root).unwrap();
-            let (s, nodes, _) = ctx.walk(&root, m.dev, m.ino, 0, Some(m), false, 0, false, &mut w);
+            let (s, nodes, _) = ctx.walk(&root, m.dev, m.ino, 0, Some(m), Place::top(false, false), &mut w);
             assert_eq!(nodes.len(), 1);
             serde_json::from_str::<Value>(&serde_json::to_string(&json!({"trees": [{"c": nodes}]})).unwrap()).unwrap();
             ctx.new.lock().unwrap().take().unwrap().finish().unwrap();
@@ -1740,7 +1770,7 @@ mod tests {
             };
             let mut w = Worker::new();
             let m = lstat_path(&root).unwrap();
-            let (s, _nodes, _) = ctx.walk(&root, m.dev, m.ino, 0, Some(m), false, 0, false, &mut w);
+            let (s, _nodes, _) = ctx.walk(&root, m.dev, m.ino, 0, Some(m), Place::top(false, false), &mut w);
             ctx.new.lock().unwrap().take().unwrap().finish().unwrap();
             let mut top: Vec<_> = w.top.into_vec().into_iter().map(|Reverse((sz, _, p))| (sz, p)).collect();
             top.sort();
@@ -1803,6 +1833,12 @@ mod tests {
             x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (x >> 33) as usize % n.max(1)
         };
+        // Odd seeds take folders as a whole, under a rule or in a home with projects.
+        let (wholes, claimed, home) = (seed % 2 == 1, seed % 4 == 1, seed % 4 == 3);
+        let folder_name = |made: usize| match made % 5 {
+            i @ 0..3 if home => ["node_modules", "target", ".next"][i].to_string(),
+            _ => format!("s{made}"),
+        };
         let old_time = |p: &Path, days: i64| {
             let t = libc::timespec { tv_sec: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 - days * DAY - DAY / 2, tv_nsec: 0 };
             let c = CString::new(p.as_os_str().as_bytes()).unwrap();
@@ -1828,8 +1864,7 @@ mod tests {
             out.sort();
             out
         };
-        let matcher = Matcher::new(vec![]);
-        let claimed = seed % 2 == 1;
+        let matcher = Matcher::new(if home { vec![tree.to_str().unwrap().into()] } else { vec![] });
         let walk_once = |trust: bool, now: i64, save: bool| {
             let old = trust.then(|| cache::Old::load(&cache_path, 0)).flatten();
             let flushed = watch::flush_now(&watch_path);
@@ -1844,8 +1879,8 @@ mod tests {
                 matcher: &matcher,
                 mounts: HashSet::default(),
                 mount_parents: HashSet::default(),
-                // In a claimed tree folders are taken as a whole, if none of them has to be listed.
-                min_node: if claimed { MB } else { 1 },
+                // A folder that has to be listed is never taken as a whole.
+                min_node: if wholes { MB } else { 1 },
                 spare: AtomicIsize::new(0),
                 files: AtomicU64::new(0),
                 bytes: AtomicU64::new(0),
@@ -1863,12 +1898,12 @@ mod tests {
                 met: Mutex::default(),
         stirred: None,
             };
-            if claimed && ctx.trust && !save && let (Some(old), Some(dirty)) = (&ctx.old, &ctx.dirty) {
+            if wholes && ctx.trust && !save && let (Some(old), Some(dirty)) = (&ctx.old, &ctx.dirty) {
                 ctx.stirred = Stirred::new(old, dirty, ctx.writing.iter().map(Path::new));
             }
             let mut w = Worker::new();
             let m = lstat_path(&tree).unwrap();
-            let (s, kids, _) = ctx.walk(&tree, m.dev, m.ino, 0, Some(m), claimed, 0, false, &mut w);
+            let (s, kids, _) = ctx.walk(&tree, m.dev, m.ino, 0, Some(m), Place::top(claimed, false), &mut w);
             let fallback = ctx.missed_changes(&watch_path);
             if let Some(n) = ctx.new.lock().unwrap().take() {
                 n.finish().unwrap();
@@ -1921,7 +1956,7 @@ mod tests {
                 log.push(format!("{round}: {what} file {pick:?} folder {dir:?} number {made} inode {:?}", pick.as_ref().map(|p| fs::symlink_metadata(p).unwrap().ino())));
                 match (what, pick) {
                     (0 | 1, _) | (_, None) => {
-                        let p = dir.join(format!("n{made}.{}", ["txt", "log", "png", "bin", "db"][rnd(5)]));
+                        let p = dir.join(if home && rnd(4) == 0 { ["package.json", "Cargo.toml"][rnd(2)].into() } else { format!("n{made}.{}", ["txt", "log", "png", "bin", "db"][rnd(5)]) });
                         fs::write(&p, vec![2u8; size]).unwrap();
                         if rnd(2) == 0 {
                             old_time(&p, 1 + rnd(400) as i64);
@@ -1955,12 +1990,12 @@ mod tests {
                         let _ = fs::set_permissions(&f, fs::Permissions::from_mode([0o600, 0o644, 0o400][rnd(3)]));
                     }
                     (9, Some(f)) => old_time(&f, rnd(400) as i64),
-                    (10, _) => fs::create_dir_all(dir.join(format!("s{made}"))).unwrap(),
+                    (10, _) => fs::create_dir_all(dir.join(folder_name(made))).unwrap(),
                     (11, _) if dir != tree => {
                         // Moves a folder somewhere that is not inside it.
                         let to = any_dir(rnd(dirs.len() + 1));
                         if !to.starts_with(&dir) {
-                            let _ = fs::rename(&dir, to.join(format!("r{made}")));
+                            let _ = fs::rename(&dir, to.join(folder_name(made)));
                         }
                     }
                     (12, _) if dir != tree && rnd(3) == 0 => {
