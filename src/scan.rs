@@ -2365,15 +2365,15 @@ mod tests {
                     (15, _) if dirs.len() >= 2 => {
                         // Swap two sibling folders' names in place.
                         let a = &dirs[rnd(dirs.len())];
-                        if let Some(pa) = a.parent() {
-                            if let Some(b) = dirs.iter().find(|d| d != &a && d.parent() == Some(pa)) {
-                                let tmp = pa.join(format!("swap_tmp_{made}"));
-                                if fs::rename(a, &tmp).is_ok() {
-                                    if fs::rename(b, a).is_ok() {
-                                        let _ = fs::rename(&tmp, b);
-                                    } else {
-                                        let _ = fs::rename(&tmp, a);
-                                    }
+                        if let Some(pa) = a.parent()
+                            && let Some(b) = dirs.iter().find(|d| d != &a && d.parent() == Some(pa))
+                        {
+                            let tmp = pa.join(format!("swap_tmp_{made}"));
+                            if fs::rename(a, &tmp).is_ok() {
+                                if fs::rename(b, a).is_ok() {
+                                    let _ = fs::rename(&tmp, b);
+                                } else {
+                                    let _ = fs::rename(&tmp, a);
                                 }
                             }
                         }
