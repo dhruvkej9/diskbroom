@@ -1,0 +1,674 @@
+{
+ "date": "2026-12-24T17:40:53+00:00",
+ "kernel": "7.0.0-1020-azure",
+ "arch": "aarch64",
+ "cpu": "Neoverse-V3",
+ "cores": 4,
+ "ram_gb": 15.6,
+ "versions": {
+  "diskbroom": "0.8.0",
+  "du": "9.4",
+  "gdu": "6.0.0",
+  "ncdu": "1.19",
+  "dua": "3.2.0",
+  "dust": "1.2.8"
+ },
+ "sample_ms": 5,
+ "rounds": 5,
+ "seed": 1,
+ "cgroup_v2": true,
+ "modes": {
+  "folder": {
+   "target": "/fx/dist150k",
+   "tools": {
+    "diskbroom": {
+     "runs": [
+      {
+       "status": "ok",
+       "wall_ms": 41.89,
+       "peak_pss_kb": 5176,
+       "peak_rss_kb": 6620,
+       "cgroup_peak_kb": null,
+       "samples": 5,
+       "round": 1
+      },
+      {
+       "status": "ok",
+       "wall_ms": 41.22,
+       "peak_pss_kb": 5182,
+       "peak_rss_kb": 6688,
+       "cgroup_peak_kb": null,
+       "samples": 5,
+       "round": 2
+      },
+      {
+       "status": "ok",
+       "wall_ms": 35.47,
+       "peak_pss_kb": 5156,
+       "peak_rss_kb": 6616,
+       "cgroup_peak_kb": null,
+       "samples": 4,
+       "round": 3
+      },
+      {
+       "status": "ok",
+       "wall_ms": 39.45,
+       "peak_pss_kb": 5056,
+       "peak_rss_kb": 6516,
+       "cgroup_peak_kb": null,
+       "samples": 4,
+       "round": 4
+      },
+      {
+       "status": "ok",
+       "wall_ms": 38.59,
+       "peak_pss_kb": 5024,
+       "peak_rss_kb": 6484,
+       "cgroup_peak_kb": null,
+       "samples": 4,
+       "round": 5
+      }
+     ]
+    },
+    "du": {
+     "runs": [
+      {
+       "status": "ok",
+       "wall_ms": 559.68,
+       "peak_pss_kb": 576,
+       "peak_rss_kb": 2152,
+       "cgroup_peak_kb": null,
+       "samples": 78,
+       "round": 1
+      },
+      {
+       "status": "ok",
+       "wall_ms": 118.49,
+       "peak_pss_kb": 572,
+       "peak_rss_kb": 2156,
+       "cgroup_peak_kb": null,
+       "samples": 16,
+       "round": 2
+      },
+      {
+       "status": "ok",
+       "wall_ms": 122.39,
+       "peak_pss_kb": 576,
+       "peak_rss_kb": 2160,
+       "cgroup_peak_kb": null,
+       "samples": 16,
+       "round": 3
+      },
+      {
+       "status": "ok",
+       "wall_ms": 120.71,
+       "peak_pss_kb": 576,
+       "peak_rss_kb": 2160,
+       "cgroup_peak_kb": null,
+       "samples": 16,
+       "round": 4
+      },
+      {
+       "status": "ok",
+       "wall_ms": 119.81,
+       "peak_pss_kb": 576,
+       "peak_rss_kb": 2160,
+       "cgroup_peak_kb": null,
+       "samples": 16,
+       "round": 5
+      }
+     ]
+    },
+    "gdu": {
+     "runs": [
+      {
+       "status": "ok",
+       "wall_ms": 70.27,
+       "peak_pss_kb": 19996,
+       "peak_rss_kb": 20004,
+       "cgroup_peak_kb": null,
+       "samples": 8,
+       "round": 1
+      },
+      {
+       "status": "ok",
+       "wall_ms": 61.02,
+       "peak_pss_kb": 20040,
+       "peak_rss_kb": 20048,
+       "cgroup_peak_kb": null,
+       "samples": 7,
+       "round": 2
+      },
+      {
+       "status": "ok",
+       "wall_ms": 61.31,
+       "peak_pss_kb": 18920,
+       "peak_rss_kb": 18928,
+       "cgroup_peak_kb": null,
+       "samples": 7,
+       "round": 3
+      },
+      {
+       "status": "ok",
+       "wall_ms": 72.94,
+       "peak_pss_kb": 21396,
+       "peak_rss_kb": 21404,
+       "cgroup_peak_kb": null,
+       "samples": 9,
+       "round": 4
+      },
+      {
+       "status": "ok",
+       "wall_ms": 66.1,
+       "peak_pss_kb": 20556,
+       "peak_rss_kb": 20564,
+       "cgroup_peak_kb": null,
+       "samples": 8,
+       "round": 5
+      }
+     ]
+    },
+    "ncdu": {
+     "runs": [
+      {
+       "status": "ok",
+       "wall_ms": 132.24,
+       "peak_pss_kb": 401,
+       "peak_rss_kb": 2032,
+       "cgroup_peak_kb": null,
+       "samples": 18,
+       "round": 1
+      },
+      {
+       "status": "ok",
+       "wall_ms": 129.15,
+       "peak_pss_kb": 401,
+       "peak_rss_kb": 2036,
+       "cgroup_peak_kb": null,
+       "samples": 17,
+       "round": 2
+      },
+      {
+       "status": "ok",
+       "wall_ms": 126.92,
+       "peak_pss_kb": 401,
+       "peak_rss_kb": 2020,
+       "cgroup_peak_kb": null,
+       "samples": 17,
+       "round": 3
+      },
+      {
+       "status": "ok",
+       "wall_ms": 132.55,
+       "peak_pss_kb": 401,
+       "peak_rss_kb": 2036,
+       "cgroup_peak_kb": null,
+       "samples": 18,
+       "round": 4
+      },
+      {
+       "status": "ok",
+       "wall_ms": 132.17,
+       "peak_pss_kb": 401,
+       "peak_rss_kb": 2036,
+       "cgroup_peak_kb": null,
+       "samples": 18,
+       "round": 5
+      }
+     ]
+    },
+    "dua": {
+     "runs": [
+      {
+       "status": "ok",
+       "wall_ms": 285.21,
+       "peak_pss_kb": 3260,
+       "peak_rss_kb": 3260,
+       "cgroup_peak_kb": null,
+       "samples": 39,
+       "round": 1
+      },
+      {
+       "status": "ok",
+       "wall_ms": 269.99,
+       "peak_pss_kb": 3272,
+       "peak_rss_kb": 3272,
+       "cgroup_peak_kb": null,
+       "samples": 37,
+       "round": 2
+      },
+      {
+       "status": "ok",
+       "wall_ms": 273.58,
+       "peak_pss_kb": 3256,
+       "peak_rss_kb": 3256,
+       "cgroup_peak_kb": null,
+       "samples": 37,
+       "round": 3
+      },
+      {
+       "status": "ok",
+       "wall_ms": 263.57,
+       "peak_pss_kb": 3244,
+       "peak_rss_kb": 3244,
+       "cgroup_peak_kb": null,
+       "samples": 36,
+       "round": 4
+      },
+      {
+       "status": "ok",
+       "wall_ms": 262.94,
+       "peak_pss_kb": 3260,
+       "peak_rss_kb": 3260,
+       "cgroup_peak_kb": null,
+       "samples": 36,
+       "round": 5
+      }
+     ]
+    },
+    "dust": {
+     "runs": [
+      {
+       "status": "ok",
+       "wall_ms": 498.68,
+       "peak_pss_kb": 26824,
+       "peak_rss_kb": 26832,
+       "cgroup_peak_kb": null,
+       "samples": 68,
+       "round": 1
+      },
+      {
+       "status": "ok",
+       "wall_ms": 499.32,
+       "peak_pss_kb": 30076,
+       "peak_rss_kb": 30084,
+       "cgroup_peak_kb": null,
+       "samples": 68,
+       "round": 2
+      },
+      {
+       "status": "ok",
+       "wall_ms": 496.07,
+       "peak_pss_kb": 31140,
+       "peak_rss_kb": 31148,
+       "cgroup_peak_kb": null,
+       "samples": 67,
+       "round": 3
+      },
+      {
+       "status": "ok",
+       "wall_ms": 479.0,
+       "peak_pss_kb": 28980,
+       "peak_rss_kb": 28988,
+       "cgroup_peak_kb": null,
+       "samples": 65,
+       "round": 4
+      },
+      {
+       "status": "ok",
+       "wall_ms": 478.07,
+       "peak_pss_kb": 29520,
+       "peak_rss_kb": 29528,
+       "cgroup_peak_kb": null,
+       "samples": 65,
+       "round": 5
+      }
+     ]
+    }
+   }
+  },
+  "full": {
+   "target": "/",
+   "tools": {
+    "diskbroom": {
+     "runs": [
+      {
+       "status": "ok",
+       "wall_ms": 3826.58,
+       "peak_pss_kb": 240677,
+       "peak_rss_kb": 370540,
+       "cgroup_peak_kb": null,
+       "samples": 471,
+       "round": 1
+      },
+      {
+       "status": "ok",
+       "wall_ms": 619.15,
+       "peak_pss_kb": 125957,
+       "peak_rss_kb": 158272,
+       "cgroup_peak_kb": null,
+       "samples": 76,
+       "round": 2
+      },
+      {
+       "status": "ok",
+       "wall_ms": 578.38,
+       "peak_pss_kb": 130637,
+       "peak_rss_kb": 151152,
+       "cgroup_peak_kb": null,
+       "samples": 74,
+       "round": 3
+      },
+      {
+       "status": "ok",
+       "wall_ms": 624.78,
+       "peak_pss_kb": 122285,
+       "peak_rss_kb": 134908,
+       "cgroup_peak_kb": null,
+       "samples": 78,
+       "round": 4
+      },
+      {
+       "status": "ok",
+       "wall_ms": 650.84,
+       "peak_pss_kb": 126810,
+       "peak_rss_kb": 139856,
+       "cgroup_peak_kb": null,
+       "samples": 82,
+       "round": 5
+      }
+     ]
+    },
+    "du": {
+     "runs": [
+      {
+       "status": "ok",
+       "wall_ms": 1242.03,
+       "peak_pss_kb": 26506,
+       "peak_rss_kb": 28076,
+       "cgroup_peak_kb": null,
+       "samples": 172,
+       "round": 1
+      },
+      {
+       "status": "ok",
+       "wall_ms": 1240.05,
+       "peak_pss_kb": 26509,
+       "peak_rss_kb": 28092,
+       "cgroup_peak_kb": null,
+       "samples": 172,
+       "round": 2
+      },
+      {
+       "status": "ok",
+       "wall_ms": 1252.72,
+       "peak_pss_kb": 26507,
+       "peak_rss_kb": 28092,
+       "cgroup_peak_kb": null,
+       "samples": 173,
+       "round": 3
+      },
+      {
+       "status": "ok",
+       "wall_ms": 1242.59,
+       "peak_pss_kb": 26506,
+       "peak_rss_kb": 28092,
+       "cgroup_peak_kb": null,
+       "samples": 171,
+       "round": 4
+      },
+      {
+       "status": "ok",
+       "wall_ms": 1252.25,
+       "peak_pss_kb": 26507,
+       "peak_rss_kb": 28092,
+       "cgroup_peak_kb": null,
+       "samples": 173,
+       "round": 5
+      }
+     ]
+    },
+    "gdu": {
+     "runs": [
+      {
+       "status": "ok",
+       "wall_ms": 628.3,
+       "peak_pss_kb": 29748,
+       "peak_rss_kb": 29756,
+       "cgroup_peak_kb": null,
+       "samples": 76,
+       "round": 1
+      },
+      {
+       "status": "ok",
+       "wall_ms": 588.25,
+       "peak_pss_kb": 30688,
+       "peak_rss_kb": 30696,
+       "cgroup_peak_kb": null,
+       "samples": 70,
+       "round": 2
+      },
+      {
+       "status": "ok",
+       "wall_ms": 621.48,
+       "peak_pss_kb": 30152,
+       "peak_rss_kb": 30160,
+       "cgroup_peak_kb": null,
+       "samples": 75,
+       "round": 3
+      },
+      {
+       "status": "ok",
+       "wall_ms": 631.78,
+       "peak_pss_kb": 30216,
+       "peak_rss_kb": 30224,
+       "cgroup_peak_kb": null,
+       "samples": 75,
+       "round": 4
+      },
+      {
+       "status": "ok",
+       "wall_ms": 597.91,
+       "peak_pss_kb": 30064,
+       "peak_rss_kb": 30072,
+       "cgroup_peak_kb": null,
+       "samples": 70,
+       "round": 5
+      }
+     ]
+    },
+    "ncdu": {
+     "runs": [
+      {
+       "status": "ok",
+       "wall_ms": 1292.05,
+       "peak_pss_kb": 1295,
+       "peak_rss_kb": 2932,
+       "cgroup_peak_kb": null,
+       "samples": 181,
+       "round": 1
+      },
+      {
+       "status": "ok",
+       "wall_ms": 1283.77,
+       "peak_pss_kb": 1300,
+       "peak_rss_kb": 2936,
+       "cgroup_peak_kb": null,
+       "samples": 180,
+       "round": 2
+      },
+      {
+       "status": "ok",
+       "wall_ms": 1278.68,
+       "peak_pss_kb": 1298,
+       "peak_rss_kb": 2920,
+       "cgroup_peak_kb": null,
+       "samples": 179,
+       "round": 3
+      },
+      {
+       "status": "ok",
+       "wall_ms": 1291.72,
+       "peak_pss_kb": 1300,
+       "peak_rss_kb": 2928,
+       "cgroup_peak_kb": null,
+       "samples": 181,
+       "round": 4
+      },
+      {
+       "status": "ok",
+       "wall_ms": 1290.44,
+       "peak_pss_kb": 1295,
+       "peak_rss_kb": 2932,
+       "cgroup_peak_kb": null,
+       "samples": 180,
+       "round": 5
+      }
+     ]
+    },
+    "dua": {
+     "runs": [
+      {
+       "status": "ok",
+       "wall_ms": 2061.93,
+       "peak_pss_kb": 7196,
+       "peak_rss_kb": 7196,
+       "cgroup_peak_kb": null,
+       "samples": 282,
+       "round": 1
+      },
+      {
+       "status": "ok",
+       "wall_ms": 2135.35,
+       "peak_pss_kb": 7568,
+       "peak_rss_kb": 7568,
+       "cgroup_peak_kb": null,
+       "samples": 292,
+       "round": 2
+      },
+      {
+       "status": "ok",
+       "wall_ms": 2026.92,
+       "peak_pss_kb": 7708,
+       "peak_rss_kb": 7708,
+       "cgroup_peak_kb": null,
+       "samples": 272,
+       "round": 3
+      },
+      {
+       "status": "ok",
+       "wall_ms": 2171.16,
+       "peak_pss_kb": 7256,
+       "peak_rss_kb": 7256,
+       "cgroup_peak_kb": null,
+       "samples": 298,
+       "round": 4
+      },
+      {
+       "status": "ok",
+       "wall_ms": 2233.69,
+       "peak_pss_kb": 7564,
+       "peak_rss_kb": 7564,
+       "cgroup_peak_kb": null,
+       "samples": 301,
+       "round": 5
+      }
+     ]
+    },
+    "dust": {
+     "runs": [
+      {
+       "status": "ok",
+       "wall_ms": 34555.95,
+       "peak_pss_kb": 331184,
+       "peak_rss_kb": 331192,
+       "cgroup_peak_kb": null,
+       "samples": 4323,
+       "round": 1
+      },
+      {
+       "status": "ok",
+       "wall_ms": 3532.61,
+       "peak_pss_kb": 327320,
+       "peak_rss_kb": 327328,
+       "cgroup_peak_kb": null,
+       "samples": 430,
+       "round": 2
+      },
+      {
+       "status": "ok",
+       "wall_ms": 3568.63,
+       "peak_pss_kb": 332736,
+       "peak_rss_kb": 332744,
+       "cgroup_peak_kb": null,
+       "samples": 430,
+       "round": 3
+      },
+      {
+       "status": "ok",
+       "wall_ms": 3604.6,
+       "peak_pss_kb": 317876,
+       "peak_rss_kb": 317884,
+       "cgroup_peak_kb": null,
+       "samples": 438,
+       "round": 4
+      },
+      {
+       "status": "ok",
+       "wall_ms": 3644.07,
+       "peak_pss_kb": 326780,
+       "peak_rss_kb": 326788,
+       "cgroup_peak_kb": null,
+       "samples": 435,
+       "round": 5
+      }
+     ]
+    }
+   }
+  },
+  "quick": {
+   "target": "/",
+   "tools": {
+    "diskbroom": {
+     "runs": [
+      {
+       "status": "ok",
+       "wall_ms": 262.29,
+       "peak_pss_kb": 30427,
+       "peak_rss_kb": 31948,
+       "cgroup_peak_kb": null,
+       "samples": 35,
+       "round": 1
+      },
+      {
+       "status": "ok",
+       "wall_ms": 268.73,
+       "peak_pss_kb": 29759,
+       "peak_rss_kb": 31284,
+       "cgroup_peak_kb": null,
+       "samples": 36,
+       "round": 2
+      },
+      {
+       "status": "ok",
+       "wall_ms": 260.45,
+       "peak_pss_kb": 29647,
+       "peak_rss_kb": 31172,
+       "cgroup_peak_kb": null,
+       "samples": 35,
+       "round": 3
+      },
+      {
+       "status": "ok",
+       "wall_ms": 264.23,
+       "peak_pss_kb": 29527,
+       "peak_rss_kb": 31052,
+       "cgroup_peak_kb": null,
+       "samples": 35,
+       "round": 4
+      },
+      {
+       "status": "ok",
+       "wall_ms": 261.22,
+       "peak_pss_kb": 29791,
+       "peak_rss_kb": 31316,
+       "cgroup_peak_kb": null,
+       "samples": 35,
+       "round": 5
+      }
+     ]
+    }
+   }
+  }
+ }
+}
