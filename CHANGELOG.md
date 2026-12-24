@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.1
+
+- Cleanup rules are found by the names in a path. Before, every folder was tried against all rules that end in a wildcard, which took half the processor time of a quick scan.
+
 ## 0.5.0
 
 - A close look at a folder keeps only the entries it can show, instead of one entry per file. A folder of 30,000 files now takes 2.3 MB instead of 10.2 MB.

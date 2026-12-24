@@ -376,25 +376,40 @@ fn tail_match(pat: &str, path: &str) -> Option<usize> {
 const PROJECT_DIRS: &[&str] = &["/.claude/worktrees/", "/.worktrees/", "/.codex/worktrees/", "/.cursor/worktrees/", "/.t3/worktrees/",
     "/.superset/worktrees/", "/.paseo/worktrees/", "/.claude-squad/worktrees/", "/.vibe-kanban-workspaces/", "/.t3/scratch/", "/.openclaw/workspace/"];
 
+/// No rule has its nearest plain name further up than this.
+const DEEPEST: usize = 3;
+
 pub struct Matcher {
     pub homes: Vec<String>,
     pub loose: &'static Rule,
     /// Rules indexed by exact final path component (O(1) lookup).
     by_name: HashMap<&'static str, Vec<usize>>,
-    /// Rules with wildcard final path components (checked in RULES order).
+    /// Rules with wildcard final path components, by their nearest plain name: how many levels up it is, and the name.
+    by_folder: HashMap<String, Vec<(usize, usize)>>,
+    /// Rules without any plain name.
     wild: Vec<usize>,
 }
 
 impl Matcher {
     pub fn new(homes: Vec<String>) -> Self {
         let mut by_name: HashMap<&'static str, Vec<usize>> = HashMap::new();
+        let mut by_folder: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
         let mut wild: Vec<usize> = Vec::new();
         for (idx, r) in RULES.iter().enumerate() {
             for &pat in r.pats {
                 let last = pat.rsplit('/').next().unwrap_or(pat);
                 if last.contains('*') {
-                    if wild.last() != Some(&idx) {
+                    let (up, name) = pat.rsplit('/').enumerate().find(|(_, n)| !n.contains('*')).unwrap_or((0, ""));
+                    let names: Vec<&str> = match name {
+                        "" => vec![],
+                        "~" => homes.iter().filter_map(|h| h.rsplit('/').next()).collect(),
+                        n => vec![n],
+                    };
+                    if name.is_empty() {
                         wild.push(idx);
+                    }
+                    for n in names {
+                        by_folder.entry(n.into()).or_default().push((up, idx));
                     }
                 } else {
                     let v = by_name.entry(last).or_default();
@@ -404,7 +419,7 @@ impl Matcher {
                 }
             }
         }
-        Matcher { homes, loose: find("home-loose").expect("rule is in the table"), by_name, wild }
+        Matcher { homes, loose: find("home-loose").expect("rule is in the table"), by_name, by_folder, wild }
     }
 
     /// Homes of root and of people (uid 1000 and up), from /etc/passwd.
@@ -468,26 +483,19 @@ impl Matcher {
         self.check_known(rule, path, None)
     }
 
-    /// Finds the highest-priority matching rule using O(1) basename indexing.
+    /// The first matching rule of the table. Only rules that share a name with the path are tried.
     pub fn find_known(&self, path: &Path, is_file: Option<bool>) -> Option<&'static Rule> {
-        let base = path.file_name().and_then(|n| n.to_str())?;
-        let named = self.by_name.get(base).map(Vec::as_slice).unwrap_or(&[]);
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < named.len() || j < self.wild.len() {
-            let idx = match (named.get(i), self.wild.get(j)) {
-                (Some(&a), Some(&b)) if a < b => { i += 1; a }
-                (Some(&a), Some(&b)) if b < a => { j += 1; b }
-                (Some(&a), Some(_)) => { i += 1; j += 1; a }
-                (Some(&a), None) => { i += 1; a }
-                (None, Some(&b)) => { j += 1; b }
-                (None, None) => break,
-            };
-            let r = &RULES[idx];
-            if self.check_known(r, path, is_file) {
-                return Some(r);
-            }
+        let mut names = path.to_str()?.rsplit('/');
+        let base = names.next()?;
+        let mut maybe: Vec<usize> = Vec::new();
+        maybe.extend(self.by_name.get(base).into_iter().flatten());
+        maybe.extend(&self.wild);
+        for (up, name) in (1..).zip(names.take(DEEPEST)) {
+            maybe.extend(self.by_folder.get(name).into_iter().flatten().filter(|x| x.0 == up).map(|x| x.1));
         }
-        None
+        maybe.sort_unstable();
+        maybe.dedup();
+        maybe.into_iter().map(|i| &RULES[i]).find(|r| self.check_known(r, path, is_file))
     }
 
     #[cfg(test)]
@@ -556,6 +564,12 @@ mod tests {
             }
         }
         assert!(hits > 300, "{hits}");
+    }
+
+    #[test]
+    fn no_plain_name_is_too_far_up() {
+        let m = m();
+        assert!(m.wild.is_empty() && m.by_folder.values().flatten().all(|x| (1..=DEEPEST).contains(&x.0)));
     }
 
     fn m() -> Matcher {
