@@ -4,9 +4,10 @@
 use crate::{cache, system};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ const MAGIC: &[u8; 8] = b"dbwatch2";
 const HEADER_LEN: usize = 24; // MAGIC (8) + session_id (8) + disk count (4) + folder count (4)
 const MAX_DIRTY: usize = 250_000;
 const FLUSH: Duration = Duration::from_millis(250);
-/// A scan waits this long before it reads the list, so changes made just before it are on it.
+/// Fallback wait when talking to an older watcher without a control socket.
 pub const SETTLE: Duration = Duration::from_millis(600);
 
 // Linux fanotify ABI constants (identical on x86_64 and aarch64).
@@ -72,10 +73,14 @@ pub fn state_path() -> PathBuf {
     cache::dir().join("watch.state")
 }
 
+fn sock_path(state: &Path) -> PathBuf {
+    state.with_extension("sock")
+}
+
 fn random_session() -> u64 {
     let mut b = [0u8; 8];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = std::io::Read::read_exact(&mut f, &mut b);
+        let _ = f.read_exact(&mut b);
     }
     let v = u64::from_le_bytes(b);
     if v == 0 { 1 } else { v }
@@ -105,6 +110,31 @@ fn alive(state: &Path) -> bool {
     let Ok(f) = std::fs::File::open(state.with_extension("lock")) else { return false };
     let mut l = whole_file();
     unsafe { libc::fcntl(f.as_raw_fd(), libc::F_OFD_GETLK, &mut l) == 0 && l.l_type != libc::F_UNLCK as libc::c_short }
+}
+
+fn bind_sock(state: &Path) -> Option<UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let p = sock_path(state);
+    let _ = std::fs::remove_file(&p);
+    let listener = UnixListener::bind(&p).ok()?;
+    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+    let _ = listener.set_nonblocking(true);
+    Some(listener)
+}
+
+/// Asks the live watcher to drain fanotify events and flush `watch.state` synchronously (~1 ms).
+/// Falls back to `SETTLE` sleep if the control socket is absent (e.g. older watcher binary).
+pub fn flush_now(state: &Path) {
+    let p = sock_path(state);
+    if let Ok(mut s) = UnixStream::connect(&p) {
+        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = s.set_write_timeout(Some(Duration::from_millis(200)));
+        let mut ack = [0u8; 2];
+        if s.read_exact(&mut ack).is_ok() {
+            return;
+        }
+    }
+    std::thread::sleep(SETTLE);
 }
 
 fn write_state(path: &Path, session_id: u64, disks: &[u64], dirty: &HashSet<(u64, u64)>) -> std::io::Result<()> {
@@ -196,6 +226,75 @@ pub fn run() -> Result<(), String> {
     run_loop(&state_path())
 }
 
+fn drain_events(
+    fan_fd: libc::c_int,
+    buf: &mut [u8],
+    fsid_map: &HashMap<[i32; 2], OwnedFd>,
+    dirty: &mut HashSet<(u64, u64)>,
+    pending_flush: &mut bool,
+    lost: &mut bool,
+) {
+    loop {
+        let n = unsafe { libc::read(fan_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n <= 0 {
+            break;
+        }
+        let mut off = 0usize;
+        let total = n as usize;
+        while off + std::mem::size_of::<FanotifyEventMetadata>() <= total {
+            let meta = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(off) as *const FanotifyEventMetadata) };
+            let elen = meta.event_len as usize;
+            if elen < std::mem::size_of::<FanotifyEventMetadata>() || off + elen > total {
+                break;
+            }
+            if (meta.mask & FAN_Q_OVERFLOW) != 0 {
+                *lost = true;
+                off += elen;
+                continue;
+            }
+            let mut info_off = off + meta.metadata_len as usize;
+            while info_off + std::mem::size_of::<FanotifyEventInfoHeader>() <= off + elen {
+                let hdr = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(info_off) as *const FanotifyEventInfoHeader) };
+                let ilen = hdr.len as usize;
+                if ilen < std::mem::size_of::<FanotifyEventInfoHeader>() || info_off + ilen > off + elen {
+                    break;
+                }
+                if matches!(hdr.info_type, FAN_EVENT_INFO_TYPE_DFID | FAN_EVENT_INFO_TYPE_DFID_NAME | FAN_EVENT_INFO_TYPE_FID)
+                    && ilen > std::mem::size_of::<FanotifyEventInfoFid>() + 8
+                {
+                    let fid = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(info_off) as *const FanotifyEventInfoFid) };
+                    if let Some(mfd) = fsid_map.get(&fid.fsid) {
+                        let handle_ptr = unsafe { buf.as_ptr().add(info_off + std::mem::size_of::<FanotifyEventInfoFid>()) };
+                        let fd = unsafe {
+                            libc::syscall(
+                                libc::SYS_open_by_handle_at,
+                                mfd.as_raw_fd(),
+                                handle_ptr,
+                                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                            )
+                        } as libc::c_int;
+                        if fd >= 0 {
+                            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                            let known = unsafe { libc::fstat(fd, &mut st) } == 0;
+                            unsafe { libc::close(fd) };
+                            // The folder around a changed file is reported too, the file itself is not needed.
+                            if known && st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                                *pending_flush |= dirty.insert((st.st_dev, st.st_ino));
+                            }
+                            *lost |= !known;
+                        } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::ESTALE) {
+                            // ESTALE: it is deleted already, and the folder around it is reported.
+                            *lost = true;
+                        }
+                    }
+                }
+                info_off += ilen;
+            }
+            off += elen;
+        }
+    }
+}
+
 fn run_loop(state: &Path) -> Result<(), String> {
     let _lock = lock(state).map_err(|e| format!("another watcher runs already ({e})"))?;
     let flags = FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK | FAN_REPORT_FID | FAN_REPORT_DIR_FID;
@@ -205,6 +304,7 @@ fn run_loop(state: &Path) -> Result<(), String> {
         return Err(format!("fanotify_init failed: {}", std::io::Error::last_os_error()));
     }
     let fan_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let sock = bind_sock(state);
 
     let mounts = system::mounts();
     let disks = system::disks(&mounts);
@@ -260,8 +360,12 @@ fn run_loop(state: &Path) -> Result<(), String> {
         // Events were lost, or there are too many to keep. A new session makes the next scan compare dates instead.
         let mut lost = false;
         let timeout_ms = if pending_flush { FLUSH.as_millis() as libc::c_int } else { -1 };
-        let mut pfd = libc::pollfd { fd: fan_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        let pr = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        let mut pfds = [
+            libc::pollfd { fd: fan_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: sock.as_ref().map_or(-1, AsRawFd::as_raw_fd), events: libc::POLLIN, revents: 0 },
+        ];
+        let nfds = if sock.is_some() { 2 } else { 1 };
+        let pr = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
         if pr < 0 {
             let e = std::io::Error::last_os_error();
             if e.kind() == std::io::ErrorKind::Interrupted {
@@ -269,79 +373,39 @@ fn run_loop(state: &Path) -> Result<(), String> {
             }
             return Err(format!("poll failed: {e}"));
         }
-        if pr > 0 && (pfd.revents & libc::POLLIN) != 0 {
-            loop {
-                let n = unsafe { libc::read(fan_fd.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-                if n <= 0 {
-                    break;
-                }
-                let mut off = 0usize;
-                let total = n as usize;
-                while off + std::mem::size_of::<FanotifyEventMetadata>() <= total {
-                    let meta = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(off) as *const FanotifyEventMetadata) };
-                    let elen = meta.event_len as usize;
-                    if elen < std::mem::size_of::<FanotifyEventMetadata>() || off + elen > total {
-                        break;
-                    }
-                    if (meta.mask & FAN_Q_OVERFLOW) != 0 {
-                        lost = true;
-                        off += elen;
-                        continue;
-                    }
-                    let mut info_off = off + meta.metadata_len as usize;
-                    while info_off + std::mem::size_of::<FanotifyEventInfoHeader>() <= off + elen {
-                        let hdr = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(info_off) as *const FanotifyEventInfoHeader) };
-                        let ilen = hdr.len as usize;
-                        if ilen < std::mem::size_of::<FanotifyEventInfoHeader>() || info_off + ilen > off + elen {
-                            break;
-                        }
-                        if matches!(hdr.info_type, FAN_EVENT_INFO_TYPE_DFID | FAN_EVENT_INFO_TYPE_DFID_NAME | FAN_EVENT_INFO_TYPE_FID)
-                            && ilen > std::mem::size_of::<FanotifyEventInfoFid>() + 8
-                        {
-                            let fid = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(info_off) as *const FanotifyEventInfoFid) };
-                            if let Some(mfd) = fsid_map.get(&fid.fsid) {
-                                let handle_ptr = unsafe { buf.as_ptr().add(info_off + std::mem::size_of::<FanotifyEventInfoFid>()) };
-                                let fd = unsafe {
-                                    libc::syscall(
-                                        libc::SYS_open_by_handle_at,
-                                        mfd.as_raw_fd(),
-                                        handle_ptr,
-                                        libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                                    )
-                                } as libc::c_int;
-                                if fd >= 0 {
-                                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                                    let known = unsafe { libc::fstat(fd, &mut st) } == 0;
-                                    unsafe { libc::close(fd) };
-                                    // The folder around a changed file is reported too, the file itself is not needed.
-                                    if known && st.st_mode & libc::S_IFMT == libc::S_IFDIR {
-                                        pending_flush |= dirty.insert((st.st_dev, st.st_ino));
-                                    }
-                                    lost |= !known;
-                                } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::ESTALE) {
-                                    // ESTALE: it is deleted already, and the folder around it is reported.
-                                    lost = true;
-                                }
-                            }
-                        }
-                        info_off += ilen;
-                    }
-                    off += elen;
-                }
-            }
+        let flush_req = pr > 0 && nfds == 2 && (pfds[1].revents & libc::POLLIN) != 0;
+        if (pr > 0 && (pfds[0].revents & libc::POLLIN) != 0) || flush_req {
+            drain_events(fan_fd.as_raw_fd(), &mut buf, &fsid_map, &mut dirty, &mut pending_flush, &mut lost);
         }
         if lost || dirty.len() > MAX_DIRTY {
             session_id = random_session();
             dirty.clear();
             pending_flush = true;
         }
-        if pending_flush && (lost || pr == 0 || last_flush.elapsed() >= FLUSH) {
+        if pending_flush && (lost || flush_req || pr == 0 || last_flush.elapsed() >= FLUSH) {
             // An outdated list would hide changes, so a watcher that cannot save it stops.
             save(session_id, &dirty)?;
             pending_flush = false;
             last_flush = Instant::now();
         }
+        if flush_req && let Some(ref listener) = sock {
+            while let Ok((mut client, _)) = listener.accept() {
+                let _ = client.write_all(b"ok");
+            }
+        }
     }
+}
+
+
+#[cfg(test)]
+pub(crate) fn acquire_lock_for_test(state_path: &Path) -> std::fs::File {
+    lock(state_path).expect("acquire test watch lock")
+}
+
+#[cfg(test)]
+pub(crate) fn write_state_for_test(state_path: &Path, session: u64, watched: &[u64], dirty: &[(u64, u64)]) {
+    let d: HashSet<(u64, u64)> = dirty.iter().copied().collect();
+    write_state(state_path, session, watched, &d).expect("write test watch state");
 }
 
 #[cfg(test)]
@@ -373,5 +437,21 @@ mod tests {
         assert!(DirtySet::load(&p, 777).is_none());
         std::fs::remove_file(p.with_extension("lock")).unwrap();
         std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn flush_now_acks_immediately_via_control_socket() {
+        let p = std::env::temp_dir().join(format!("diskbroom-watch-sock-{}.state", std::process::id()));
+        let listener = bind_sock(&p).unwrap();
+        listener.set_nonblocking(false).unwrap();
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            c.write_all(b"ok").unwrap();
+        });
+        let t0 = Instant::now();
+        flush_now(&p);
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        h.join().unwrap();
+        let _ = std::fs::remove_file(sock_path(&p));
     }
 }

@@ -7,8 +7,8 @@ flowchart TD
   A[Scan starts] --> B{Full scan in the last 24 h?}
   B -- no --> F[Read every folder]
   B -- yes --> Q[Walk the folders]
-  Q --> C{Folder in the cache with the same inode, mtime and ctime?}
-  C -- yes --> D[Take its totals, visit only its subfolders]
+  Q --> C{Folder in the cache and unchanged?}
+  C -- yes --> D[Take its totals, replay big files/hardlinks, visit subfolders]
   C -- no --> E[Read its files]
   D --> W[Write the new cache]
   E --> W
@@ -18,20 +18,21 @@ flowchart TD
 | Point | Value |
 |---|---|
 | File | `/var/cache/diskbroom/folders`, or `~/.cache/diskbroom/folders` without root |
-| Kept per folder | Direct files only: count, bytes, ages, kinds, last use, and the name, inode and own size of each subfolder |
-| Which folders | "Quiet" ones: every file below 1 MB, one hard link, untouched for 2 days |
+| Kept per folder | Direct files only: count, bytes, ages, kinds, last use, subfolder list, plus any `>= 1 MB` files and hardlinks when the watcher is active |
+| Which folders | Without a watcher: "quiet" ones (every file below 1 MB, one hard link, untouched for 2 days). With a watcher: every settled folder, replaying big files and deduplicating hardlinks live |
 | Damaged or old file | Ignored, the scan reads everything |
+| Command probes | `docker`, `apt`, `journal`, `snap` results are cached in `probes.json` for 5 minutes on quick scans and cleared after every cleanup |
 
-Large files are never remembered, so growing logs and databases are always measured. A small old file that grows in place is missed until the next full scan, at most a day later. **Full scan** asks for one at once.
+Without a watcher, large files are never remembered, so growing logs and databases are always measured; a small old file that grows in place is missed until the next full scan, at most a day later. **Full scan** asks for one at once and also refreshes all command probes.
 
 ## The watcher
 
-`sudo diskbroom agent watch` is optional. It asks the kernel (fanotify) which folders change, so a quick scan reads only those and does not even check the dates of the others. A hub that runs as root with this machine in its list starts it by itself.
+`sudo diskbroom agent watch` is optional. It asks the kernel (fanotify) which folders change, so a quick scan reads only those and skips checking dates on the rest—including folders that hold large files, hardlinks, or recent files. A hub that runs as root with this machine in its list starts it by itself.
 
 ```mermaid
 flowchart LR
   K[Kernel events] --> W[Watcher]
-  W -->|changed folders, every 250 ms| S[(watch.state)]
+  W -->|on-demand flush via watch.sock, or every 250 ms| S[(watch.state)]
   W -->|holds a lock while it lives| L[(watch.lock)]
   S --> Q[Quick scan]
   L --> Q
@@ -39,14 +40,14 @@ flowchart LR
 
 | Case | What the quick scan does |
 |---|---|
-| Watcher runs, folder not in the list | Takes it from the cache |
-| Folder in the list | Reads it again, so a small file that grew in place is seen too |
-| No watcher, or the lock is free | Compares dates, as without a watcher |
+| Watcher runs, folder not in the list | Takes it from the cache (quiet or non-quiet) |
+| Folder in the list | Reads it again, so any file that grew or changed in place is seen at once |
+| No watcher, or the lock is free | Compares dates for quiet folders; reads non-quiet folders from disk |
 | Watcher started again, events lost or over 250,000 changed folders | New session. The older cache counts by its dates only |
-| Disk the watcher does not cover | Compares dates |
+| Disk the watcher does not cover | Compares dates for quiet folders |
 
 - It needs root and Linux 5.9 or newer. Only one can run per machine.
-- A scan waits 0.6 seconds first, so the last changes are on the list. On a small disk that costs more than it saves.
+- Before reading `watch.state`, a quick scan asks the watcher to flush pending kernel events synchronously over `watch.sock` (~1 ms), falling back to a 0.6 s wait only if an older watcher without `watch.sock` is running.
 - Better run it as its own service than run a hub that faces the internet as root.
 
 ## Last use

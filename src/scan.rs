@@ -1,7 +1,7 @@
 //! Walks a disk once and collects everything the UI shows. Low memory: files are never kept, only totals.
 //! Uses raw Linux openat/getdents64/fstatat syscalls, mmap folder cache, and optional fanotify dirty tracking.
 
-use crate::cache::{self, Folder, Sub};
+use crate::cache::{self, BigFile, Folder, HardLink, Sub};
 use crate::rules::{How, Matcher, RULES, Rule};
 use crate::system::{self, Disk};
 use crate::watch;
@@ -319,6 +319,7 @@ struct Ctx<'a> {
     kinds: [AtomicU64; 9],
     /// How many levels list everything in them, for the close look at one folder. 0 in a normal scan.
     detail: u32,
+    has_watch: bool,
     old: Option<cache::Old>,
     dirty: Option<watch::DirtySet>,
     new: Mutex<Option<cache::New>>,
@@ -378,8 +379,18 @@ impl Ctx<'_> {
         Sum { bytes, files, older, newest: at.min(self.now), used: used.max(at).min(self.now), idle, read }
     }
 
-    /// Folders that hold only small files nobody touched lately can be skipped next time.
-    fn remember(&self, m: &Stat, sum: &Sum, kinds: [u64; 9], subs: &[SubEntry]) {
+    /// Remembers a folder's static totals plus any large files or hardlinks so the next scan can skip it.
+    #[allow(clippy::too_many_arguments)]
+    fn remember(
+        &self,
+        m: &Stat,
+        quiet: bool,
+        sum: &Sum,
+        kinds: [u64; 9],
+        subs: &[SubEntry],
+        big: Vec<BigFile>,
+        links: Vec<HardLink>,
+    ) {
         let mut new = self.new.lock().unwrap();
         let Some(n) = new.as_mut() else { return };
         let f = Folder {
@@ -387,6 +398,7 @@ impl Ctx<'_> {
             ino: m.ino,
             mtime: nanos(m.mtime, m.mtime_nsec),
             ctime: nanos(m.ctime, m.ctime_nsec),
+            flags: if quiet { cache::QUIET_FLAG } else { 0 },
             files: sum.files,
             bytes: sum.bytes,
             older: sum.older,
@@ -396,6 +408,8 @@ impl Ctx<'_> {
             read: sum.read,
             kinds,
             subs: subs.iter().map(|s| Sub { ino: s.ino, own: s.own, name: s.name.as_bytes().to_vec() }).collect(),
+            big,
+            links,
         };
         if n.add(&f).is_err() {
             *new = None;
@@ -411,7 +425,7 @@ impl Ctx<'_> {
     }
 
     /// Subfolders and totals of a folder that did not change since the last scan.
-    /// Returns `Some((subs, raw_bytes))` on cache hit.
+    /// Replays any cached large files and hardlinks for exact full-scan parity.
     #[allow(clippy::too_many_arguments)]
     fn recall<'o>(
         &'o self,
@@ -420,8 +434,13 @@ impl Ctx<'_> {
         ino: u64,
         meta: Option<&Stat>,
         holds_mounts: bool,
+        claimed: bool,
+        depth: u32,
+        in_git: bool,
         sum: &mut Sum,
         kinds: &mut [u64; 9],
+        nodes: &mut Vec<Node>,
+        worker: &mut Worker,
     ) -> Option<(Vec<SubEntry>, &'o [u8])> {
         let old = self.old.as_ref()?;
         // A file that grew in place leaves no trace in the dates of its folder.
@@ -429,11 +448,16 @@ impl Ctx<'_> {
             return None;
         }
         let clean = |ino| self.dirty.as_ref().is_some_and(|d| d.is_clean(dev, ino));
+        let folder_clean = clean(ino);
         // With its dates at hand they are compared as well: a new folder can get the number of a deleted one.
         let (f, raw) = match meta {
             Some(m) => old.get(m.dev, m.ino, nanos(m.mtime, m.mtime_nsec), nanos(m.ctime, m.ctime_nsec))?,
             None => old.get_unchecked(dev, ino)?,
         };
+        // Without a live watcher covering this disk, non-quiet folders are always read from disk.
+        if !folder_clean && (f.flags & cache::QUIET_FLAG) == 0 {
+            return None;
+        }
         *sum = Sum {
             bytes: f.bytes,
             files: f.files,
@@ -444,6 +468,47 @@ impl Ctx<'_> {
             read: f.read,
         };
         *kinds = f.kinds;
+        // Replay cached large files (>= 1 MB, nlink == 1): their totals are already in `sum`/`kinds`.
+        for b in &f.big {
+            let os_name = OsStr::from_bytes(&b.name);
+            let mut one = self.sum_of(b.size, 1, b.at, b.used);
+            if in_git {
+                (one.idle, one.read) = (0, 0);
+            }
+            if b.size >= self.min_node && (depth < self.detail || self.detail == 0) {
+                nodes.push(Node { name: os_name.to_string_lossy().into(), sum: one, dir: false, kids: vec![] });
+            }
+            let path = dir.join(os_name);
+            if !claimed
+                && let Some(rule) = self.matcher.find_known(&path, Some(true)).filter(|r| b.size >= r.min)
+            {
+                worker.hits.push(Hit { rule, path: path.clone(), sum: one });
+            }
+            worker.record_top(b.size, one.used, path);
+        }
+        // Replay cached hardlinks (nlink > 1): excluded from static totals and deduplicated live.
+        for l in &f.links {
+            let eff_size = if self.links.lock().unwrap().insert((l.dev, l.ino)) { l.size } else { 0 };
+            let mut one = self.sum_of(eff_size, 1, l.at, l.used);
+            if in_git {
+                (one.idle, one.read) = (0, 0);
+            }
+            sum.add(&one);
+            kinds[(l.kind as usize).min(8)] += eff_size;
+            let os_name = OsStr::from_bytes(&l.name);
+            if eff_size >= self.min_node && (depth < self.detail || self.detail == 0) {
+                nodes.push(Node { name: os_name.to_string_lossy().into(), sum: one, dir: false, kids: vec![] });
+            }
+            if eff_size >= MB {
+                let path = dir.join(os_name);
+                if !claimed
+                    && let Some(rule) = self.matcher.find_known(&path, Some(true)).filter(|r| eff_size >= r.min)
+                {
+                    worker.hits.push(Hit { rule, path: path.clone(), sum: one });
+                }
+                worker.record_top(eff_size, one.used, path);
+            }
+        }
         let mut subs = Vec::with_capacity(f.subs.len());
         for s in f.subs {
             if s.name.is_empty() {
@@ -453,7 +518,7 @@ impl Ctx<'_> {
             if holds_mounts && self.mounts.contains(&dir.join(os_name)) {
                 continue;
             }
-            if clean(ino) && clean(s.ino) {
+            if folder_clean && clean(s.ino) {
                 // The disk is not asked at all here.
                 subs.push(SubEntry { name: os_name.into(), ino: s.ino, own: s.own, meta: None });
             } else {
@@ -498,7 +563,20 @@ impl Ctx<'_> {
         let recalled = if listed {
             None
         } else {
-            self.recall(dir, dev, ino, meta.as_ref(), holds_mounts, &mut sum, &mut kinds)
+            self.recall(
+                dir,
+                dev,
+                ino,
+                meta.as_ref(),
+                holds_mounts,
+                claimed,
+                depth,
+                in_git,
+                &mut sum,
+                &mut kinds,
+                &mut nodes,
+                worker,
+            )
         };
 
         let mut subs = if let Some((recalled_subs, raw)) = recalled {
@@ -515,8 +593,14 @@ impl Ctx<'_> {
                 },
             };
             // A folder that changed a moment ago may change again with the same time stamp.
-            let mut quiet = m.touched() < self.now - 2;
+            let settled = m.touched() < self.now - 2;
+            let mut quiet = settled;
+            let mut ok_read = true;
             let mut found_subs = Vec::new();
+            let mut static_sum = Sum::default();
+            let mut static_kinds = [0u64; 9];
+            let mut big_files: Vec<BigFile> = Vec::new();
+            let mut hard_links: Vec<HardLink> = Vec::new();
             let Ok(cdir) = CString::new(dir.as_os_str().as_bytes()) else {
                 self.errors.fetch_add(1, Relaxed);
                 return (sum, nodes);
@@ -541,6 +625,7 @@ impl Ctx<'_> {
                 if nread <= 0 {
                     if nread < 0 {
                         // Half a folder must not be remembered as the whole one.
+                        ok_read = false;
                         quiet = false;
                         self.errors.fetch_add(1, Relaxed);
                     }
@@ -592,26 +677,54 @@ impl Ctx<'_> {
                         continue;
                     }
                     let is_file = cm.is_file();
-                    let mut size = cm.own_bytes();
-                    if cm.nlink > 1 && is_file && !self.links.lock().unwrap().insert((cm.dev, cm.ino)) {
-                        size = 0;
-                    }
+                    let is_hardlink = cm.nlink > 1 && is_file;
+                    let raw_size = cm.own_bytes();
+                    let size = if is_hardlink && !self.links.lock().unwrap().insert((cm.dev, cm.ino)) {
+                        0
+                    } else {
+                        raw_size
+                    };
                     let at = cm.touched();
-                    quiet &= size < MB && (cm.nlink == 1 || !is_file) && at < self.now - QUIET;
+                    quiet &= raw_size < MB && !is_hardlink && at < self.now - QUIET;
                     // `git status` reads these files, also when this program runs it.
                     let used = if in_git || name_bytes.starts_with(b".git") { at } else { cm.atime };
+                    let k = kind(name_bytes);
                     let mut one = self.sum_of(size, 1, at, used);
                     if in_git {
                         (one.idle, one.read) = (0, 0);
                     }
                     sum.add(&one);
+                    kinds[k] += size;
+                    if is_hardlink {
+                        if self.has_watch {
+                            hard_links.push(HardLink {
+                                dev: cm.dev,
+                                ino: cm.ino,
+                                size: raw_size,
+                                at,
+                                used,
+                                kind: k as u8,
+                                name: name_bytes.to_vec(),
+                            });
+                        }
+                    } else {
+                        static_sum.add(&one);
+                        static_kinds[k] += size;
+                        if raw_size >= MB && is_file && self.has_watch {
+                            big_files.push(BigFile {
+                                size: raw_size,
+                                at,
+                                used,
+                                name: name_bytes.to_vec(),
+                            });
+                        }
+                    }
                     if home && size < MB {
                         let path = dir.join(os_name);
                         if self.matcher.check_known(self.matcher.loose, &path, Some(is_file)) {
                             worker.hits.push(Hit { rule: self.matcher.loose, path, sum: one });
                         }
                     }
-                    kinds[kind(name_bytes)] += size;
                     if size >= self.min_node && (depth < self.detail || self.detail == 0) {
                         nodes.push(Node { name: os_name.to_string_lossy().into(), sum: one, dir: false, kids: vec![] });
                     }
@@ -629,8 +742,8 @@ impl Ctx<'_> {
             // Close dirfd before recursing so open FDs never grow with tree depth.
             unsafe { libc::close(dirfd) };
 
-            if quiet && !holds_mounts {
-                self.remember(&m, &sum, kinds, &found_subs);
+            if ok_read && !holds_mounts && (quiet || (self.has_watch && settled)) {
+                self.remember(&m, quiet, &static_sum, static_kinds, &found_subs, big_files, hard_links);
             }
             found_subs
         };
@@ -772,7 +885,7 @@ pub fn run(threads: usize, full: bool, emit: impl Fn(&Out<'_>) + Sync) {
     let old = if full { None } else { cache::Old::load(&cache_path, (now - DAY) as u64) };
     let watch_id = watch::DirtySet::active_session(&watch_path);
     if watch_id != 0 && old.is_some() {
-        std::thread::sleep(watch::SETTLE);
+        watch::flush_now(&watch_path);
     }
     let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id));
     let full_time = old.as_ref().map_or(now as u64, |o| o.full);
@@ -789,6 +902,7 @@ pub fn run(threads: usize, full: bool, emit: impl Fn(&Out<'_>) + Sync) {
         links: Mutex::default(),
         kinds: Default::default(),
         detail: 0,
+        has_watch: watch_id != 0,
         old,
         dirty,
         new: Mutex::new(cache::New::create(&cache_path, full_time, watch_id).ok()),
@@ -848,7 +962,7 @@ pub fn run(threads: usize, full: bool, emit: impl Fn(&Out<'_>) + Sync) {
 
     // Run /proc open-file scan and all external command probes concurrently.
     let (open, mut probes) = std::thread::scope(|s| {
-        let h_probes = s.spawn(system::probe_all);
+        let h_probes = s.spawn(move || system::probe_all_cached(full));
         let open = system::OpenFiles::load();
         let probes = h_probes.join().unwrap_or_default();
         (open, probes)
@@ -947,6 +1061,7 @@ pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Out<'_>) + Sync) -> Re
         links: Mutex::default(),
         kinds: Default::default(),
         detail: 2,
+        has_watch: false,
         old,
         dirty: None,
         new: Mutex::default(),
@@ -1030,6 +1145,7 @@ mod tests {
             links: Mutex::default(),
             kinds: Default::default(),
             detail: 0,
+            has_watch: false,
             old: None,
             dirty: None,
             new: Mutex::default(),
@@ -1076,6 +1192,7 @@ mod tests {
                 links: Mutex::default(),
                 kinds: Default::default(),
                 detail: 0,
+                has_watch: false,
                 old,
                 dirty: None,
                 new: Mutex::new(cache::New::create(&cache_path, 1, 0).ok()),
@@ -1155,5 +1272,85 @@ mod tests {
         assert_eq!(v["node"]["c"][0]["c"][0]["n"], "b");
         assert_eq!(v["node"]["c"][0]["c"][0]["c"], json!([]));
         assert_eq!(bad, [true; 4]);
+    }
+
+    #[test]
+    fn watcher_caches_big_files_and_hardlinks_with_full_scan_parity() {
+        let root = std::env::temp_dir().join(format!("diskbroom-wcache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("bigdir")).unwrap();
+        fs::create_dir_all(root.join("link_a")).unwrap();
+        fs::create_dir_all(root.join("link_b")).unwrap();
+        fs::create_dir_all(root.join("recent")).unwrap();
+        fs::write(root.join("bigdir/huge.log"), vec![1u8; 2 << 20]).unwrap();
+        fs::write(root.join("link_a/shared.bin"), vec![2u8; 2 << 20]).unwrap();
+        fs::hard_link(root.join("link_a/shared.bin"), root.join("link_b/shared.bin")).unwrap();
+        fs::write(root.join("recent/fresh.txt"), vec![3u8; 8192]).unwrap();
+        let (cache_path, watch_path, matcher) = (
+            root.join("cache/folders"),
+            root.join("cache/watch.state"),
+            Matcher::new(vec![]),
+        );
+        let root_meta = fs::metadata(&root).unwrap();
+        let dev = root_meta.dev();
+        let now = root_meta.mtime() + 60; // recent/fresh.txt is only 60s old (not quiet), but settled (> 2s)
+        let session = 777u64;
+        // Write a valid watcher state covering `dev` with zero dirty folders, holding its lock.
+        fs::create_dir_all(watch_path.parent().unwrap()).unwrap();
+        let _lock = watch::acquire_lock_for_test(&watch_path);
+        watch::write_state_for_test(&watch_path, session, &[dev], &[]);
+
+        let run_once = |use_old: bool| {
+            let old = use_old.then(|| cache::Old::load(&cache_path, 0)).flatten();
+            let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id));
+            let ctx = Ctx {
+                now,
+                matcher: &matcher,
+                mounts: HashSet::from([root.join("cache")]),
+                mount_parents: HashSet::from([root.clone()]),
+                min_node: MB,
+                spare: AtomicIsize::new(0),
+                files: AtomicU64::new(0),
+                bytes: AtomicU64::new(0),
+                errors: AtomicU64::new(0),
+                links: Mutex::default(),
+                kinds: Default::default(),
+                detail: 0,
+                has_watch: true,
+                old,
+                dirty,
+                new: Mutex::new(cache::New::create(&cache_path, 1, session).ok()),
+            };
+            let mut w = Worker::new();
+            let m = lstat_path(&root).unwrap();
+            let (s, _nodes) = ctx.walk(&root, m.dev, m.ino, Some(m), false, 0, false, &mut w);
+            ctx.new.lock().unwrap().take().unwrap().finish().unwrap();
+            let mut top: Vec<_> = w.top.into_vec().into_iter().map(|Reverse((sz, _, p))| (sz, p)).collect();
+            top.sort();
+            (s.bytes, s.files, s.older, ctx.kinds.map(|k| k.into_inner()), top)
+        };
+
+        let full = run_once(false);
+        assert_eq!(full.1, 4);
+        // Confirm non-quiet folders (bigdir, link_a, link_b, recent) were cached with flags == 0.
+        let cached = cache::Old::load(&cache_path, 0).unwrap();
+        for sub in ["bigdir", "link_a", "link_b", "recent"] {
+            let sm = fs::metadata(root.join(sub)).unwrap();
+            let (f, _) = cached.get_unchecked(sm.dev(), sm.ino()).expect(sub);
+            assert_eq!(f.flags & cache::QUIET_FLAG, 0, "{sub} should be non-quiet");
+        }
+        // Quick scan with watcher active must match full scan 100% (including hardlink dedup and big files).
+        let quick = run_once(true);
+        assert_eq!(quick, full);
+
+        // Now mark `recent` dirty and add a file: quick scan must see the new file.
+        let recent_ino = fs::metadata(root.join("recent")).unwrap().ino();
+        fs::write(root.join("recent/added.txt"), vec![4u8; 4096]).unwrap();
+        watch::write_state_for_test(&watch_path, session, &[dev], &[(dev, recent_ino)]);
+        let after_change = run_once(true);
+        assert_eq!(after_change.1, 5);
+        assert!(after_change.0 > full.0);
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

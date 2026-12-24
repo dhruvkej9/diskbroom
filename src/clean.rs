@@ -264,6 +264,9 @@ pub fn run(req: Request, emit: impl Fn(&Value)) {
         total += freed;
         emit(&json!({"t": "item", "rule": it.rule, "path": it.path.to_string_lossy(), "freed": freed, "error": error}));
     }
+    if !req.items.is_empty() {
+        system::clear_probe_cache();
+    }
     emit(&json!({"t": "cleaned", "freed": total}));
 }
 

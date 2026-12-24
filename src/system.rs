@@ -1,7 +1,7 @@
 //! Everything read from the running system: disks, open files, package tools, git.
 
 use crate::rules::Rule;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
@@ -388,6 +388,83 @@ pub fn probe_all() -> HashMap<&'static str, Value> {
     out
 }
 
+const PROBE_TTL: u64 = 300;
+const PROBE_IDS: [&str; 8] = [
+    "docker-builder",
+    "docker-containers",
+    "docker-images",
+    "docker-dangling",
+    "sys-apt",
+    "sys-journal",
+    "sys-snap",
+    "sys-autoremove",
+];
+
+#[derive(Serialize, Deserialize)]
+struct ProbeCache {
+    time: u64,
+    root: bool,
+    probes: HashMap<String, Value>,
+}
+
+fn probe_cache_path() -> PathBuf {
+    crate::cache::dir().join("probes.json")
+}
+
+/// Drops cached command probe results so the next scan reflects recent cleanups.
+pub fn clear_probe_cache() {
+    let _ = std::fs::remove_file(probe_cache_path());
+}
+
+fn probe_all_cached_at(
+    path: &Path,
+    fresh: bool,
+    now: u64,
+    root: bool,
+    run: impl FnOnce() -> HashMap<&'static str, Value>,
+) -> HashMap<&'static str, Value> {
+    if !fresh
+        && let Ok(text) = std::fs::read_to_string(path)
+        && let Ok(c) = serde_json::from_str::<ProbeCache>(&text)
+        && c.root == root
+        && now >= c.time
+        && now - c.time < PROBE_TTL
+    {
+        let mut out = HashMap::with_capacity(c.probes.len());
+        for (k, v) in c.probes {
+            if let Some(&id) = PROBE_IDS.iter().find(|&&id| id == k) {
+                out.insert(id, v);
+            }
+        }
+        return out;
+    }
+    let out = run();
+    let payload = ProbeCache {
+        time: now,
+        root,
+        probes: out.iter().map(|(&k, v)| (k.to_string(), v.clone())).collect(),
+    };
+    if let Ok(text) = serde_json::to_string(&payload) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+    out
+}
+
+/// Reuses command probe results for 5 minutes on quick scans unless `fresh` is requested.
+pub fn probe_all_cached(fresh: bool) -> HashMap<&'static str, Value> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let root = unsafe { libc::geteuid() } == 0;
+    probe_all_cached_at(&probe_cache_path(), fresh, now, root, probe_all)
+}
+
 pub fn run_command(id: &str) -> Result<(), String> {
     let keep = format!("--vacuum-size={JOURNAL_KEEP}");
     let args: Vec<&str> = match id {
@@ -515,5 +592,50 @@ mod tests {
         assert!(worktree_is_clean(&wt).unwrap_err().contains("no branch"));
         assert!(worktree_is_clean(&root.join("repo")).is_err());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn probe_cache_reuses_fresh_results_and_invalidates() {
+        let root = std::env::temp_dir().join(format!("diskbroom-probes-{}", std::process::id()));
+        let path = root.join("probes.json");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut calls = 0u32;
+        let sample = |n: u32| {
+            let mut m = HashMap::new();
+            m.insert("sys-autoremove", json!({"path": "", "size": u64::from(n) * (2 << 20), "note": "ok"}));
+            m
+        };
+        let r1 = probe_all_cached_at(&path, false, 1000, true, || {
+            calls += 1;
+            sample(calls)
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(r1["sys-autoremove"]["size"], 2 << 20);
+        // Within TTL and same root flag: cache hit, closure does not run.
+        let r2 = probe_all_cached_at(&path, false, 1200, true, || {
+            calls += 1;
+            sample(calls)
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(r2["sys-autoremove"]["size"], 2 << 20);
+        // Different root flag: cache miss.
+        let _ = probe_all_cached_at(&path, false, 1201, false, || {
+            calls += 1;
+            sample(calls)
+        });
+        assert_eq!(calls, 2);
+        // Expired TTL: cache miss.
+        let _ = probe_all_cached_at(&path, false, 1600, false, || {
+            calls += 1;
+            sample(calls)
+        });
+        assert_eq!(calls, 3);
+        // Explicit fresh=true: cache miss even within TTL.
+        let _ = probe_all_cached_at(&path, true, 1610, false, || {
+            calls += 1;
+            sample(calls)
+        });
+        assert_eq!(calls, 4);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
