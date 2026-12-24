@@ -1,0 +1,117 @@
+name: neon-bench-and-fuzz
+on:
+  push:
+    branches:
+      - neon/bench-and-review
+    paths-ignore:
+      - 'bench/results/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Install btrfs-progs
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq btrfs-progs
+      - name: Clippy and unit tests
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+      - name: Build release fuzz binary
+        run: |
+          BIN=$(cargo test --release --no-run --message-format=json | python3 -c 'import json,sys; print([j["executable"] for j in map(json.loads,sys.stdin) if j.get("executable")][0])')
+          echo "FUZZ_BIN=$BIN" >> "$GITHUB_ENV"
+      - name: Fuzz 500 seeds x 150 rounds across tmpfs, ext4, and btrfs
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /mnt/fuzz-tmpfs /mnt/fuzz-ext4 /mnt/fuzz-btrfs
+          sudo mount -t tmpfs -o size=2G tmpfs /mnt/fuzz-tmpfs
+          sudo truncate -s 2G /tmp/fuzz-ext4.img
+          sudo mkfs.ext4 -q /tmp/fuzz-ext4.img
+          sudo mount -o loop /tmp/fuzz-ext4.img /mnt/fuzz-ext4
+          sudo truncate -s 2G /tmp/fuzz-btrfs.img
+          sudo mkfs.btrfs -q /tmp/fuzz-btrfs.img
+          sudo mount -o loop /tmp/fuzz-btrfs.img /mnt/fuzz-btrfs
+
+          run_fs() {
+            fs="$1"; dir="$2"; start="$3"; end="$4"
+            echo "=== Fuzzing $fs ($dir) seeds $start..$end (150 rounds each) ==="
+            seq "$start" "$end" | xargs -P4 -I{} bash -c '
+              set -euo pipefail
+              s="$1"; dir="$2"; bin="$3"
+              if ! sudo env DISKBROOM_FUZZ_DIR="$dir" DISKBROOM_FUZZ_ROUNDS=150 DISKBROOM_FUZZ_SEED="$s" \
+                "$bin" --ignored --exact scan::tests::random_changes_keep_a_trusted_quick_walk_exact >/tmp/fuzz-"$s".log 2>&1; then
+                echo "FAIL seed=$s dir=$dir"
+                cat /tmp/fuzz-"$s".log
+                exit 255
+              fi
+              rm -f /tmp/fuzz-"$s".log
+            ' _ {} "$dir" "$FUZZ_BIN"
+            echo "PASS $fs seeds $start..$end"
+          }
+          run_fs tmpfs /mnt/fuzz-tmpfs 1 170
+          run_fs ext4 /mnt/fuzz-ext4 171 340
+          run_fs btrfs /mnt/fuzz-btrfs 341 500
+
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, os: ubuntu-24.04 }
+          - { arch: aarch64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install tools and build diskbroom
+        run: |
+          sudo apt-get update -qq
+          bash bench/suite/tools.sh tools
+          cargo build --release
+          python3 bench/suite/memory.py --self-test
+          python3 bench/suite/mixed.py --self-test
+          python3 bench/suite/cold.py --self-test
+          mkdir -p results
+      - name: Run cold.py (7 rounds, shuffled, drop_caches=3)
+        run: sudo python3 bench/suite/cold.py target/release/diskbroom tools "results/github-${{ matrix.arch }}-cold.json" /fx --rounds 7 --seed 1
+      - name: Run memory.py (5 ms PSS + cgroup v2 memory.peak)
+        run: sudo python3 bench/suite/memory.py target/release/diskbroom tools "results/github-${{ matrix.arch }}-memory.json" /fx/dist150k --full-root / --rounds 5 --seed 1
+      - name: Run mixed.py (60 s steady mixed workload)
+        run: sudo python3 bench/suite/mixed.py target/release/diskbroom "results/github-${{ matrix.arch }}-mixed.json" --duration 60 --scan-every 10
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: neon-bench-${{ matrix.arch }}
+          path: results
+
+  commit-results:
+    needs: [bench]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: neon/bench-and-review
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: neon-bench-*
+          path: bench/results
+          merge-multiple: true
+      - name: Commit benchmark JSONs to bench/results
+        run: |
+          git config user.name "dhruvkej9"
+          git config user.email "96516827+dhruvkej9@users.noreply.github.com"
+          git add bench/results/github-*-cold.json bench/results/github-*-memory.json bench/results/github-*-mixed.json
+          if ! git diff --cached --quiet; then
+            git commit -m "bench: add x86_64 and aarch64 memory, mixed, and cold results [skip ci]"
+            git push origin HEAD:neon/bench-and-review
+          fi
