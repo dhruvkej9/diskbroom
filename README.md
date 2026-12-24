@@ -4,9 +4,9 @@
 
 # diskbroom
 
-**See what fills your servers' disks, then clean it from one small web page or your terminal.**
+**Clean up what coding agents leave behind, on all your servers, from one small web page or your terminal.**
 
-[Install](#install) · [What it finds](#what-it-finds) · [How it stays safe](#how-it-stays-safe) · [Benchmarks](#benchmarks)
+[Install](#install) · [What it finds](#what-it-finds) · [How it stays safe](#how-it-stays-safe) · [Compared with other tools](#compared-with-other-tools) · [Benchmarks](#benchmarks)
 
 </div>
 
@@ -98,7 +98,7 @@ Each suggestion has a score and says why it is there:
 | Tools in use | Data of a tool that was idle for a month ranks higher than data of one you use daily |
 | Your past cleanups | What you clean often ranks higher, what you keep leaving out ranks lower |
 | Growing back | A cache that refilled within a week ranks lower, because cleaning it gains little |
-| **Keep** | One click, and that path is never suggested or deleted on this server |
+| **Keep** | One click, and that path is never suggested or deleted on this server. Paths with the word `important`, `keep` or `precious` in a name are not suggested either |
 
 It also shows how fast the disk fills and when it will be full. Everything is computed on your machine with fixed rules. No data leaves it and no AI service is involved. Items marked **Check first** are only preselected once you have cleaned that kind yourself.
 
@@ -143,6 +143,24 @@ Deleting is permanent. Keep backups of what matters.
 
 **Who can do what:** whoever can open the page can delete files on every server you added, usually as root through sudo. Keep it on localhost, your tailnet or behind a login. SSH passwords and pasted keys are stored unencrypted in `~/.local/share/diskbroom`, readable only by your user. Prefer SSH config, an agent or Tailscale SSH, which need no stored secret.
 
+## Compared with other tools
+
+There are very good disk tools already. diskbroom is for one case they do not focus on: **leftovers of coding agents, on several servers, from one web page**.
+
+| | diskbroom | [SquirrelDisk](https://github.com/adileo/squirreldisk) | [dfdu](https://github.com/jordond/dfdu) | [gdu](https://github.com/dundee/gdu) | [dua](https://github.com/Byron/dua-cli) | [ncdu](https://dev.yorhel.nl/ncdu) |
+|---|---|---|---|---|---|---|
+| Made for | Servers, agent leftovers | Desktops | Terminal and desktop | Terminal | Terminal | Terminal |
+| Interface | Web page, terminal | Desktop app, command line | Terminal, desktop app | Terminal, local web page | Terminal | Terminal |
+| Several servers in one view | Yes | One at a time, over SSH | One at a time, over SSH | No | No | No |
+| Suggests what can go | Yes, with agent rules, last use and git checks | No | Yes, and you can add rules | No | Yes, build output and package folders | No |
+| Opens the last scan at once | Yes | Not stated | Yes | With a saved database | From a saved file | From a saved file |
+| Trash instead of deleting | **No** | Yes | Yes | Yes | Yes | No |
+| Systems | Ubuntu | macOS, Windows, Linux | macOS, Windows, Linux | Linux, macOS, Windows, BSD | Linux, macOS, Windows, BSD | Linux, BSD, macOS |
+
+<sub>From each project's own documentation, December 2026. Corrections are welcome.</sub>
+
+**Pick another tool** for a laptop or cloud storage (SquirrelDisk), duplicate files, custom rules or "what grew since last week" (dfdu), looking inside archives (gdu), or one quick look in a terminal (gdu, dua, ncdu).
+
 ## Benchmarks
 
 Real scans, every file on the machine, cold cache on cloud disks:
@@ -151,7 +169,11 @@ Real scans, every file on the machine, cold cache on cloud disks:
 |---|---:|---:|---:|---:|
 | arm64, 2 CPUs, 207 GB disk | 2,161,340 | 173 s | 39 s | about 10 MB |
 | x86_64, 2 CPUs, 61 GB disk | 1,066,546 | 82 s | not measured | about 6 MB |
+| the same, files already in memory | about 1 million | 27.9 s | 14.7 s | 10 MB |
+| **the same, quick scan** | about 1 million | **5.6 s** | 5.4 s | 16 MB |
 | x86_64, 4 CPUs, warm cache | 718,653 | 1.2 s | 1.8 s | 7.3 MB |
+
+A quick scan reuses what the last one knew about folders that did not change. The page always opens the last scan at once, in about 15 ms. When the saved data is over a day old, or when you ask for it, the scan reads everything again. A small old file that grows without its folder changing is only noticed then.
 
 The web service used 3.7 MB, of which 0.5 MB is its own data and the rest is the program file. The terminal screen used 4.2 MB and no measurable CPU time while idle.
 

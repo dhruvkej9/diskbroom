@@ -270,6 +270,11 @@ fn worth(item: &Item, rule: &str, safe: bool, urgent: bool) -> (u64, u64) {
 }
 
 /// Big things no rule knows that nobody opened for a while, the topmost folder of each.
+/// A folder called `very_important` or `keep-me` says for itself that it should stay.
+fn named_keep(path: &str) -> bool {
+    path.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| ["important", "keep", "precious"].iter().any(|k| w.eq_ignore_ascii_case(k)))
+}
+
 fn unknown(scan: &Scan, keep: &[String]) -> Vec<Pick> {
     // Without access times a folder that is only read looks unused, so it gets more time.
     let (min_days, word) = if scan.tracks_use { (30, "used") } else { (90, "changed") };
@@ -304,6 +309,7 @@ fn unknown(scan: &Scan, keep: &[String]) -> Vec<Pick> {
         }
         todo.extend(node.c.iter().flatten().map(|k| (k, format!("{path}/{}", k.n))));
     }
+    out.retain(|p| !named_keep(&p.path));
     out.sort_by_key(|p| std::cmp::Reverse(p.size));
     out.truncate(MAX_UNKNOWN);
     out
@@ -421,6 +427,7 @@ pub fn plan(scan: &Scan, history: &[Value], keep: Vec<String>) -> Plan {
     let whole: HashSet<String> = picks.iter().filter(|p| p.on && p.days == 0 && !p.path.is_empty()).map(|p| p.path.clone()).collect();
     picks.retain(|p| !p.path.match_indices('/').any(|(i, _)| i > 0 && whole.contains(&p.path[..i])));
     picks.extend(unknown(scan, &keep));
+    picks.retain(|p| !named_keep(&p.path));
     picks.sort_by_key(|p| (!p.on, std::cmp::Reverse(p.size)));
     picks.truncate(MAX_PICKS);
 
@@ -571,6 +578,16 @@ mod tests {
         assert_eq!(p.growing[0].rule, "dev-caches");
         h.insert(3, json!({"t": "clean", "time": NOW - DAY + 9, "freed": 5, "items": []}));
         assert_eq!(plan(&scan(90), &h, vec![]).per_day, None);
+    }
+
+    #[test]
+    fn names_that_ask_to_be_kept_are_not_suggested() {
+        for p in ["/home/me/very_important", "/home/me/ffup-keep/x.bin", "/srv/IMPORTANT stuff"] {
+            assert!(named_keep(p), "{p}");
+        }
+        for p in ["/home/me/keeper", "/home/me/unimportant", "/home/me/.cache/uv"] {
+            assert!(!named_keep(p), "{p}");
+        }
     }
 
     #[test]
