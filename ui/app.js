@@ -50,7 +50,7 @@ const level = p => p >= 90 ? 'bad' : p >= 80 ? 'warn' : '';
 /* ---- State ---- */
 let state = null, view = null, needLogin = false, timer = 0;
 let scan = null, plan = null, scanKey = '', history = [];
-const ui = { cat: null, days: +localStorage.days || 30, open: new Set(), picked: new Map(), smart: new Map(), more: false, at: [], find: '', by: localStorage.by || 'hue', unit: localStorage.unit || 's' };
+const ui = { cat: null, days: +localStorage.days || 30, open: new Set(), picked: new Map(), smart: new Map(), more: false, at: [], find: '', by: localStorage.by || 'hue', unit: 's' };
 const app = document.getElementById('app'), bar = document.getElementById('bar'), tipBox = document.getElementById('tip');
 
 async function api(path, body, method, signal) {
@@ -610,11 +610,11 @@ function pickBox(path, bytes) {
 }
 /* The scan keeps only larger things. A close look at the open folder brings the rest. */
 const looks = new Map();
-/* Folders can be measured by size or by number of files. */
+/* Folders can be measured by size or by number of files. Each visit starts with size, or large files would seem to be missing. */
 const of = c => ui.unit === 'f' ? c.f ?? 1 : c.s;
 const amount = v => ui.unit === 'f' ? `${count(v)} ${v === 1 ? 'file' : 'files'}` : size(v);
 const show = c => amount(of(c));
-const switcher = (label, key, options) => h('div', { className: 'seg', role: 'group', 'aria-label': label }, options.map(([k, t]) => h('button', { type: 'button', 'data-k': key + k, 'aria-pressed': String(ui[key] === k), onclick: () => { ui[key] = localStorage[key] = k; render(); } }, t)));
+const switcher = (label, key, options) => h('div', { className: 'seg', role: 'group', 'aria-label': label }, options.map(([k, t]) => h('button', { type: 'button', 'data-k': key + k, 'aria-pressed': String(ui[key] === k), onclick: () => { ui[key] = k; if (key === 'by') localStorage.by = k; render(); } }, t)));
 let looking = null;
 const spot = () => ui.at.length ? ui.at : [scan.trees[0].n];
 const pathOf = at => at.length === 1 ? at[0] : (at[0] === '/' ? '' : at[0]) + '/' + at.slice(1).join('/');
@@ -667,14 +667,16 @@ function folderTab() {
   const place = here(), { at, node, kids, join } = place;
   if (!node) return placeBar(place);
   const rest = of(node) - node.c.reduce((a, c) => a + of(c), 0);
+  const big = ui.unit === 'f' && kids.reduce((a, c) => a && a.s >= c.s ? a : c, null);
   return [
     placeBar(place),
+    big && of(big) < of(node) * .1 && big.s > node.s * .1 && h('div', { className: 'note' }, `This view counts files. ${big.n} has only ${show(big)}, but takes the most space: ${size(big.s)}. `, h('button', { className: 'btn small', 'data-k': 'bysize', onclick: () => { ui.unit = 's'; render(); } }, 'Show sizes')),
     h('div', { className: 'map' }),
     h('div', { className: 'tools' }, h('span', { className: 'dim small' }, 'Colour by'), switcher('Colour by', 'by', [['hue', 'Folder'], ['age', 'Age']]),
       ui.by === 'age' && h('div', { className: 'key' }, 'Most of it last changed:', AGE_LABELS.map((l, i) => h('span', {}, h('span', { className: `dot a${i}` }), l)))),
     h('div', { className: 'panel rows' }, kids.map(c => h('label', { className: 'line' }, pickBox(join(c.n), c.s),
       h(c.c ? 'button' : 'div', { className: 'go', onclick: c.c && (e => { e.preventDefault(); enter([...at, c.n]); }) }, icon(c.c ? 'dir' : 'file'), h('span', { className: 'mono' }, c.n)),
-      h('span', { className: 'dim small age' }, c.m ? `${verb({ swept: !c.u })} ${ago(c.u || c.m)}` : ''), h('span', { className: 'num' }, show(c)))),
+      h('span', { className: 'dim small age' }, c.m ? `${verb({ swept: !c.u })} ${ago(c.u || c.m)}` : ''), h('span', { className: 'num' }, show(c), ui.unit === 'f' && h('div', { className: 'dim small' }, size(c.s))))),
       rest > 0 && h('div', { className: 'line dim' }, h('span'), h('span', {}, 'Smaller items'), h('span'), h('span', { className: 'num' }, amount(rest))))];
 }
 const HUES = ['ai', 'dev', 'docker', 'models', 'system', 'custom'].map(c => `var(--${c})`), REST = 'var(--dim)';

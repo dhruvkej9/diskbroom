@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.2
+
+- Folders: the page starts with sizes each time. It used to remember "Number of files", where a folder with a few very large files is almost invisible.
+- Folders by number of files also show the size, and point out the folder that takes the most space.
+- `bench/suite/compete.sh` compares diskbroom with du, dust, dua, gdu, ncdu, duc and QDirStat.
+
 ## 0.7.1
 
 - Quick scans use 17% less processor time in incremental mode: mount points and paths in use are looked up by their bytes, not part by part.
