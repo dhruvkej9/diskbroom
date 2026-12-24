@@ -184,7 +184,8 @@ impl OpenFiles {
         id
     }
 
-    pub fn load() -> Self {
+    /// `writing` also asks which files are open for writing. Only incremental scans need that.
+    pub fn load(writing: bool) -> Self {
         let mut o = OpenFiles::default();
         let me = std::process::id().to_string();
         let swap_id = o.intern("swap".into());
@@ -195,7 +196,18 @@ impl OpenFiles {
                 o.paths.insert(p.into(), swap_id);
             }
         }
-        for (home, text) in planned() {
+        let pids = std::fs::read_dir("/proc").into_iter().flatten().flatten().map(|p| p.file_name().to_string_lossy().into_owned());
+        let pids: Vec<String> = pids.filter(|p| p.bytes().all(|b| b.is_ascii_digit()) && *p != me).collect();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let texts = std::thread::scope(|s| {
+            let texts = s.spawn(planned);
+            let parts: Vec<_> = pids.chunks(pids.len().div_ceil(threads).max(1)).map(|c| s.spawn(move || Self::of(c, writing))).collect();
+            for p in parts {
+                o.merge(p.join().unwrap_or_default());
+            }
+            texts.join().unwrap_or_default()
+        });
+        for (home, text) in texts {
             for t in text.replace("%h", &home).split(|c: char| c.is_whitespace() || "\"'=;,:|&<>()`".contains(c)) {
                 let t = t.trim_end_matches('/');
                 if t.starts_with('/') && t.matches('/').count() >= 2 {
@@ -203,15 +215,6 @@ impl OpenFiles {
                 }
             }
         }
-        let pids = std::fs::read_dir("/proc").into_iter().flatten().flatten().map(|p| p.file_name().to_string_lossy().into_owned());
-        let pids: Vec<String> = pids.filter(|p| p.bytes().all(|b| b.is_ascii_digit()) && *p != me).collect();
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-        std::thread::scope(|s| {
-            let parts: Vec<_> = pids.chunks(pids.len().div_ceil(threads).max(1)).map(|c| s.spawn(|| Self::of(c))).collect();
-            for p in parts {
-                o.merge(p.join().unwrap_or_default());
-            }
-        });
         o
     }
 
@@ -232,7 +235,7 @@ impl OpenFiles {
     }
 
     /// What these processes hold.
-    fn of(pids: &[String]) -> Self {
+    fn of(pids: &[String], writing: bool) -> Self {
         let mut o = OpenFiles::default();
         let mut buf = String::with_capacity(16 << 10);
         for pid in pids {
@@ -266,7 +269,8 @@ impl OpenFiles {
                     let (head, path) = line.split_at(i);
                     // address, permissions, offset, device as major:minor in hex, file number
                     let mut f = head.split_ascii_whitespace().skip(1);
-                    if f.next().is_some_and(|p| p.contains('w') && p.ends_with('s'))
+                    if writing
+                        && f.next().is_some_and(|p| p.contains('w') && p.ends_with('s'))
                         && let (Some((ma, mi)), Some(Ok(ino))) = (f.nth(1).and_then(|d| d.split_once(':')), f.next().map(str::parse::<u64>))
                         && let (Ok(ma), Ok(mi)) = (u32::from_str_radix(ma, 16), u32::from_str_radix(mi, 16))
                     {
@@ -296,7 +300,8 @@ impl OpenFiles {
                     }
                 } else {
                     // The link itself carries the open mode: write permission means open for writing.
-                    if std::fs::symlink_metadata(f.path()).is_ok_and(|l| l.mode() & 0o200 != 0)
+                    if writing
+                        && std::fs::symlink_metadata(f.path()).is_ok_and(|l| l.mode() & 0o200 != 0)
                         && let Ok(m) = std::fs::metadata(f.path())
                         && m.is_file()
                     {

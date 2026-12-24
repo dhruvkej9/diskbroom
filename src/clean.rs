@@ -251,7 +251,7 @@ pub fn run(req: Request, emit: impl Fn(&Value)) {
         matcher: Matcher::load(),
         foreign: mounts.iter().filter(|m| m.foreign()).map(|m| m.path.clone()).collect(),
         mounts: mounts.into_iter().map(|m| m.path).collect(),
-        open: OpenFiles::load(),
+        open: OpenFiles::load(false),
         now: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64),
     };
     let mut total = 0;
