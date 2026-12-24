@@ -20,13 +20,28 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy --target ${{ matrix.arch }}-unknown-linux-musl
       - run: sudo apt-get install -y -qq musl-tools shellcheck
-      - run: shellcheck install.sh && node --check ui/app.js
+      - run: shellcheck install.sh tests/watcher.sh && node --check ui/app.js
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       # Static linking lets one file run on every Ubuntu release, whatever its glibc.
       - run: cargo build --locked --release --target ${{ matrix.arch }}-unknown-linux-musl
       - run: cp target/${{ matrix.arch }}-unknown-linux-musl/release/diskbroom diskbroom-linux-${{ matrix.arch }}
       - run: ./diskbroom-linux-${{ matrix.arch }} --version && sudo ./diskbroom-linux-${{ matrix.arch }} agent scan | tail -c 300
+      # The watcher needs root. A test that did not run counts as failed.
+      - run: sudo tests/watcher.sh ./diskbroom-linux-${{ matrix.arch }} | tee watcher.txt && [ "$(tail -1 watcher.txt)" = "all passed" ]
+        timeout-minutes: 5
+      - name: random changes under a real watcher
+        run: |
+          sudo mkdir /mnt/fuzz && sudo mount -t tmpfs tmpfs /mnt/fuzz
+          out=$(cargo test --locked -- --ignored --exact --nocapture scan::tests::random_changes_keep_a_trusted_quick_walk_exact 2>&1) || { echo "$out"; exit 1; }
+          echo "$out"
+          [[ $out == *"ok. 1 passed"* ]]
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          DISKBROOM_FUZZ_DIR: /mnt/fuzz
+          DISKBROOM_FUZZ_ROUNDS: 100
+        timeout-minutes: 10
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.arch }}

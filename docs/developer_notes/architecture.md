@@ -79,7 +79,6 @@ Both modes need the `X-Diskbroom` header on every change, which other websites c
 ## Known limits
 
 - Saved logins are encrypted, but the hub can open them by itself, so its own user and root can too. See [saved logins](saved-logins.md).
-- The watcher keeps every disk it watches open, so `umount` says the disk is busy. Run `sudo systemctl stop diskbroom-watch` first. Letting go of the disk needs a check for a disk that was changed elsewhere and mounted again.
 - File names that are not valid UTF-8 are shown but cannot be cleaned by hand.
 - Each rule lists its 300 largest matches, loose home files 2,000.
 - See [quick scans and last use](quick-scan-and-last-use.md) for the limits of both.

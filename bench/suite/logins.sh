@@ -6,13 +6,13 @@ KNOWN=~/.ssh/known_hosts; B=$1; W=$(mktemp -d /tmp/v7.XXXX); export HOME=$W XDG_
 docker rm -f v7 >/dev/null 2>&1
 docker run -d --name v7 -p 127.0.0.9:2299:22 debian:trixie-slim sh -c 'apt-get update -qq && apt-get install -yqq openssh-server sudo >/dev/null && useradd -m -s /bin/bash bob && echo "bob:p ä#1w" | chpasswd && adduser bob sudo && mkdir -p /run/sshd && exec /usr/sbin/sshd -D -e' >/dev/null
 PW='p ä#1w'; ssh-keygen -q -t ed25519 -N 'phrase x' -f $W/k
-for i in $(seq 120); do ssh-keyscan -p 2299 127.0.0.9 2>/dev/null | rg -q ed25519 && break; sleep 1; done
+for _ in $(seq 120); do ssh-keyscan -p 2299 127.0.0.9 2>/dev/null | rg -q ed25519 && break; sleep 1; done
 docker exec v7 mkdir -p /home/bob/.ssh; docker cp -q $W/k.pub v7:/home/bob/.ssh/authorized_keys; docker exec v7 chown -R bob:bob /home/bob/.ssh; docker exec v7 chmod 700 /home/bob/.ssh
-start() { $B serve --no-login --listen 127.0.0.1:7399 --data $W/d >$W/log 2>&1 & P=$!; for i in $(seq 50); do curl -s -o /dev/null 127.0.0.1:7399/api/state && break; sleep .1; done; }
+start() { $B serve --no-login --listen 127.0.0.1:7399 --data $W/d >$W/log 2>&1 & P=$!; for _ in $(seq 50); do curl -s -o /dev/null 127.0.0.1:7399/api/state && break; sleep .1; done; }
 stop() { kill $P; wait $P 2>/dev/null; }
 put() { curl -s -H 'X-Diskbroom: 1' -H 'content-type: application/json' -d "$1" 127.0.0.1:7399/api/servers; }
-scan() { local t=$(date +%s%N); curl -s -H 'X-Diskbroom: 1' -H 'content-type: application/json' -d '{"full":true}' 127.0.0.1:7399/api/servers/$1/scan >/dev/null
- for i in $(seq 400); do r=$(curl -s 127.0.0.1:7399/api/state | jq -r --arg i $1 '.servers[]|select(.id==$i)|[.status.phase,.status.error,.summary.root,.summary.host]|@tsv'); [[ $r == idle* ]] && break; sleep .05; done; echo "$2: $r ($(( ($(date +%s%N)-t)/1000000 )) ms)"; }
+scan() { local t; t=$(date +%s%N); curl -s -H 'X-Diskbroom: 1' -H 'content-type: application/json' -d '{"full":true}' 127.0.0.1:7399/api/servers/$1/scan >/dev/null
+ for _ in $(seq 400); do r=$(curl -s 127.0.0.1:7399/api/state | jq -r --arg i $1 '.servers[]|select(.id==$i)|[.status.phase,.status.error,.summary.root,.summary.host]|@tsv'); [[ $r == idle* ]] && break; sleep .05; done; echo "$2: $r ($(( ($(date +%s%N)-t)/1000000 )) ms)"; }
 start
 base='{"name":"x","host":"127.0.0.9","user":"bob","port":2299'
 A=$(put "$(jq -nc --arg p "$PW" "$base,\"auth\":\"password\",\"secret\":\$p,\"sudo_password\":\$p}")" | jq -r .id); scan $A "password+sudo, first"; scan $A "password+sudo, reused"

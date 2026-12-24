@@ -168,6 +168,8 @@ pub struct OpenFiles {
     /// Ordered and compared by their bytes, which is much faster than part by part.
     paths: BTreeMap<OsString, u32>,
     pub ghosts: Vec<Value>,
+    /// Disk and number of each ghost: several programs can hold the same one.
+    ghost_ids: Vec<(u64, u64)>,
     /// Files open for writing or mapped for shared writing, by disk and number, and the folders they lie in.
     /// A path is as the program sees it, which can differ inside a container. The number is the same everywhere.
     pub writing: HashSet<(u64, u64)>,
@@ -183,7 +185,6 @@ impl OpenFiles {
 
     pub fn load() -> Self {
         let mut o = OpenFiles::default();
-        let mut seen = HashSet::new();
         let me = std::process::id().to_string();
         let swap_id = o.intern("swap".into());
         let svc_id = o.intern("a service or cron job".into());
@@ -201,13 +202,40 @@ impl OpenFiles {
                 }
             }
         }
-        let mut buf = String::with_capacity(16 << 10);
-        for p in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-            let pid = p.file_name().to_string_lossy().into_owned();
-            if !pid.bytes().all(|b| b.is_ascii_digit()) || pid == me {
-                continue;
+        let pids = std::fs::read_dir("/proc").into_iter().flatten().flatten().map(|p| p.file_name().to_string_lossy().into_owned());
+        let pids: Vec<String> = pids.filter(|p| p.bytes().all(|b| b.is_ascii_digit()) && *p != me).collect();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        std::thread::scope(|s| {
+            let parts: Vec<_> = pids.chunks(pids.len().div_ceil(threads).max(1)).map(|c| s.spawn(|| Self::of(c))).collect();
+            for p in parts {
+                o.merge(p.join().unwrap_or_default());
             }
-            let dir = p.path();
+        });
+        o
+    }
+
+    fn merge(&mut self, more: OpenFiles) {
+        let first = self.names.len() as u32;
+        self.names.extend(more.names);
+        for (p, id) in more.paths {
+            self.paths.entry(p).or_insert(first + id);
+        }
+        for (id, g) in more.ghost_ids.into_iter().zip(more.ghosts) {
+            if !self.ghost_ids.contains(&id) {
+                self.ghost_ids.push(id);
+                self.ghosts.push(g);
+            }
+        }
+        self.writing.extend(more.writing);
+        self.writing_dirs.extend(more.writing_dirs);
+    }
+
+    /// What these processes hold.
+    fn of(pids: &[String]) -> Self {
+        let mut o = OpenFiles::default();
+        let mut buf = String::with_capacity(16 << 10);
+        for pid in pids {
+            let dir = Path::new("/proc").join(pid);
             let name = if read_into(&dir.join("comm"), &mut buf) { buf.trim().to_string() } else { String::new() };
             let name_id = o.intern(name.clone());
 
@@ -254,7 +282,8 @@ impl OpenFiles {
                     let Ok(m) = std::fs::metadata(f.path()) else { continue };
                     let size = m.blocks() * 512;
                     let memory = ["/memfd:", "/dev/shm/", "/dev/zero", "/SYSV"].iter().any(|x| gone.starts_with(x));
-                    if m.is_file() && m.nlink() == 0 && !memory && size >= 10 << 20 && seen.insert((m.dev(), m.ino())) {
+                    if m.is_file() && m.nlink() == 0 && !memory && size >= 10 << 20 && !o.ghost_ids.contains(&(m.dev(), m.ino())) {
+                        o.ghost_ids.push((m.dev(), m.ino()));
                         o.ghosts.push(json!({"path": gone, "size": size, "pid": pid, "process": name}));
                     }
                 } else {

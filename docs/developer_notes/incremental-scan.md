@@ -49,8 +49,28 @@ Every save of the watcher has a number, and every change carries the number of i
 | Watcher restarted or not running | The session does not match: the scan compares dates |
 | A change while the watcher answers a scan | It takes the question first and reads the events after |
 | Damaged cache file | Each record has a check. A bad record is read from the disk, a bad header means a full scan |
+| Disk unmounted, mounted, or swapped for another | New session: the scan compares dates (see below) |
 
 Known limit: opening a file only to read it is not reported, so the "used" date of a small file can be up to a day old, until the next full scan. Quick scans always had this limit for older files.
+
+## Disks that come and go
+
+A watch on a disk does not keep it busy, but an open folder on it does. So the watcher opens a disk only for the moment in which it looks up the folders of a batch of changes, and lets go right after. `umount` works while the watcher runs.
+
+```mermaid
+sequenceDiagram
+  participant K as Kernel
+  participant W as Watcher
+  participant S as Quick scan
+  K->>W: the list of mounts changed
+  W->>W: other disks, or a lost watch?
+  W->>W: start a new session, watch the disks that are there now
+  S->>W: anything changed since session A?
+  W-->>S: this is session B
+  S->>S: compare the dates of all folders
+```
+
+A disk can be changed on another computer and come back. The new session makes the next scan compare folder dates instead of trusting the list of changes. An `umount` in the very moment of a lookup can still say "busy". Trying again helps.
 
 ## Proof
 

@@ -1,0 +1,48 @@
+# Compares a released diskbroom, checked against its checksum, with other tools on machines anybody can use.
+name: bench
+on:
+  workflow_dispatch:
+    inputs:
+      version: { description: "Released version, such as v0.8.0", required: true }
+      older: { description: "Older version, to compare the cost of the watcher", required: true, default: v0.7.2 }
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, os: ubuntu-24.04 }
+          - { arch: aarch64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NEW: ${{ inputs.version }}
+      OLD: ${{ inputs.older }}
+      NAME: diskbroom-linux-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -qq
+          bash bench/suite/tools.sh tools
+          for v in "$NEW" "$OLD"; do
+            gh release download "$v" --dir "$v" --pattern "$NAME" --pattern SHA256SUMS
+            (cd "$v" && sha256sum --check --ignore-missing SHA256SUMS && chmod +x "$NAME")
+          done
+          mkdir results && python3 bench/suite/compete.py --self-test
+      - run: sudo python3 bench/suite/fixtures.py /fx big && df -h /fx
+      - run: |
+          c() { out=$1; shift; sudo python3 bench/suite/compete.py "$NEW/$NAME" tools "results/$NAME-$out.json" "$@"; }
+          c warm /fx/flat /fx/flat100k /fx/many /fx/mixed /usr --rounds 15 --seed 1
+          c million /fx/million --rounds 7 --seed 1
+          c cold /usr /fx/flat100k --rounds 5 --cold --seed 1
+      - run: sudo python3 bench/suite/apps.py "results/$NAME-watcher.json" 5 "$OLD/$NAME" "$NEW/$NAME"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ matrix.arch }}
+          path: results

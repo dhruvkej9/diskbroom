@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.0
+
+- A disk can be unmounted while the watcher runs. The watcher notices disks that come, go or are swapped, and the next scan compares folder dates again.
+- The watcher works in small batches and uses about a seventh of the processor time it did. In incremental mode a small write now costs programs half as much extra. Numbers for databases, builds and logs: `docs/developer_notes/comparison.md`.
+- Quick scans find open files with several threads, and keep the saved folder data as it is when little changed.
+- Folders with many subfolders use all helper threads, up to 4, instead of 2.
+- An unchanged answer of the web service is recognised before the file is read, not after.
+- Folders by number of files: the folder that takes the most space is always pointed out when it is not the first.
+- The watcher stops with an error when the system has no random numbers. Before, it could reuse a session number.
+- Tests: a real watcher with disks that come and go, lost events, restarts, damaged caches and programs that write, on every change to the code. A test that did not run counts as failed.
+- `bench/suite/compete.py` replaces `compete.sh`: random order, totals checked against `du`, failures and missing tools reported. The `bench` workflow runs it on GitHub's machines, with the released binary.
+
 ## 0.7.2
 
 - Folders: the page starts with sizes each time. It used to remember "Number of files", where a folder with a few very large files is almost invisible.

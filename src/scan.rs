@@ -30,6 +30,8 @@ const MAX_ITEMS: usize = 300;
 const MAX_LOOSE: usize = 2000;
 /// A folder with this many files is shown however small it is.
 const CROWD: u64 = 3000;
+/// Changes that are not worth writing the saved data again for.
+const FEW: usize = 2000;
 /// Folders below this level are only counted. JSON readers stop at 128 levels and a folder takes two.
 const DEEPEST: u32 = 48;
 /// Buffer size for getdents64 per worker thread.
@@ -922,38 +924,41 @@ impl Ctx<'_> {
             (s, n, out)
         };
 
-        // A helper thread joins only near the top of the tree, where it stays busy for a while.
-        let help = depth < 6
-            && subs.len() > 1
-            && self.spare.try_update(Relaxed, Relaxed, |n| (n > 0).then_some(n - 1)).is_ok();
-        if help {
-            let (p1, p2) = std::thread::scope(|sc| {
-                let h = std::thread::Builder::new().stack_size(STACK).spawn_scoped(sc, || {
+        // Helper threads join only near the top of the tree, where they stay busy for a while.
+        let want = if depth < 6 { subs.len().saturating_sub(1) } else { 0 };
+        let helpers = (0..want)
+            .take_while(|_| self.spare.try_update(Relaxed, Relaxed, |n| (n > 0).then_some(n - 1)).is_ok())
+            .count();
+        let mut parts = Vec::with_capacity(helpers);
+        let part = if helpers == 0 {
+            run_subs(worker)
+        } else {
+            std::thread::scope(|sc| {
+                let help = || {
                     let mut hw = Worker::new();
                     let part = run_subs(&mut hw);
                     self.report(&mut hw);
                     self.spare.fetch_add(1, Relaxed);
                     pool::leave();
                     (part, hw)
-                });
-                let p1 = run_subs(worker);
-                let p2 = h.ok().and_then(|h| h.join().ok());
-                (p1, p2)
-            });
-            sum.add(&p1.0);
-            nodes.merge(p1.1);
-            outputs.extend(p1.2);
-            if let Some(((s, n, out), hw)) = p2 {
-                sum.add(&s);
-                nodes.merge(n);
-                outputs.extend(out);
-                worker.merge(hw);
-            }
-        } else {
-            let (s, n, out) = run_subs(worker);
+                };
+                let started: Vec<_> = (0..helpers)
+                    .map(|_| std::thread::Builder::new().stack_size(STACK).spawn_scoped(sc, help))
+                    .collect();
+                let mine = run_subs(worker);
+                parts.extend(started.into_iter().filter_map(|h| h.ok()?.join().ok()));
+                mine
+            })
+        };
+        let mut merge = |(s, n, out): (Sum, Best, Vec<Hit>)| {
             sum.add(&s);
             nodes.merge(n);
             outputs.extend(out);
+        };
+        merge(part);
+        for (part, hw) in parts {
+            merge(part);
+            worker.merge(hw);
         }
         if depth >= DEEPEST {
             nodes = Best::new(1);
@@ -1047,6 +1052,9 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
     };
     // Programs that write files are needed before the walk in incremental mode.
     let early = trust.then(system::OpenFiles::load);
+    // With few changes the saved data stays as it is, and the next scan sees these changes once more. That saves writing
+    // all of it for a few folders.
+    let keep = details == old.as_ref().is_some_and(|o| o.watch_id & 1 == 1) && dirty.as_ref().is_some_and(|d| d.changes() < FEW);
     let full_time = old.as_ref().map_or(now as u64, |o| o.full);
     let mut ctx = Ctx {
         now,
@@ -1062,7 +1070,7 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
         detail: 0,
         old,
         dirty,
-        new: Mutex::new(cache::New::create(&cache_path, full_time, watch_id, stamp).ok()),
+        new: Mutex::new(if keep { None } else { cache::New::create(&cache_path, full_time, watch_id, stamp).ok() }),
         trust,
         details,
         writing: early.as_ref().map(|o| o.writing_dirs.clone()).unwrap_or_default(),
@@ -1625,10 +1633,7 @@ mod tests {
     fn random_changes_keep_a_trusted_quick_walk_exact() {
         use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
-        if unsafe { libc::geteuid() } != 0 {
-            eprintln!("skipped: the watcher needs root");
-            return;
-        }
+        assert_eq!(unsafe { libc::geteuid() }, 0, "the watcher needs root");
         let base = std::env::var_os("DISKBROOM_FUZZ_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
         let rounds: usize = std::env::var("DISKBROOM_FUZZ_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
         let seed: u64 = std::env::var("DISKBROOM_FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
@@ -1674,7 +1679,7 @@ mod tests {
             out
         };
         let matcher = Matcher::new(vec![]);
-        let walk_once = |trust: bool, now: i64| {
+        let walk_once = |trust: bool, now: i64, save: bool| {
             let old = trust.then(|| cache::Old::load(&cache_path, 0)).flatten();
             let flushed = watch::flush_now(&watch_path);
             assert!(flushed, "the watcher did not answer");
@@ -1699,7 +1704,7 @@ mod tests {
                 details: true,
                 old,
                 dirty,
-                new: Mutex::new(trust.then(|| cache::New::create(&cache_path, 1, session, stamp).ok()).flatten()),
+                new: Mutex::new((trust && save).then(|| cache::New::create(&cache_path, 1, session, stamp).ok()).flatten()),
                 writing: open.as_ref().map(|o| o.writing_dirs.clone()).unwrap_or_default(),
                 writing_files: open.as_ref().map(|o| o.writing.clone()).unwrap_or_default(),
                 uppers: vec![],
@@ -1744,7 +1749,7 @@ mod tests {
             }
         }
         let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-        walk_once(true, now() + 10);
+        walk_once(true, now() + 10, true);
         let (mut trusted_rounds, mut fallbacks, mut changes) = (0, 0, 0);
         for round in 0..rounds {
             for _ in 0..1 + rnd(30) {
@@ -1834,15 +1839,15 @@ mod tests {
             }
             // Later than it is, or folders changed a moment ago would never be cached.
             let t = now() + 10;
-            let (quick, fallback, trusted) = walk_once(true, t);
+            let (quick, fallback, trusted) = walk_once(true, t, rnd(3) == 0);
             if fallback {
                 // The quick walk gave up on its result. The next one starts from a walk of everything.
                 fallbacks += 1;
                 fs::remove_file(&cache_path).unwrap();
-                walk_once(true, t);
+                walk_once(true, t, true);
                 continue;
             }
-            let (full, _, _) = walk_once(false, t);
+            let (full, _, _) = walk_once(false, t, false);
             if quick != full {
                 // The deepest folder that differs, what lies in it, and what happened to it.
                 let (mut q, mut f, mut at) = (&quick["tree"], &full["tree"], tree.clone());

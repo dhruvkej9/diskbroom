@@ -7,7 +7,7 @@
 use crate::remote::Server;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use std::io::{Error, Read, Write};
+use std::io::{Error, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -18,8 +18,9 @@ pub struct Vault(XChaCha20Poly1305);
 
 pub fn random<const N: usize>() -> Result<[u8; N], Error> {
     let mut b = [0u8; N];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
-    Ok(b)
+    // Up to 256 bytes always come in one go.
+    let n = unsafe { libc::getrandom(b.as_mut_ptr().cast(), N, 0) };
+    if n == N as isize { Ok(b) } else { Err(Error::last_os_error()) }
 }
 
 pub fn hex(b: &[u8]) -> String {

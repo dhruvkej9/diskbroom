@@ -30,14 +30,9 @@ The key is 64 hex digits. A damaged or unreadable key stops the hub and is never
 
 If the key is lost, the hub makes a new one, keeps the old list as `servers.json.locked-<time>` and asks for the secrets again. With the old key back in place, that copy can be renamed to `servers.json`.
 
-## Quantum computers
+## SSH traffic is a separate matter
 
-| Part | Safe? |
-|---|---|
-| Saved secrets | Yes. The best known quantum attack on a 256-bit key still needs about 2^128 steps |
-| Recorded SSH traffic | Yes, if both ends have OpenSSH 9.0 or newer, which agree on keys with a hybrid method (`sntrup761x25519` or `mlkem768x25519`). `ssh -v host` shows it as `kex: algorithm` |
-| SSH sign-in (Ed25519, RSA) | Not yet in OpenSSH. An attacker needs the quantum computer at the time of the login, recordings do not help |
-| HTTPS in front of the hub | Depends on the proxy and the browser |
+The encryption above protects saved files, not connections. Those are up to `ssh` and the servers: OpenSSH 9.0 and newer agree on keys with a method made to withstand quantum computers as well (`sntrup761x25519`, later `mlkem768x25519`). `ssh -v host` shows it as `kex: algorithm`. diskbroom neither adds to that nor changes it.
 
 ## Limits
 

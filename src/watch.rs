@@ -18,6 +18,10 @@ const ENTRY_LEN: usize = 24; // dev (8) + ino (8) + stamp (8)
 const ALONE: u64 = 1 << 63;
 const MAX_DIRTY: usize = 250_000;
 const FLUSH: Duration = Duration::from_millis(250);
+/// Milliseconds to leave events in the kernel after reading some. It joins equal ones, and programs that write a lot do
+/// not wake the watcher each time. In a burst there is no pause, because the queue has an end.
+const PAUSE: libc::c_int = 20;
+const BURST: usize = 1000;
 /// Fallback wait when talking to an older watcher without a control socket.
 pub const SETTLE: Duration = Duration::from_millis(600);
 
@@ -84,14 +88,11 @@ fn sock_path(state: &Path) -> PathBuf {
     state.with_extension("sock")
 }
 
-/// Odd when the watcher hears of every write.
-fn random_session(every_write: bool) -> u64 {
-    let mut b = [0u8; 8];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut b);
-    }
-    let v = u64::from_le_bytes(b);
-    if every_write { v | 1 } else { (v & !1).max(2) }
+/// Odd when the watcher hears of every write. Without random numbers there is no watcher: an earlier session with the
+/// same number would vouch for changes nobody saw.
+fn random_session(every_write: bool) -> Result<u64, String> {
+    let v = u64::from_ne_bytes(crate::vault::random().map_err(|e| format!("no random numbers: {e}"))?);
+    Ok(if every_write { v | 1 } else { (v & !1).max(2) })
 }
 
 /// The kernel drops this lock when the watcher ends, however it ends. A process id could belong to another program by then.
@@ -167,14 +168,55 @@ impl Changes {
     }
 
     /// Deleted files cannot be met by a scan. True when there were some.
-    fn forget_deleted(&mut self, disks: &HashMap<[i32; 2], OwnedFd>) -> bool {
+    fn forget_deleted(&mut self, disks: &mut Disks) -> bool {
         let before = self.alone.len();
         self.alone.retain(|id, (fsid, handle)| {
-            let Some(st) = disks.get(fsid).and_then(|d| stat_fd(&open_handle(d, handle.as_ptr()).ok()?).ok()) else { return false };
+            // Without its disk nobody can say, so it stays.
+            let Some(disk) = disks.get(*fsid) else { return true };
+            let Some(st) = open_handle(disk, handle.as_ptr()).ok().and_then(|f| stat_fd(&f).ok()) else { return false };
             st.st_nlink > 0 && (st.st_dev, st.st_ino) == *id
         });
         self.alone.len() != before
     }
+}
+
+/// A way to each watched disk. An open folder would keep the disk from being unmounted, so it is open only while
+/// events are read.
+#[derive(Default)]
+struct Disks {
+    paths: HashMap<[i32; 2], PathBuf>,
+    open: HashMap<[i32; 2], OwnedFd>,
+}
+
+impl Disks {
+    fn get(&mut self, fsid: [i32; 2]) -> Option<&OwnedFd> {
+        use std::collections::hash_map::Entry;
+        match self.open.entry(fsid) {
+            Entry::Occupied(e) => Some(e.into_mut()),
+            Entry::Vacant(e) => {
+                let (fd, found) = open_disk(self.paths.get(&fsid)?)?;
+                // Another disk can be mounted there by now.
+                (found == fsid).then(|| e.insert(fd) as &OwnedFd)
+            }
+        }
+    }
+}
+
+fn open_disk(path: &Path) -> Option<(OwnedFd, [i32; 2])> {
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::fstatfs(fd.as_raw_fd(), &mut fs) } == 0).then(|| (fd, unsafe { std::mem::transmute::<libc::fsid_t, [i32; 2]>(fs.f_fsid) }))
+}
+
+/// How many disks the kernel watches for us. One that is unmounted drops out, also when it is mounted again.
+fn marks(fan_fd: &OwnedFd) -> usize {
+    let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fan_fd.as_raw_fd())).unwrap_or_default();
+    text.lines().filter(|l| l.starts_with("fanotify sdev:")).count()
 }
 
 /// Opens what a file handle stands for, only to look at it. The error is `ESTALE` when it is deleted.
@@ -295,6 +337,11 @@ impl DirtySet {
         self.files.iter().filter(move |&(_, &g)| g & ALONE != 0 && new.contains(&(g & !ALONE))).map(|(&id, _)| id)
     }
 
+    /// How much changed since the scan that wrote the cache.
+    pub fn changes(&self) -> usize {
+        self.dirs.values().chain(self.files.values()).filter(|&&g| g & !ALONE > self.since).count()
+    }
+
     /// Whether the watcher hears of every write, so that single files can be trusted.
     pub fn every_write(&self) -> bool {
         self.session & 1 == 1
@@ -319,7 +366,7 @@ pub fn start_background() {
     }
     let path = state_path();
     let _ = std::thread::Builder::new().name("diskbroom-watch".into()).spawn(move || {
-        let _ = run_loop(&path, None);
+        let _ = keep_watching(&path, None);
     });
 }
 
@@ -328,21 +375,22 @@ pub fn run() -> Result<(), String> {
     if unsafe { libc::geteuid() } != 0 {
         return Err("fanotify filesystem watch requires root".into());
     }
-    run_loop(&state_path(), None)
+    keep_watching(&state_path(), None)
 }
 
 fn drain_events(
     fan_fd: libc::c_int,
     buf: &mut [u8],
-    fsid_map: &HashMap<[i32; 2], OwnedFd>,
+    disks: &mut Disks,
     changes: &mut Changes,
     pending_flush: &mut bool,
     lost: &mut bool,
-) {
+) -> usize {
+    let mut events = 0;
     loop {
         let n = unsafe { libc::read(fan_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
         if n <= 0 {
-            break;
+            return events;
         }
         let mut off = 0usize;
         let total = n as usize;
@@ -357,6 +405,7 @@ fn drain_events(
                 off += elen;
                 continue;
             }
+            events += 1;
             let mut info_off = off + meta.metadata_len as usize;
             let (mut folder, mut file) = (None, None);
             while info_off + std::mem::size_of::<FanotifyEventInfoHeader>() <= off + elen {
@@ -370,7 +419,7 @@ fn drain_events(
                 {
                     let fid = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(info_off) as *const FanotifyEventInfoFid) };
                     let handle = &buf[info_off + std::mem::size_of::<FanotifyEventInfoFid>()..info_off + ilen];
-                    if let Some(disk) = fsid_map.get(&fid.fsid) {
+                    if let Some(disk) = disks.get(fid.fsid) {
                         match open_handle(disk, handle.as_ptr()).and_then(|fd| Ok((stat_fd(&fd)?, fd))) {
                             // The folder around a changed file is reported too. The file itself matters when it has
                             // more names: a change through one of them leaves the other folders as they were.
@@ -394,6 +443,8 @@ fn drain_events(
                             Err(e) if e.raw_os_error() == Some(libc::ESTALE) => {}
                             Err(_) => *lost = true,
                         }
+                    } else {
+                        *lost = true;
                     }
                 }
                 info_off += ilen;
@@ -410,7 +461,22 @@ fn drain_events(
     }
 }
 
-/// Watches every disk, or only the one that holds `only`.
+/// Watches every disk, or only the one that holds `only`. Starts anew when a disk comes or goes: nobody saw what
+/// happened to a disk while it was not mounted, and the new session makes the next scan compare dates.
+fn keep_watching(state: &Path, only: Option<&Path>) -> Result<(), String> {
+    loop {
+        run_loop(state, only)?;
+    }
+}
+
+fn all_disks(only: Option<&Path>) -> Vec<PathBuf> {
+    match only {
+        Some(p) => vec![p.to_path_buf()],
+        None => system::disks(&system::mounts()).into_iter().map(|d| d.mount).collect(),
+    }
+}
+
+/// Returns without an error when the mounted disks changed.
 fn run_loop(state: &Path, only: Option<&Path>) -> Result<(), String> {
     let _lock = lock(state).map_err(|e| format!("another watcher runs already ({e})"))?;
     let flags = FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK | FAN_REPORT_FID | FAN_REPORT_DIR_FID | FAN_REPORT_NAME | FAN_REPORT_TARGET_FID;
@@ -422,20 +488,18 @@ fn run_loop(state: &Path, only: Option<&Path>) -> Result<(), String> {
     let fan_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
     let sock = bind_sock(state);
 
-    let mounts = system::mounts();
-    let disks: Vec<PathBuf> = match only {
-        Some(p) => vec![p.to_path_buf()],
-        None => system::disks(&mounts).into_iter().map(|d| d.mount).collect(),
-    };
+    // The kernel reports a changed list of mounts once per change. Opened first, so no change is missed.
+    let mount_list = std::fs::File::open("/proc/self/mountinfo").map_err(|e| format!("cannot follow mounts: {e}"))?;
+    let mounted = all_disks(only);
     // MODIFY catches a file shortened by name with truncate(2), which is never opened, so never closed. It makes every
     // write a little slower for all programs, so only incremental scans get it.
     let every_write = only.is_some() || scan::incremental();
     let mask = FAN_CREATE | FAN_DELETE | FAN_MOVED_FROM | FAN_MOVED_TO | FAN_CLOSE_WRITE | FAN_ATTRIB | FAN_ONDIR
         | if every_write { FAN_MODIFY } else { 0 };
-    let mut fsid_map: HashMap<[i32; 2], OwnedFd> = HashMap::new();
+    let mut disks = Disks::default();
     let mut watched: Vec<u64> = Vec::new();
 
-    for d in &disks {
+    for d in &mounted {
         let Ok(cpath) = CString::new(d.as_os_str().as_bytes()) else { continue };
         let r = unsafe {
             libc::syscall(
@@ -450,25 +514,23 @@ fn run_loop(state: &Path, only: Option<&Path>) -> Result<(), String> {
         if r != 0 {
             continue;
         }
-        let mfd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-        if mfd < 0 {
-            continue;
-        }
-        let mfd = unsafe { OwnedFd::from_raw_fd(mfd) };
-        let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstatfs(mfd.as_raw_fd(), &mut sfs) == 0 && libc::fstat(mfd.as_raw_fd(), &mut st) == 0 } {
-            let fsid: [i32; 2] = unsafe { std::mem::transmute(sfs.f_fsid) };
-            fsid_map.insert(fsid, mfd);
+        if let Some((fd, fsid)) = open_disk(d) && let Ok(st) = stat_fd(&fd) {
+            disks.paths.insert(fsid, d.clone());
             watched.push(st.st_dev);
         }
     }
 
-    if fsid_map.is_empty() {
+    if disks.paths.is_empty() {
         return Err("no filesystems could be marked for fanotify".into());
     }
+    let marked = marks(&fan_fd);
+    let mut change = libc::pollfd { fd: mount_list.as_raw_fd(), events: libc::POLLPRI, revents: 0 };
+    if unsafe { libc::poll(&mut change, 1, 0) } != 0 {
+        // A disk may have come or gone while they were counted.
+        return Ok(());
+    }
 
-    let mut session_id = random_session(every_write);
+    let mut session_id = random_session(every_write)?;
     let mut changes = Changes::default();
     let save = |session: u64, c: &mut Changes| {
         write_state(state, session, &watched, c).map_err(|e| format!("could not save the list of changes: {e}"))?;
@@ -481,17 +543,18 @@ fn run_loop(state: &Path, only: Option<&Path>) -> Result<(), String> {
     let mut buf = vec![0u8; 64 << 10];
     let mut pending_flush = false;
     let mut last_flush = Instant::now();
+    let mut pause = false;
 
     loop {
         // Events were lost, or there are too many to keep. A new session makes the next scan compare dates instead.
         let mut lost = false;
-        let timeout_ms = if pending_flush { FLUSH.as_millis() as libc::c_int } else { -1 };
+        let timeout_ms = if pause { PAUSE } else if pending_flush { FLUSH.as_millis() as libc::c_int } else { -1 };
         let mut pfds = [
-            libc::pollfd { fd: fan_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: if pause { -1 } else { fan_fd.as_raw_fd() }, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: sock.as_ref().map_or(-1, AsRawFd::as_raw_fd), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: mount_list.as_raw_fd(), events: libc::POLLPRI, revents: 0 },
         ];
-        let nfds = if sock.is_some() { 2 } else { 1 };
-        let pr = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+        let pr = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if pr < 0 {
             let e = std::io::Error::last_os_error();
             if e.kind() == std::io::ErrorKind::Interrupted {
@@ -499,23 +562,32 @@ fn run_loop(state: &Path, only: Option<&Path>) -> Result<(), String> {
             }
             return Err(format!("poll failed: {e}"));
         }
+        if pause && pr == 0 {
+            pause = false;
+            continue;
+        }
         // Taken before the events are read: one that asks later may know of changes this round does not see.
         let mut asking = vec![];
-        if pr > 0 && nfds == 2 && (pfds[1].revents & libc::POLLIN) != 0 {
+        if pr > 0 && (pfds[1].revents & libc::POLLIN) != 0 {
             asking.extend(sock.iter().flat_map(|l| std::iter::from_fn(|| l.accept().ok())));
         }
         let flush_req = !asking.is_empty();
+        let moved = pr > 0 && pfds[2].revents != 0;
+        if (flush_req || moved) && marks(&fan_fd) != marked || moved && all_disks(only) != mounted {
+            return Ok(());
+        }
         if (pr > 0 && (pfds[0].revents & libc::POLLIN) != 0) || flush_req {
-            drain_events(fan_fd.as_raw_fd(), &mut buf, &fsid_map, &mut changes, &mut pending_flush, &mut lost);
+            pause = drain_events(fan_fd.as_raw_fd(), &mut buf, &mut disks, &mut changes, &mut pending_flush, &mut lost) < BURST;
         }
         if lost || changes.len() > MAX_DIRTY {
-            session_id = random_session(every_write);
+            session_id = random_session(every_write)?;
             changes = Changes::default();
             pending_flush = true;
         }
         if flush_req {
-            pending_flush |= changes.forget_deleted(&fsid_map);
+            pending_flush |= changes.forget_deleted(&mut disks);
         }
+        disks.open.clear();
         if pending_flush && (lost || flush_req || pr == 0 || last_flush.elapsed() >= FLUSH) {
             // An outdated list would hide changes, so a watcher that cannot save it stops.
             save(session_id, &mut changes)?;
@@ -532,7 +604,7 @@ fn run_loop(state: &Path, only: Option<&Path>) -> Result<(), String> {
 #[cfg(test)]
 pub(crate) fn start_for_test(state: &Path, path: &Path) {
     let (state, path) = (state.to_path_buf(), path.to_path_buf());
-    std::thread::spawn(move || run_loop(&state, Some(&path)));
+    std::thread::spawn(move || keep_watching(&state, Some(&path)));
 }
 
 #[cfg(test)]

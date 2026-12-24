@@ -670,7 +670,7 @@ function folderTab() {
   const big = ui.unit === 'f' && kids.reduce((a, c) => a && a.s >= c.s ? a : c, null);
   return [
     placeBar(place),
-    big && of(big) < of(node) * .1 && big.s > node.s * .1 && h('div', { className: 'note' }, `This view counts files. ${big.n} has only ${show(big)}, but takes the most space: ${size(big.s)}. `, h('button', { className: 'btn small', 'data-k': 'bysize', onclick: () => { ui.unit = 's'; render(); } }, 'Show sizes')),
+    big && big !== kids[0] && h('div', { className: 'note' }, `This view counts files. ${big.n} takes the most space: ${size(big.s)} in ${show(big)}. `, h('button', { className: 'btn small', 'data-k': 'bysize', onclick: () => { ui.unit = 's'; render(); } }, 'Show sizes')),
     h('div', { className: 'map' }),
     h('div', { className: 'tools' }, h('span', { className: 'dim small' }, 'Colour by'), switcher('Colour by', 'by', [['hue', 'Folder'], ['age', 'Age']]),
       ui.by === 'age' && h('div', { className: 'key' }, 'Most of it last changed:', AGE_LABELS.map((l, i) => h('span', {}, h('span', { className: `dot a${i}` }), l)))),

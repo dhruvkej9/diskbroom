@@ -3,6 +3,7 @@
 use crate::remote::{self, Agents, Auth, Server};
 use crate::smart;
 use crate::vault::{self, Vault};
+use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Error, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -51,8 +52,8 @@ struct Entry {
     server: Server,
     status: Status,
     summary: Option<Value>,
-    /// Cached serialized JSON for `/api/servers/{id}/plan`, invalidated on scan or keep changes.
-    plan_json: Option<Arc<String>>,
+    /// The answer of `/api/servers/{id}/plan` and its mark, until a scan or a keep changes it.
+    plan: Option<(String, Bytes)>,
     job: Option<AbortHandle>,
     /// Paths removed since the last scan, `rule:<id>` for commands.
     gone: Vec<String>,
@@ -232,7 +233,7 @@ impl Hub {
         self.with(&s.id, |e| {
             e.summary = Some(summary);
             e.gone.clear();
-            e.plan_json = None;
+            e.plan = None;
         });
         self.notify();
         Ok(())
@@ -524,38 +525,48 @@ async fn cancel(State(hub): State<App>, UrlPath(id): UrlPath<String>) -> Result<
     res
 }
 
-/// Large answers carry a mark of their content. A browser that still has the same answer gets only "not modified".
-/// It has to ask every time, so nobody sees an old answer or one from before signing out.
-fn tagged(h: &HeaderMap, body: Vec<u8>) -> Response {
-    let tag = format!("\"{}\"", Sha256::digest(&body)[..12].iter().map(|b| format!("{b:02x}")).collect::<String>());
+/// Large answers carry a mark. A browser that still has the same answer gets only "not modified", and `body` is not even
+/// read. It has to ask every time, so nobody sees an old answer or one from before signing out.
+fn tagged(h: &HeaderMap, tag: String, body: impl FnOnce() -> Result<Bytes, Fail>) -> Result<Response, Fail> {
     // A proxy that compresses turns the mark into a weak one.
     let known = h.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim_start_matches("W/") == tag);
     let head = [(header::CONTENT_TYPE, "application/json".to_string()), (header::CACHE_CONTROL, "private, no-cache".into()), (header::ETAG, tag)];
-    if known { (StatusCode::NOT_MODIFIED, head).into_response() } else { (head, body).into_response() }
+    Ok(if known { (StatusCode::NOT_MODIFIED, head).into_response() } else { (head, body()?).into_response() })
+}
+
+/// A mark that changes with every save of a file and everything added to it. Another version of this program can
+/// answer differently from the same file.
+fn file_tag(path: &Path) -> Option<String> {
+    let m = std::fs::metadata(path).ok()?;
+    Some(format!("\"{}-{:x}-{:x}-{:x}.{:x}\"", env!("CARGO_PKG_VERSION"), m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
 }
 
 async fn result(State(hub): State<App>, UrlPath(id): UrlPath<String>, h: HeaderMap) -> Result<Response, Fail> {
     let none = || Fail(StatusCode::NOT_FOUND, "not scanned yet".into());
     hub.with(&id, |_| ()).ok_or_else(none)?;
-    Ok(tagged(&h, std::fs::read(hub.scan_path(&id)).map_err(|_| none())?))
+    let path = hub.scan_path(&id);
+    // The mark is taken first: a scan saved in between is then sent under an old mark, and simply sent again.
+    tagged(&h, file_tag(&path).ok_or_else(none)?, || Ok(std::fs::read(&path).map_err(|_| none())?.into()))
 }
 
 async fn history(State(hub): State<App>, UrlPath(id): UrlPath<String>, h: HeaderMap) -> Result<Response, Fail> {
     hub.with(&id, |_| ()).ok_or_else(|| bad("unknown server"))?;
-    Ok(tagged(&h, json!(hub.history(&id)).to_string().into_bytes()))
+    let tag = file_tag(&hub.history_path(&id)).unwrap_or_else(|| "\"none\"".into());
+    tagged(&h, tag, || Ok(json!(hub.history(&id)).to_string().into()))
 }
 
 async fn plan(State(hub): State<App>, UrlPath(id): UrlPath<String>, h: HeaderMap) -> Result<Response, Fail> {
     let none = || Fail(StatusCode::NOT_FOUND, "not scanned yet".into());
-    if let Some(body) = hub.with(&id, |e| e.plan_json.clone()).ok_or_else(none)? {
-        return Ok(tagged(&h, body.as_bytes().to_vec()));
+    if let Some((tag, body)) = hub.with(&id, |e| e.plan.clone()).ok_or_else(none)? {
+        return tagged(&h, tag, || Ok(body));
     }
     let raw = std::fs::read(hub.scan_path(&id)).map_err(|_| none())?;
     let scan: smart::Scan = serde_json::from_slice(&raw)
         .map_err(|e| Fail(StatusCode::INTERNAL_SERVER_ERROR, format!("The saved scan cannot be read, scan again: {e}")))?;
-    let body = Arc::new(serde_json::to_string(&smart::plan(&scan, &hub.history(&id), hub.keep(&id))).map_err(|_| none())?);
-    hub.with(&id, |e| e.plan_json = Some(body.clone()));
-    Ok(tagged(&h, body.as_bytes().to_vec()))
+    let body = Bytes::from(serde_json::to_string(&smart::plan(&scan, &hub.history(&id), hub.keep(&id))).map_err(|_| none())?);
+    let tag = format!("\"{}\"", vault::hex(&Sha256::digest(&body)[..12]));
+    hub.with(&id, |e| e.plan = Some((tag.clone(), body.clone())));
+    tagged(&h, tag, || Ok(body))
 }
 
 #[derive(Deserialize)]
@@ -578,7 +589,7 @@ async fn keep(State(hub): State<App>, UrlPath(id): UrlPath<String>, Json(k): Jso
         list.push(key);
     }
     save(&hub.keep_path(&id), json!(list).to_string().as_bytes())?;
-    entry.plan_json = None;
+    entry.plan = None;
     drop(servers);
     hub.notify();
     Ok(Json(json!({"keep": list})))
@@ -709,7 +720,7 @@ fn load(cfg: Config) -> Result<App, Error> {
         .into_iter()
         .map(|server| Entry {
             summary: std::fs::read_to_string(hub.scan_path(&server.id)).ok().and_then(|t| Some(summarize(&t)?.0)),
-            plan_json: None,
+            plan: None,
             status: Status { phase: "idle", error: shut.contains(&server.id).then(|| SHUT.into()), ..Default::default() },
             server,
             job: None,
@@ -779,17 +790,25 @@ mod tests {
 
     #[test]
     fn an_answer_the_browser_has_is_not_sent_again() {
-        let first = tagged(&HeaderMap::new(), b"{}".to_vec());
-        let tag = first.headers()[header::ETAG].to_str().unwrap().to_string();
-        assert_eq!(first.status(), StatusCode::OK);
-        for (sent, body, want) in [
-            (tag.clone(), "{}", StatusCode::NOT_MODIFIED),
-            (format!("W/{tag}"), "{}", StatusCode::NOT_MODIFIED),
-            (tag, "{1}", StatusCode::OK),
-        ] {
+        let p = std::env::temp_dir().join(format!("diskbroom-tag-{}", std::process::id()));
+        save(&p, b"{}").unwrap();
+        let ask = |sent: &str| {
             let h = HeaderMap::from_iter([(header::IF_NONE_MATCH, sent.parse().unwrap())]);
-            assert_eq!(tagged(&h, body.into()).status(), want);
-        }
+            let read = std::cell::Cell::new(false);
+            let r = tagged(&h, file_tag(&p).unwrap(), || {
+                read.set(true);
+                Ok("{}".into())
+            });
+            let status = r.ok().unwrap().status();
+            assert_eq!(read.get(), status == StatusCode::OK);
+            status
+        };
+        let tag = file_tag(&p).unwrap();
+        assert_eq!((ask("\"x\""), ask(&tag), ask(&format!("W/{tag}"))), (StatusCode::OK, StatusCode::NOT_MODIFIED, StatusCode::NOT_MODIFIED));
+        // Saved again with the same length.
+        save(&p, b"[]").unwrap();
+        assert_eq!(ask(&tag), StatusCode::OK);
+        std::fs::remove_file(&p).unwrap();
     }
 
     #[test]
