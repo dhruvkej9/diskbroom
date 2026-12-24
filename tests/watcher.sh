@@ -41,6 +41,15 @@ same "nothing changed" quick
 echo more >> "$root/data/d0/f1"; truncate -s 90000 "$root/disk/x/d0/f1"; ln "$root/disk/x/d100/f1" "$root/disk/x/d200/link"
 same "grown, truncated and linked files" quick
 
+# The watcher stops listening to a file that changes all the time, but only until the next scan.
+often() { python3 -c 'import os, sys, time
+for i in range(int(sys.argv[2])): os.truncate(sys.argv[1], int(sys.argv[3]) + i * 5000); time.sleep(.04)' "$@"; }
+often "$root/disk/x/d300/f2" 10 10000
+same "a file that changes all the time" quick
+often "$root/disk/x/d300/f2" 1 200000
+same "the same file after the scan" quick
+often "$root/disk/x/d300/f2" 10 300000
+
 before=$(session)
 echo x > "$root/disk/x/d300/f1"
 umount "$root/disk" || { echo "FAILED: a watched disk cannot be unmounted"; exit 1; }

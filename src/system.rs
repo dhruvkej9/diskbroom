@@ -1,5 +1,6 @@
 //! Everything read from the running system: disks, open files, package tools, git.
 
+use crate::ids::{Hash, IdSet};
 use crate::rules::Rule;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -172,8 +173,8 @@ pub struct OpenFiles {
     ghost_ids: Vec<(u64, u64)>,
     /// Files open for writing or mapped for shared writing, by disk and number, and the folders they lie in.
     /// A path is as the program sees it, which can differ inside a container. The number is the same everywhere.
-    pub writing: HashSet<(u64, u64)>,
-    pub writing_dirs: HashSet<OsString>,
+    pub writing: IdSet,
+    pub writing_dirs: HashSet<OsString, Hash>,
 }
 
 impl OpenFiles {
@@ -239,13 +240,20 @@ impl OpenFiles {
             let name = if read_into(&dir.join("comm"), &mut buf) { buf.trim().to_string() } else { String::new() };
             let name_id = o.intern(name.clone());
 
+            let mut program = false;
             for l in ["cwd", "exe"] {
                 if let Ok(t) = std::fs::read_link(dir.join(l)) {
                     o.paths.entry(t.into()).or_insert(name_id);
+                    program = l == "exe";
                 }
             }
             // A script is closed once it is loaded, so its path is taken from the command line.
-            if read_into(&dir.join("cmdline"), &mut buf) {
+            let has_line = read_into(&dir.join("cmdline"), &mut buf);
+            // The kernel's own threads have neither program nor command line, and hold no files.
+            if !program && buf.is_empty() {
+                continue;
+            }
+            if has_line {
                 for a in buf.split('\0').filter(|a| a.starts_with('/') && a.len() < 400 && !a.contains([' ', '\n'])) {
                     o.paths.entry(plain(a)).or_insert(name_id);
                 }
