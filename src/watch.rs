@@ -396,7 +396,6 @@ fn run_loop(state: &Path) -> Result<(), String> {
     }
 }
 
-
 #[cfg(test)]
 pub(crate) fn acquire_lock_for_test(state_path: &Path) -> std::fs::File {
     lock(state_path).expect("acquire test watch lock")

@@ -1,7 +1,7 @@
 //! Walks a disk once and collects everything the UI shows. Low memory: files are never kept, only totals.
 //! Uses raw Linux openat/getdents64/fstatat syscalls, mmap folder cache, and optional fanotify dirty tracking.
 
-use crate::cache::{self, BigFile, Folder, HardLink, Sub};
+use crate::cache::{self, Folder, Sub};
 use crate::rules::{How, Matcher, RULES, Rule};
 use crate::system::{self, Disk};
 use crate::watch;
@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -21,7 +22,7 @@ const DAY: i64 = 86400;
 /// Age steps in days. A total exists for "older than" each of them.
 pub const AGES: [i64; 4] = [7, 30, 90, 365];
 const MB: u64 = 1 << 20;
-/// Folders with a file touched since then are always read in full.
+/// A file written to since then may still be growing.
 const QUIET: i64 = 2 * DAY;
 const TOP_FILES: usize = 200;
 const MAX_ITEMS: usize = 300;
@@ -108,6 +109,22 @@ fn fstatat_raw(dirfd: libc::c_int, name_ptr: *const libc::c_char) -> Option<Stat
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let r = unsafe { libc::fstatat(dirfd, name_ptr, &mut st, libc::AT_SYMLINK_NOFOLLOW) };
     (r == 0).then(|| Stat::from_libc(&st))
+}
+
+fn open_dir(dir: &Path) -> Option<OwnedFd> {
+    let c = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::openat(libc::AT_FDCWD, c.as_ptr(), flags) };
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Where in the tree a file lies.
+#[derive(Clone, Copy)]
+struct Place {
+    claimed: bool,
+    home: bool,
+    in_git: bool,
+    depth: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -319,7 +336,6 @@ struct Ctx<'a> {
     kinds: [AtomicU64; 9],
     /// How many levels list everything in them, for the close look at one folder. 0 in a normal scan.
     detail: u32,
-    has_watch: bool,
     old: Option<cache::Old>,
     dirty: Option<watch::DirtySet>,
     new: Mutex<Option<cache::New>>,
@@ -379,18 +395,62 @@ impl Ctx<'_> {
         Sum { bytes, files, older, newest: at.min(self.now), used: used.max(at).min(self.now), idle, read }
     }
 
-    /// Remembers a folder's static totals plus any large files or hardlinks so the next scan can skip it.
+    /// Adds one file to the totals and to the lists it belongs in.
     #[allow(clippy::too_many_arguments)]
-    fn remember(
+    fn file(
         &self,
+        dir: &Path,
+        name: &[u8],
         m: &Stat,
-        quiet: bool,
-        sum: &Sum,
-        kinds: [u64; 9],
-        subs: &[SubEntry],
-        big: Vec<BigFile>,
-        links: Vec<HardLink>,
+        at: Place,
+        sum: &mut Sum,
+        kinds: &mut [u64; 9],
+        nodes: &mut Vec<Node>,
+        worker: &mut Worker,
     ) {
+        let os_name = OsStr::from_bytes(name);
+        let is_file = m.is_file();
+        let mut size = m.own_bytes();
+        if m.nlink > 1 && is_file && !self.links.lock().unwrap().insert((m.dev, m.ino)) {
+            size = 0;
+        }
+        let touched = m.touched();
+        // `git status` reads these files, also when this program runs it.
+        let used = if at.in_git || name.starts_with(b".git") { touched } else { m.atime };
+        let mut one = self.sum_of(size, 1, touched, used);
+        if at.in_git {
+            (one.idle, one.read) = (0, 0);
+        }
+        sum.add(&one);
+        kinds[kind(name)] += size;
+        if at.home && size < MB {
+            let path = dir.join(os_name);
+            if self.matcher.check_known(self.matcher.loose, &path, Some(is_file)) {
+                worker.hits.push(Hit { rule: self.matcher.loose, path, sum: one });
+            }
+        }
+        if size >= self.min_node && (at.depth < self.detail || self.detail == 0) {
+            nodes.push(Node { name: os_name.to_string_lossy().into(), sum: one, dir: false, kids: vec![] });
+        }
+        if size >= MB && is_file {
+            let path = dir.join(os_name);
+            if !at.claimed
+                && let Some(rule) = self.matcher.find_known(&path, Some(true)).filter(|r| size >= r.min)
+            {
+                worker.hits.push(Hit { rule, path: path.clone(), sum: one });
+            }
+            worker.record_top(size, one.used, path);
+        }
+    }
+
+    /// Files a scan must always ask the disk about: a program can hold one open and write to it,
+    /// or change it through another name, and neither shows on its folder.
+    fn is_live(&self, m: &Stat) -> bool {
+        m.own_bytes() >= MB || (m.nlink > 1 && m.is_file()) || m.mtime >= self.now - QUIET
+    }
+
+    /// Lets the next scan skip this folder, except for its `live` files.
+    fn remember(&self, m: &Stat, sum: &Sum, kinds: [u64; 9], subs: &[SubEntry], live: Vec<Vec<u8>>) {
         let mut new = self.new.lock().unwrap();
         let Some(n) = new.as_mut() else { return };
         let f = Folder {
@@ -398,7 +458,6 @@ impl Ctx<'_> {
             ino: m.ino,
             mtime: nanos(m.mtime, m.mtime_nsec),
             ctime: nanos(m.ctime, m.ctime_nsec),
-            flags: if quiet { cache::QUIET_FLAG } else { 0 },
             files: sum.files,
             bytes: sum.bytes,
             older: sum.older,
@@ -408,8 +467,7 @@ impl Ctx<'_> {
             read: sum.read,
             kinds,
             subs: subs.iter().map(|s| Sub { ino: s.ino, own: s.own, name: s.name.as_bytes().to_vec() }).collect(),
-            big,
-            links,
+            live,
         };
         if n.add(&f).is_err() {
             *new = None;
@@ -425,7 +483,7 @@ impl Ctx<'_> {
     }
 
     /// Subfolders and totals of a folder that did not change since the last scan.
-    /// Replays any cached large files and hardlinks for exact full-scan parity.
+    /// Its live files are read again.
     #[allow(clippy::too_many_arguments)]
     fn recall<'o>(
         &'o self,
@@ -434,9 +492,7 @@ impl Ctx<'_> {
         ino: u64,
         meta: Option<&Stat>,
         holds_mounts: bool,
-        claimed: bool,
-        depth: u32,
-        in_git: bool,
+        at: Place,
         sum: &mut Sum,
         kinds: &mut [u64; 9],
         nodes: &mut Vec<Node>,
@@ -448,16 +504,12 @@ impl Ctx<'_> {
             return None;
         }
         let clean = |ino| self.dirty.as_ref().is_some_and(|d| d.is_clean(dev, ino));
-        let folder_clean = clean(ino);
         // With its dates at hand they are compared as well: a new folder can get the number of a deleted one.
         let (f, raw) = match meta {
             Some(m) => old.get(m.dev, m.ino, nanos(m.mtime, m.mtime_nsec), nanos(m.ctime, m.ctime_nsec))?,
             None => old.get_unchecked(dev, ino)?,
         };
-        // Without a live watcher covering this disk, non-quiet folders are always read from disk.
-        if !folder_clean && (f.flags & cache::QUIET_FLAG) == 0 {
-            return None;
-        }
+        let dirfd = if f.live.is_empty() { None } else { Some(open_dir(dir)?) };
         *sum = Sum {
             bytes: f.bytes,
             files: f.files,
@@ -468,45 +520,12 @@ impl Ctx<'_> {
             read: f.read,
         };
         *kinds = f.kinds;
-        // Replay cached large files (>= 1 MB, nlink == 1): their totals are already in `sum`/`kinds`.
-        for b in &f.big {
-            let os_name = OsStr::from_bytes(&b.name);
-            let mut one = self.sum_of(b.size, 1, b.at, b.used);
-            if in_git {
-                (one.idle, one.read) = (0, 0);
-            }
-            if b.size >= self.min_node && (depth < self.detail || self.detail == 0) {
-                nodes.push(Node { name: os_name.to_string_lossy().into(), sum: one, dir: false, kids: vec![] });
-            }
-            let path = dir.join(os_name);
-            if !claimed
-                && let Some(rule) = self.matcher.find_known(&path, Some(true)).filter(|r| b.size >= r.min)
-            {
-                worker.hits.push(Hit { rule, path: path.clone(), sum: one });
-            }
-            worker.record_top(b.size, one.used, path);
-        }
-        // Replay cached hardlinks (nlink > 1): excluded from static totals and deduplicated live.
-        for l in &f.links {
-            let eff_size = if self.links.lock().unwrap().insert((l.dev, l.ino)) { l.size } else { 0 };
-            let mut one = self.sum_of(eff_size, 1, l.at, l.used);
-            if in_git {
-                (one.idle, one.read) = (0, 0);
-            }
-            sum.add(&one);
-            kinds[(l.kind as usize).min(8)] += eff_size;
-            let os_name = OsStr::from_bytes(&l.name);
-            if eff_size >= self.min_node && (depth < self.detail || self.detail == 0) {
-                nodes.push(Node { name: os_name.to_string_lossy().into(), sum: one, dir: false, kids: vec![] });
-            }
-            if eff_size >= MB {
-                let path = dir.join(os_name);
-                if !claimed
-                    && let Some(rule) = self.matcher.find_known(&path, Some(true)).filter(|r| eff_size >= r.min)
-                {
-                    worker.hits.push(Hit { rule, path: path.clone(), sum: one });
+        if let Some(fd) = dirfd {
+            for name in f.live {
+                let Ok(c) = CString::new(name) else { continue };
+                if let Some(m) = fstatat_raw(fd.as_raw_fd(), c.as_ptr()).filter(|m| !m.is_dir()) {
+                    self.file(dir, c.as_bytes(), &m, at, sum, kinds, nodes, worker);
                 }
-                worker.record_top(eff_size, one.used, path);
             }
         }
         let mut subs = Vec::with_capacity(f.subs.len());
@@ -518,7 +537,7 @@ impl Ctx<'_> {
             if holds_mounts && self.mounts.contains(&dir.join(os_name)) {
                 continue;
             }
-            if folder_clean && clean(s.ino) {
+            if clean(ino) && clean(s.ino) {
                 // The disk is not asked at all here.
                 subs.push(SubEntry { name: os_name.into(), ino: s.ino, own: s.own, meta: None });
             } else {
@@ -560,6 +579,7 @@ impl Ctx<'_> {
             }
         }
 
+        let at = Place { claimed, home, in_git, depth };
         let recalled = if listed {
             None
         } else {
@@ -569,9 +589,7 @@ impl Ctx<'_> {
                 ino,
                 meta.as_ref(),
                 holds_mounts,
-                claimed,
-                depth,
-                in_git,
+                at,
                 &mut sum,
                 &mut kinds,
                 &mut nodes,
@@ -593,49 +611,39 @@ impl Ctx<'_> {
                 },
             };
             // A folder that changed a moment ago may change again with the same time stamp.
-            let settled = m.touched() < self.now - 2;
-            let mut quiet = settled;
-            let mut ok_read = true;
+            let mut quiet = m.touched() < self.now - 2;
             let mut found_subs = Vec::new();
-            let mut static_sum = Sum::default();
-            let mut static_kinds = [0u64; 9];
-            let mut big_files: Vec<BigFile> = Vec::new();
-            let mut hard_links: Vec<HardLink> = Vec::new();
-            let Ok(cdir) = CString::new(dir.as_os_str().as_bytes()) else {
+            let (mut calm, mut calm_kinds, mut live) = (Sum::default(), [0u64; 9], Vec::new());
+            let Some(fd) = open_dir(dir) else {
                 self.errors.fetch_add(1, Relaxed);
                 return (sum, nodes);
             };
-            let dirfd = unsafe {
-                libc::openat(libc::AT_FDCWD, cdir.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            };
-            if dirfd < 0 {
-                self.errors.fetch_add(1, Relaxed);
-                return (sum, nodes);
-            }
+            let dirfd = fd.as_raw_fd();
+            // Taken out while files are added to the worker, and given back before the subfolders need them.
+            let (mut dent_buf, mut entries) = (std::mem::take(&mut worker.dent_buf), std::mem::take(&mut worker.entries));
 
             loop {
                 let nread = unsafe {
                     libc::syscall(
                         libc::SYS_getdents64,
                         dirfd,
-                        worker.dent_buf.as_mut_ptr(),
-                        worker.dent_buf.len(),
+                        dent_buf.as_mut_ptr(),
+                        dent_buf.len(),
                     )
                 };
                 if nread <= 0 {
                     if nread < 0 {
                         // Half a folder must not be remembered as the whole one.
-                        ok_read = false;
                         quiet = false;
                         self.errors.fetch_add(1, Relaxed);
                     }
                     break;
                 }
                 let nread = nread as usize;
-                worker.entries.clear();
+                entries.clear();
                 let mut pos = 0usize;
                 while pos + 19 <= nread {
-                    let base = unsafe { worker.dent_buf.as_ptr().add(pos) };
+                    let base = unsafe { dent_buf.as_ptr().add(pos) };
                     let d_ino = unsafe { std::ptr::read_unaligned(base as *const u64) };
                     let d_reclen = unsafe { std::ptr::read_unaligned(base.add(16) as *const u16) } as usize;
                     if d_reclen < 19 || pos + d_reclen > nread {
@@ -643,29 +651,28 @@ impl Ctx<'_> {
                     }
                     let name_start = pos + 19;
                     let max_end = pos + d_reclen;
-                    let name_len = worker.dent_buf[name_start..max_end]
+                    let name_len = dent_buf[name_start..max_end]
                         .iter()
                         .position(|&b| b == 0)
                         .unwrap_or(max_end - name_start);
-                    let name = &worker.dent_buf[name_start..name_start + name_len];
+                    let name = &dent_buf[name_start..name_start + name_len];
                     if name != b"." && name != b".." && !name.is_empty() {
-                        worker.entries.push((d_ino, name_start, name_len));
+                        entries.push((d_ino, name_start, name_len));
                     }
                     pos += d_reclen;
                 }
 
                 // Asked in the order the disk stores them, a cold disk answers much faster.
-                worker.entries.sort_unstable_by_key(|e| e.0);
+                entries.sort_unstable_by_key(|e| e.0);
 
-                for idx in 0..worker.entries.len() {
-                    let (_, name_start, name_len) = worker.entries[idx];
-                    let name_bytes = &worker.dent_buf[name_start..name_start + name_len];
+                for &(_, name_start, name_len) in &entries {
+                    let name_bytes = &dent_buf[name_start..name_start + name_len];
                     let os_name = OsStr::from_bytes(name_bytes);
                     if holds_mounts && self.mounts.contains(&dir.join(os_name)) {
                         continue;
                     }
                     // d_name in getdents64 is NUL-terminated right inside dent_buf.
-                    let cname_ptr = unsafe { worker.dent_buf.as_ptr().add(name_start) as *const libc::c_char };
+                    let cname_ptr = unsafe { dent_buf.as_ptr().add(name_start) as *const libc::c_char };
                     let Some(cm) = fstatat_raw(dirfd, cname_ptr) else { continue };
                     if cm.is_dir() {
                         found_subs.push(SubEntry {
@@ -676,74 +683,24 @@ impl Ctx<'_> {
                         });
                         continue;
                     }
-                    let is_file = cm.is_file();
-                    let is_hardlink = cm.nlink > 1 && is_file;
-                    let raw_size = cm.own_bytes();
-                    let size = if is_hardlink && !self.links.lock().unwrap().insert((cm.dev, cm.ino)) {
-                        0
+                    if self.is_live(&cm) {
+                        live.push(name_bytes.to_vec());
+                        self.file(dir, name_bytes, &cm, at, &mut sum, &mut kinds, &mut nodes, worker);
                     } else {
-                        raw_size
-                    };
-                    let at = cm.touched();
-                    quiet &= raw_size < MB && !is_hardlink && at < self.now - QUIET;
-                    // `git status` reads these files, also when this program runs it.
-                    let used = if in_git || name_bytes.starts_with(b".git") { at } else { cm.atime };
-                    let k = kind(name_bytes);
-                    let mut one = self.sum_of(size, 1, at, used);
-                    if in_git {
-                        (one.idle, one.read) = (0, 0);
-                    }
-                    sum.add(&one);
-                    kinds[k] += size;
-                    if is_hardlink {
-                        if self.has_watch {
-                            hard_links.push(HardLink {
-                                dev: cm.dev,
-                                ino: cm.ino,
-                                size: raw_size,
-                                at,
-                                used,
-                                kind: k as u8,
-                                name: name_bytes.to_vec(),
-                            });
-                        }
-                    } else {
-                        static_sum.add(&one);
-                        static_kinds[k] += size;
-                        if raw_size >= MB && is_file && self.has_watch {
-                            big_files.push(BigFile {
-                                size: raw_size,
-                                at,
-                                used,
-                                name: name_bytes.to_vec(),
-                            });
-                        }
-                    }
-                    if home && size < MB {
-                        let path = dir.join(os_name);
-                        if self.matcher.check_known(self.matcher.loose, &path, Some(is_file)) {
-                            worker.hits.push(Hit { rule: self.matcher.loose, path, sum: one });
-                        }
-                    }
-                    if size >= self.min_node && (depth < self.detail || self.detail == 0) {
-                        nodes.push(Node { name: os_name.to_string_lossy().into(), sum: one, dir: false, kids: vec![] });
-                    }
-                    if size >= MB && is_file {
-                        let path = dir.join(os_name);
-                        if !claimed
-                            && let Some(rule) = self.matcher.find_known(&path, Some(true)).filter(|r| size >= r.min)
-                        {
-                            worker.hits.push(Hit { rule, path: path.clone(), sum: one });
-                        }
-                        worker.record_top(size, one.used, path);
+                        self.file(dir, name_bytes, &cm, at, &mut calm, &mut calm_kinds, &mut nodes, worker);
                     }
                 }
             }
             // Close dirfd before recursing so open FDs never grow with tree depth.
-            unsafe { libc::close(dirfd) };
+            drop(fd);
+            (worker.dent_buf, worker.entries) = (dent_buf, entries);
 
-            if ok_read && !holds_mounts && (quiet || (self.has_watch && settled)) {
-                self.remember(&m, quiet, &static_sum, static_kinds, &found_subs, big_files, hard_links);
+            sum.add(&calm);
+            for (k, v) in kinds.iter_mut().zip(calm_kinds) {
+                *k += v;
+            }
+            if quiet && !holds_mounts {
+                self.remember(&m, &calm, calm_kinds, &found_subs, live);
             }
             found_subs
         };
@@ -902,7 +859,6 @@ pub fn run(threads: usize, full: bool, emit: impl Fn(&Out<'_>) + Sync) {
         links: Mutex::default(),
         kinds: Default::default(),
         detail: 0,
-        has_watch: watch_id != 0,
         old,
         dirty,
         new: Mutex::new(cache::New::create(&cache_path, full_time, watch_id).ok()),
@@ -1061,7 +1017,6 @@ pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Out<'_>) + Sync) -> Re
         links: Mutex::default(),
         kinds: Default::default(),
         detail: 2,
-        has_watch: false,
         old,
         dirty: None,
         new: Mutex::default(),
@@ -1145,7 +1100,6 @@ mod tests {
             links: Mutex::default(),
             kinds: Default::default(),
             detail: 0,
-            has_watch: false,
             old: None,
             dirty: None,
             new: Mutex::default(),
@@ -1192,7 +1146,6 @@ mod tests {
                 links: Mutex::default(),
                 kinds: Default::default(),
                 detail: 0,
-                has_watch: false,
                 old,
                 dirty: None,
                 new: Mutex::new(cache::New::create(&cache_path, 1, 0).ok()),
@@ -1275,7 +1228,7 @@ mod tests {
     }
 
     #[test]
-    fn watcher_caches_big_files_and_hardlinks_with_full_scan_parity() {
+    fn a_watched_quick_walk_sees_open_files_grow_and_new_links() {
         let root = std::env::temp_dir().join(format!("diskbroom-wcache-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("bigdir")).unwrap();
@@ -1316,7 +1269,6 @@ mod tests {
                 links: Mutex::default(),
                 kinds: Default::default(),
                 detail: 0,
-                has_watch: true,
                 old,
                 dirty,
                 new: Mutex::new(cache::New::create(&cache_path, 1, session).ok()),
@@ -1332,24 +1284,28 @@ mod tests {
 
         let full = run_once(false);
         assert_eq!(full.1, 4);
-        // Confirm non-quiet folders (bigdir, link_a, link_b, recent) were cached with flags == 0.
+        // All of these come from the cache.
         let cached = cache::Old::load(&cache_path, 0).unwrap();
         for sub in ["bigdir", "link_a", "link_b", "recent"] {
-            let sm = fs::metadata(root.join(sub)).unwrap();
-            let (f, _) = cached.get_unchecked(sm.dev(), sm.ino()).expect(sub);
-            assert_eq!(f.flags & cache::QUIET_FLAG, 0, "{sub} should be non-quiet");
+            let m = fs::metadata(root.join(sub)).unwrap();
+            assert_eq!(cached.get_unchecked(m.dev(), m.ino()).expect(sub).0.live.len(), 1);
         }
-        // Quick scan with watcher active must match full scan 100% (including hardlink dedup and big files).
         let quick = run_once(true);
         assert_eq!(quick, full);
+        // A program that keeps a file open changes nothing on its folder.
+        for f in ["bigdir/huge.log", "recent/fresh.txt"] {
+            std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(root.join(f)).unwrap(), &vec![5u8; 3 << 20]).unwrap();
+        }
+        let grown = run_once(true);
+        assert!(grown.0 >= full.0 + (6 << 20));
+        assert_eq!(grown, run_once(false));
 
-        // Now mark `recent` dirty and add a file: quick scan must see the new file.
         let recent_ino = fs::metadata(root.join("recent")).unwrap().ino();
         fs::write(root.join("recent/added.txt"), vec![4u8; 4096]).unwrap();
         watch::write_state_for_test(&watch_path, session, &[dev], &[(dev, recent_ino)]);
         let after_change = run_once(true);
         assert_eq!(after_change.1, 5);
-        assert!(after_change.0 > full.0);
+        assert!(after_change.0 > grown.0);
 
         fs::remove_dir_all(&root).unwrap();
     }

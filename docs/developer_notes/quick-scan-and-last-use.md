@@ -8,7 +8,7 @@ flowchart TD
   B -- no --> F[Read every folder]
   B -- yes --> Q[Walk the folders]
   Q --> C{Folder in the cache and unchanged?}
-  C -- yes --> D[Take its totals, replay big files/hardlinks, visit subfolders]
+  C -- yes --> D[Take its totals, read its live files, visit subfolders]
   C -- no --> E[Read its files]
   D --> W[Write the new cache]
   E --> W
@@ -18,16 +18,22 @@ flowchart TD
 | Point | Value |
 |---|---|
 | File | `/var/cache/diskbroom/folders`, or `~/.cache/diskbroom/folders` without root |
-| Kept per folder | Direct files only: count, bytes, ages, kinds, last use, subfolder list, plus any `>= 1 MB` files and hardlinks when the watcher is active |
-| Which folders | Without a watcher: "quiet" ones (every file below 1 MB, one hard link, untouched for 2 days). With a watcher: every settled folder, replaying big files and deduplicating hardlinks live |
+| Kept per folder | Direct files only: count, bytes, ages, kinds, last use, subfolder list. Live files are left out of the totals and kept by name |
+| Which folders | Every folder that did not change in the last 2 seconds |
+| Live files | 1 MB or more, more than one hard link, or written to in the last 2 days. Every scan asks the disk for their size |
 | Damaged or old file | Ignored, the scan reads everything |
 | Command probes | `docker`, `apt`, `journal`, `snap` results are cached in `probes.json` for 5 minutes on quick scans and cleared after every cleanup |
 
-Without a watcher, large files are never remembered, so growing logs and databases are always measured; a small old file that grows in place is missed until the next full scan, at most a day later. **Full scan** asks for one at once and also refreshes all command probes.
+A program can keep a log or database open and write to it for days. Its folder does not change, and the watcher hears nothing until the file is closed, or nothing at all when it lies in a container layer. That is why live files are always measured.
+
+Two things wait for the next full scan, at most a day later. **Full scan** asks for one at once and also refreshes all command probes.
+
+- A small file, not written to for 2 days, that grows in place. The watcher catches it once the file is closed.
+- A small old file that gets a second hard link counts twice.
 
 ## The watcher
 
-`sudo diskbroom agent watch` is optional. It asks the kernel (fanotify) which folders change, so a quick scan reads only those and skips checking dates on the rest—including folders that hold large files, hardlinks, or recent files. A hub that runs as root with this machine in its list starts it by itself.
+`sudo diskbroom agent watch` is optional. It asks the kernel (fanotify) which folders change, so a quick scan reads only those and does not even check the dates of the others. A hub that runs as root with this machine in its list starts it by itself.
 
 ```mermaid
 flowchart LR
@@ -40,11 +46,11 @@ flowchart LR
 
 | Case | What the quick scan does |
 |---|---|
-| Watcher runs, folder not in the list | Takes it from the cache (quiet or non-quiet) |
-| Folder in the list | Reads it again, so any file that grew or changed in place is seen at once |
-| No watcher, or the lock is free | Compares dates for quiet folders; reads non-quiet folders from disk |
+| Watcher runs, folder not in the list | Takes it from the cache |
+| Folder in the list | Reads all of it again |
+| No watcher, or the lock is free | Compares dates |
 | Watcher started again, events lost or over 250,000 changed folders | New session. The older cache counts by its dates only |
-| Disk the watcher does not cover | Compares dates for quiet folders |
+| Disk the watcher does not cover | Compares dates |
 
 - It needs root and Linux 5.9 or newer. Only one can run per machine.
 - Before reading `watch.state`, a quick scan asks the watcher to flush pending kernel events synchronously over `watch.sock` (~1 ms), falling back to a 0.6 s wait only if an older watcher without `watch.sock` is running.

@@ -1,6 +1,5 @@
 //! Remembers folders that did not change, so the next scan can skip their files.
-//! Zero-copy mmap sorted binary format (dbcache5): instant startup, low RAM, raw passthrough for unchanged folders,
-//! and optional big-file / hardlink records so watcher-backed scans can cache every folder with full-scan accuracy.
+//! Zero-copy mmap sorted binary format (dbcache5): instant startup, low RAM, raw passthrough for unchanged folders.
 
 use std::io::{BufWriter, Write};
 use std::os::fd::AsRawFd;
@@ -12,9 +11,6 @@ const HEADER_LEN: usize = 24; // MAGIC (8) + full (8) + watch_id (8)
 const FOOTER_LEN: usize = 20; // index_offset (8) + count (4) + END (8)
 const INDEX_ENTRY_LEN: usize = 16; // key (8) + offset (4) + len (4)
 
-/// Bit 0 of `Folder::flags`: folder held only small (< 1 MB), unlinked, 2+ day old files.
-pub const QUIET_FLAG: u8 = 1;
-
 /// A direct subfolder entry stored in the cache.
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Sub {
@@ -23,36 +19,15 @@ pub struct Sub {
     pub name: Vec<u8>,
 }
 
-/// A direct regular file >= 1 MB (with nlink == 1), replayed on cache hit for top-files, tree nodes, and rules.
-#[derive(Clone, Default, Debug, PartialEq)]
-pub struct BigFile {
-    pub size: u64,
-    pub at: i64,
-    pub used: i64,
-    pub name: Vec<u8>,
-}
-
-/// A direct hardlinked regular file (nlink > 1), excluded from static folder totals and deduplicated live on every scan.
-#[derive(Clone, Default, Debug, PartialEq)]
-pub struct HardLink {
-    pub dev: u64,
-    pub ino: u64,
-    pub size: u64,
-    pub at: i64,
-    pub used: i64,
-    pub kind: u8,
-    pub name: Vec<u8>,
-}
-
 /// What the scan needs to know about the direct files of a folder, and its subfolders.
+/// The totals leave out the files in `live`.
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Folder {
     pub dev: u64,
     pub ino: u64,
-    /// Modify and change time in nanoseconds. Both must match for the entry to count without a watcher.
+    /// Modify and change time in nanoseconds. Both must match for the entry to count.
     pub mtime: u64,
     pub ctime: u64,
-    pub flags: u8,
     pub files: u64,
     pub bytes: u64,
     pub older: [u64; 4],
@@ -64,8 +39,8 @@ pub struct Folder {
     pub read: u64,
     pub kinds: [u64; 9],
     pub subs: Vec<Sub>,
-    pub big: Vec<BigFile>,
-    pub links: Vec<HardLink>,
+    /// Names of the files that every scan asks the disk about.
+    pub live: Vec<Vec<u8>>,
 }
 
 #[inline]
@@ -101,7 +76,6 @@ impl Folder {
             self.ino,
             self.mtime,
             self.ctime,
-            u64::from(self.flags),
             self.files,
             self.bytes / 512,
             self.newest,
@@ -134,24 +108,10 @@ impl Folder {
             put(o, s.name.len() as u64);
             o.extend_from_slice(&s.name);
         }
-        put(o, self.big.len() as u64);
-        for bf in &self.big {
-            put(o, bf.size / 512);
-            put(o, bf.at.max(0) as u64);
-            put(o, bf.used.max(0) as u64);
-            put(o, bf.name.len() as u64);
-            o.extend_from_slice(&bf.name);
-        }
-        put(o, self.links.len() as u64);
-        for lk in &self.links {
-            put(o, lk.dev);
-            put(o, lk.ino);
-            put(o, lk.size / 512);
-            put(o, lk.at.max(0) as u64);
-            put(o, lk.used.max(0) as u64);
-            put(o, u64::from(lk.kind));
-            put(o, lk.name.len() as u64);
-            o.extend_from_slice(&lk.name);
+        put(o, self.live.len() as u64);
+        for name in &self.live {
+            put(o, name.len() as u64);
+            o.extend_from_slice(name);
         }
     }
 
@@ -161,7 +121,6 @@ impl Folder {
             ino: take(&mut b)?,
             mtime: take(&mut b)?,
             ctime: take(&mut b)?,
-            flags: take(&mut b)? as u8,
             files: take(&mut b)?,
             ..Default::default()
         };
@@ -192,36 +151,11 @@ impl Folder {
             b = rest;
             f.subs.push(Sub { ino, own, name: name.to_vec() });
         }
-        let big_count = take(&mut b)? as usize;
-        if big_count > 1_000_000 {
-            return None;
-        }
-        f.big.reserve(big_count);
-        for _ in 0..big_count {
-            let size = take(&mut b)?.checked_mul(512)?;
-            let at = take(&mut b)? as i64;
-            let used = take(&mut b)? as i64;
-            let nlen = take(&mut b)? as usize;
-            let (name, rest) = b.split_at_checked(nlen)?;
+        for _ in 0..take(&mut b)? {
+            let len = take(&mut b)? as usize;
+            let (name, rest) = b.split_at_checked(len)?;
             b = rest;
-            f.big.push(BigFile { size, at, used, name: name.to_vec() });
-        }
-        let link_count = take(&mut b)? as usize;
-        if link_count > 1_000_000 {
-            return None;
-        }
-        f.links.reserve(link_count);
-        for _ in 0..link_count {
-            let dev = take(&mut b)?;
-            let ino = take(&mut b)?;
-            let size = take(&mut b)?.checked_mul(512)?;
-            let at = take(&mut b)? as i64;
-            let used = take(&mut b)? as i64;
-            let kind = take(&mut b)? as u8;
-            let nlen = take(&mut b)? as usize;
-            let (name, rest) = b.split_at_checked(nlen)?;
-            b = rest;
-            f.links.push(HardLink { dev, ino, size, at, used, kind, name: name.to_vec() });
+            f.live.push(name.to_vec());
         }
         if !b.is_empty() {
             return None;
@@ -481,7 +415,6 @@ mod tests {
             ino: 9,
             mtime: u64::MAX,
             ctime: 7,
-            flags: QUIET_FLAG,
             files: 3,
             bytes: 5120,
             older: [5120, 4096, 512, 0],
@@ -494,10 +427,9 @@ mod tests {
                 Sub { ino: 101, own: 4096, name: b"src".to_vec() },
                 Sub { ino: 102, own: 4096, name: b"a b".to_vec() },
             ],
-            big: vec![BigFile { size: 2 << 20, at: 1_800_000_000, used: 1_800_000_005, name: b"model.gguf".to_vec() }],
-            links: vec![HardLink { dev: 66305, ino: 55, size: 4096, at: 1_800_000_000, used: 1_800_000_001, kind: 5, name: b"link.rs".to_vec() }],
+            live: vec![b"model.gguf".to_vec(), b"link.rs".to_vec()],
         };
-        let b = Folder { ino: 2, flags: 0, big: vec![], links: vec![], ..a.clone() };
+        let b = Folder { ino: 2, live: vec![], ..a.clone() };
         let mut n = New::create(&p, 100, 42).unwrap();
         n.add(&a).unwrap();
         n.add(&b).unwrap();
