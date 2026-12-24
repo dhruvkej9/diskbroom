@@ -268,8 +268,11 @@ def killed(hub, sid):
     for d in big:
         for j in range(20):
             put(f"{d}/{j}", b"")
+    # What is newer than the scan is refused.
+    hub.scan(sid)
     hub.api(f"servers/{sid}/clean", {"items": [{"rule": "custom", "path": d} for d in big]})
-    while os.path.exists(real(big[20])):
+    end = time.time() + 20
+    while os.path.exists(real(big[20])) and time.time() < end:
         time.sleep(0.001)
     hub.stop(signal.SIGKILL)
     time.sleep(0.3)

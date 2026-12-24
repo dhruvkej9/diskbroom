@@ -112,9 +112,9 @@ cargo test --release --no-run
 sudo DISKBROOM_FUZZ_DIR=/mnt/test DISKBROOM_FUZZ_ROUNDS=300 DISKBROOM_FUZZ_SEED=1 target/release/.../diskbroom-... --ignored random_changes
 ```
 
-@@FUZZ@@
+The `fuzz` workflow runs it with 1,600 seeds of 150 rounds: 400 each on tmpfs, ext4 and Btrfs (x86-64) and on ext4 (ARM64). In 1.0.0 no quick walk differed from the walk of everything.
 
-It found five faults while this was built: a stale record after a change through another name, a name that came and went between two scans, writes through a deleted name, moves of a file with several names, and a watcher that answered a scan before it read the newest events. The last one was in earlier versions too.
+It found seven faults while this was built: a stale record after a change through another name, a name that came and went between two scans, writes through a deleted name, moves of a file with several names, a watcher that answered a scan before it read the newest events, a file that stayed unheard after a scan because the watcher stopped listening to it a moment before, and a session that ended for no reason when ext4 gave the number of a deleted file to a new one.
 
 `tests/watcher.sh` covers what random changes cannot: unmounting, swapped disks, lost events, a watcher that is killed, damaged caches and a program that writes during the scan. It uses two small disk images in a view of the system of its own. Both tests run on every change to the code, on x86-64 and ARM64, and count as failed when they did not run.
 
