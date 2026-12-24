@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0
+
+- Incremental scans, off by default: with the watcher running, a quick scan also takes unchanged small files from the cache. On a server with 2.2 million files this halves its processor time. `sudo touch /var/cache/diskbroom/incremental` turns it on. How it works and how it was tested: `docs/developer_notes/incremental-scan.md`.
+- The watcher answers a scan only after it has read all changes from before the question. A change in the last instant could be missed.
+- The saved folder data has checks. Damaged records are read again from the disk.
+- The watcher needs Linux 5.17. On older kernels quick scans compare folder dates, as they do without it.
+
 ## 0.5.1
 
 - Cleanup rules are found by the names in a path. Before, every folder was tried against all rules that end in a wildcard, which took half the processor time of a quick scan.

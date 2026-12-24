@@ -1,13 +1,13 @@
 //! Remembers folders that did not change, so the next scan can skip their files.
-//! Zero-copy mmap sorted binary format (dbcache5): instant startup, low RAM, raw passthrough for unchanged folders.
+//! Zero-copy mmap sorted binary format (dbcache6): instant startup, low RAM, raw passthrough for unchanged folders.
 
 use std::io::{BufWriter, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"dbcache5";
+const MAGIC: &[u8; 8] = b"dbcache6";
 const END: &[u8; 8] = b"complete";
-const HEADER_LEN: usize = 24; // MAGIC (8) + full (8) + watch_id (8)
+const HEADER_LEN: usize = 36; // MAGIC (8) + full (8) + watch_id (8) + stamp (8) + check (4)
 const FOOTER_LEN: usize = 20; // index_offset (8) + count (4) + END (8)
 const INDEX_ENTRY_LEN: usize = 16; // key (8) + offset (4) + len (4)
 
@@ -17,6 +17,19 @@ pub struct Sub {
     pub ino: u64,
     pub own: u64,
     pub name: Vec<u8>,
+}
+
+/// A file that every scan may have to ask the disk about, with what the disk said last time.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Live {
+    pub name: Vec<u8>,
+    pub ino: u64,
+    pub mode: u32,
+    pub nlink: u64,
+    pub blocks: u64,
+    pub mtime: i64,
+    pub ctime: i64,
+    pub atime: i64,
 }
 
 /// What the scan needs to know about the direct files of a folder, and its subfolders.
@@ -39,8 +52,8 @@ pub struct Folder {
     pub read: u64,
     pub kinds: [u64; 9],
     pub subs: Vec<Sub>,
-    /// Names of the files that every scan asks the disk about.
-    pub live: Vec<Vec<u8>>,
+    /// Files left out of the totals, because they may change without their folder changing.
+    pub live: Vec<Live>,
 }
 
 #[inline]
@@ -68,9 +81,25 @@ fn take(b: &mut &[u8]) -> Option<u64> {
     None
 }
 
+/// Finds damage on the disk. It does not protect against somebody who changes the file on purpose.
+#[inline]
+fn check(b: &[u8]) -> [u8; 4] {
+    let (words, rest) = b.as_chunks::<8>();
+    let mut last = [0u8; 8];
+    last[..rest.len()].copy_from_slice(rest);
+    let mut h = b.len() as u64;
+    for w in words.iter().chain([&last]) {
+        h = (h ^ u64::from_le_bytes(*w)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 32;
+    }
+    (h as u32).to_le_bytes()
+}
+
 impl Folder {
+    /// The first 4 bytes are the check of the others.
     pub fn encode_into(&self, o: &mut Vec<u8>) {
         o.clear();
+        o.extend_from_slice(&[0; 4]);
         for v in [
             self.dev,
             self.ino,
@@ -109,13 +138,22 @@ impl Folder {
             o.extend_from_slice(&s.name);
         }
         put(o, self.live.len() as u64);
-        for name in &self.live {
-            put(o, name.len() as u64);
-            o.extend_from_slice(name);
+        for l in &self.live {
+            put(o, l.name.len() as u64);
+            o.extend_from_slice(&l.name);
+            for v in [l.ino, u64::from(l.mode), l.nlink, l.blocks, l.mtime.max(0) as u64, l.ctime.max(0) as u64, l.atime.max(0) as u64] {
+                put(o, v);
+            }
         }
+        let sum = check(&o[4..]);
+        o[..4].copy_from_slice(&sum);
     }
 
-    fn decode(mut b: &[u8]) -> Option<Folder> {
+    fn decode(raw: &[u8]) -> Option<Folder> {
+        let (sum, mut b) = raw.split_first_chunk::<4>()?;
+        if check(b) != *sum {
+            return None;
+        }
         let mut f = Folder {
             dev: take(&mut b)?,
             ino: take(&mut b)?,
@@ -155,7 +193,10 @@ impl Folder {
             let len = take(&mut b)? as usize;
             let (name, rest) = b.split_at_checked(len)?;
             b = rest;
-            f.live.push(name.to_vec());
+            let (ino, mode, nlink, blocks) = (take(&mut b)?, u32::try_from(take(&mut b)?).ok()?, take(&mut b)?, take(&mut b)?);
+            let mut time = || take(&mut b).and_then(|v| i64::try_from(v).ok());
+            let (mtime, ctime, atime) = (time()?, time()?, time()?);
+            f.live.push(Live { name: name.to_vec(), ino, mode, nlink, blocks, mtime, ctime, atime });
         }
         if !b.is_empty() {
             return None;
@@ -179,6 +220,8 @@ pub struct Old {
     pub full: u64,
     /// Live fanotify watcher session ID active when this cache was written (0 if none).
     pub watch_id: u64,
+    /// The watcher's save that the scan writing this cache had read. Later changes are new to it.
+    pub stamp: u64,
 }
 
 // SAFETY: The mmap is PROT_READ | MAP_PRIVATE and immutable until Drop.
@@ -232,14 +275,15 @@ impl Old {
         if ptr == libc::MAP_FAILED {
             return None;
         }
-        let mut old = Old { ptr: ptr as *const u8, len, index_offset: 0, count: 0, full: 0, watch_id: 0 };
-        let (full, watch_id, index_offset, count) = {
+        let mut old = Old { ptr: ptr as *const u8, len, index_offset: 0, count: 0, full: 0, watch_id: 0, stamp: 0 };
+        let (full, watch_id, stamp, index_offset, count) = {
             let data = old.bytes();
-            if &data[0..8] != MAGIC || &data[len - 8..len] != END {
+            if &data[0..8] != MAGIC || &data[len - 8..len] != END || data[32..36] != check(&data[..32]) {
                 return None;
             }
             let full = u64::from_le_bytes(data[8..16].try_into().ok()?);
             let watch_id = u64::from_le_bytes(data[16..24].try_into().ok()?);
+            let stamp = u64::from_le_bytes(data[24..32].try_into().ok()?);
             if full < since {
                 return None;
             }
@@ -249,8 +293,9 @@ impl Old {
             if index_offset < HEADER_LEN || index_offset.checked_add(index_bytes)?.checked_add(FOOTER_LEN)? != len {
                 return None;
             }
-            (full, watch_id, index_offset, count)
+            (full, watch_id, stamp, index_offset, count)
         };
+        old.stamp = stamp;
         old.full = full;
         old.watch_id = watch_id;
         old.index_offset = index_offset;
@@ -318,16 +363,16 @@ pub struct New {
 }
 
 impl New {
-    pub fn create(path: &Path, full: u64, watch_id: u64) -> std::io::Result<New> {
+    pub fn create(path: &Path, full: u64, watch_id: u64, stamp: u64) -> std::io::Result<New> {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path.parent().unwrap_or(path))?;
         let part = path.with_extension("part");
         let _ = std::fs::remove_file(&part);
         let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&part)?;
         let mut out = BufWriter::with_capacity(64 << 10, file);
-        out.write_all(MAGIC)?;
-        out.write_all(&full.to_le_bytes())?;
-        out.write_all(&watch_id.to_le_bytes())?;
+        let head = [*MAGIC, full.to_le_bytes(), watch_id.to_le_bytes(), stamp.to_le_bytes()].concat();
+        out.write_all(&head)?;
+        out.write_all(&check(&head))?;
         Ok(New {
             out,
             offset: HEADER_LEN as u64,
@@ -427,15 +472,18 @@ mod tests {
                 Sub { ino: 101, own: 4096, name: b"src".to_vec() },
                 Sub { ino: 102, own: 4096, name: b"a b".to_vec() },
             ],
-            live: vec![b"model.gguf".to_vec(), b"link.rs".to_vec()],
+            live: vec![
+                Live { name: b"model.gguf".to_vec(), ino: 77, mode: 0o100644, nlink: 1, blocks: 4096, mtime: 1_800_000_000, ctime: 1_800_000_001, atime: 1_800_000_002 },
+                Live { name: b"link.rs".to_vec(), ino: 78, mode: 0o120777, nlink: 3, blocks: 8, mtime: 0, ctime: 5, atime: 9 },
+            ],
         };
         let b = Folder { ino: 2, live: vec![], ..a.clone() };
-        let mut n = New::create(&p, 100, 42).unwrap();
+        let mut n = New::create(&p, 100, 42, 6).unwrap();
         n.add(&a).unwrap();
         n.add(&b).unwrap();
         n.finish().unwrap();
         let old = Old::load(&p, 100).unwrap();
-        assert_eq!(old.watch_id, 42);
+        assert_eq!((old.watch_id, old.stamp), (42, 6));
         let (got_a, raw_a) = old.get(66305, 9, u64::MAX, 7).unwrap();
         assert_eq!(got_a, a);
         assert_eq!(old.get(66305, 2, u64::MAX, 7).unwrap().0, b);
@@ -445,7 +493,7 @@ mod tests {
         assert!(Old::load(&p, 101).is_none());
 
         let p2 = p.with_extension("p2");
-        let mut n2 = New::create(&p2, 100, 42).unwrap();
+        let mut n2 = New::create(&p2, 100, 42, 6).unwrap();
         n2.add_raw(a.dev, a.ino, raw_a).unwrap();
         n2.finish().unwrap();
         let old2 = Old::load(&p2, 100).unwrap();
@@ -458,6 +506,17 @@ mod tests {
         assert!(Old::load(&p, 0).is_none());
         std::fs::write(&p, [&raw[..20], END].concat()).unwrap();
         assert!(Old::load(&p, 0).is_none());
+        // Whatever byte is damaged, a folder is either as it was or read again.
+        for i in 0..raw.len() {
+            let mut bad = raw.clone();
+            bad[i] ^= 1 << (i % 8);
+            std::fs::write(&p, &bad).unwrap();
+            let Some(old) = Old::load(&p, 0) else { continue };
+            assert_eq!((old.full, old.watch_id, old.stamp), (100, 42, 6));
+            for want in [&a, &b] {
+                assert!(old.get_unchecked(want.dev, want.ino).is_none_or(|(f, _)| f == *want), "byte {i}");
+            }
+        }
         std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
     }
 }

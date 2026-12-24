@@ -1,7 +1,7 @@
 //! Walks a disk once and collects everything the UI shows. Low memory: files are never kept, only totals.
 //! Uses raw Linux openat/getdents64/fstatat syscalls, mmap folder cache, and optional fanotify dirty tracking.
 
-use crate::cache::{self, Folder, Sub};
+use crate::cache::{self, Folder, Live, Sub};
 use crate::pool;
 use crate::rules::{How, Matcher, RULES, Rule};
 use crate::system::{self, Disk};
@@ -10,7 +10,7 @@ use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -53,6 +53,10 @@ struct Stat {
 }
 
 impl Stat {
+    fn from_live(dev: u64, l: &Live) -> Self {
+        Self { dev, ino: l.ino, mtime: l.mtime, mtime_nsec: 0, ctime: l.ctime, ctime_nsec: 0, atime: l.atime, blocks: l.blocks, nlink: l.nlink, mode: l.mode }
+    }
+
     // The link count is 32 bits wide on arm64 and 64 on x86_64.
     #[allow(clippy::unnecessary_cast)]
     #[inline]
@@ -433,6 +437,18 @@ struct Ctx<'a> {
     old: Option<cache::Old>,
     dirty: Option<watch::DirtySet>,
     new: Mutex<Option<cache::New>>,
+    /// Incremental mode: unchanged files are taken from the cache too, where the watcher vouches for them.
+    trust: bool,
+    /// Keep the dates and sizes of live files for the next incremental scan. Without it they get only their names.
+    details: bool,
+    /// Folders that hold a file some program has open for writing. It can grow without a word to the watcher.
+    writing: HashSet<PathBuf>,
+    /// The same files by disk and number, for programs that see other paths, such as those in containers.
+    writing_files: HashSet<(u64, u64)>,
+    /// Upper folders of container file systems. Writes there do not reach the watcher.
+    uppers: Vec<PathBuf>,
+    /// Files that changed: how many names they have, and how many of them this scan met.
+    met: Mutex<HashMap<(u64, u64), (u64, u64)>>,
 }
 
 #[inline]
@@ -508,6 +524,9 @@ impl Ctx<'_> {
         if m.nlink > 1 && is_file && !self.links.lock().unwrap().insert((m.dev, m.ino)) {
             size = 0;
         }
+        if self.trust && is_file && self.dirty.as_ref().is_some_and(|d| d.file_changed(m.dev, m.ino)) {
+            self.met.lock().unwrap().entry((m.dev, m.ino)).or_insert((m.nlink, 0)).1 += 1;
+        }
         let touched = m.touched();
         // `git status` reads these files, also when this program runs it.
         let used = if at.in_git || name.starts_with(b".git") { touched } else { m.atime };
@@ -549,8 +568,29 @@ impl Ctx<'_> {
         m.own_bytes() >= MB || (m.nlink > 1 && m.is_file()) || m.mtime >= self.now - QUIET
     }
 
+    /// A changed file has names in folders that were taken from the cache. They count it as it was.
+    fn missed_changes(&self, watch_path: &Path) -> bool {
+        let met = self.met.lock().unwrap();
+        if met.values().any(|&(names, met)| met < names) {
+            return true;
+        }
+        let (true, Some(old), Some(dirty)) = (self.trust, &self.old, &self.dirty) else { return false };
+        let unmet: Vec<_> = dirty.alone(dirty.stamp).filter(|id| !met.contains_key(id)).collect();
+        // Most of them are temporary files that were deleted during the scan. The watcher knows which still exist. One
+        // that changed again since then is left to the next scan.
+        !unmet.is_empty()
+            && !(watch::flush_now(watch_path)
+                && watch::DirtySet::load(watch_path, old.watch_id, old.stamp).is_some_and(|d| !d.alone(dirty.stamp).any(|id| unmet.contains(&id))))
+    }
+
+    /// Compares bytes, because comparing paths part by part is slow and this runs for every folder.
+    fn in_upper(&self, dir: &Path) -> bool {
+        let dir = dir.as_os_str().as_bytes();
+        self.uppers.iter().any(|u| dir.strip_prefix(u.as_os_str().as_bytes()).is_some_and(|r| r.is_empty() || r[0] == b'/'))
+    }
+
     /// Lets the next scan skip this folder, except for its `live` files.
-    fn remember(&self, m: &Stat, sum: &Sum, kinds: [u64; 9], subs: &[SubEntry], live: Vec<Vec<u8>>) {
+    fn remember(&self, m: &Stat, sum: &Sum, kinds: [u64; 9], subs: &[SubEntry], live: Vec<Live>) {
         let mut new = self.new.lock().unwrap();
         let Some(n) = new.as_mut() else { return };
         let f = Folder {
@@ -609,7 +649,17 @@ impl Ctx<'_> {
             Some(m) => old.get(m.dev, m.ino, nanos(m.mtime, m.mtime_nsec), nanos(m.ctime, m.ctime_nsec))?,
             None => old.get_unchecked(dev, ino)?,
         };
-        let dirfd = if f.live.is_empty() { None } else { Some(open_dir(dir)?) };
+        // In incremental mode a live file is asked about only when it is large, or lies where writes do not reach the
+        // watcher.
+        let trusted = self.trust && self.dirty.as_ref().is_some_and(|d| d.watches(dev)) && !self.in_upper(dir);
+        // A file changed through another name, or by a program that still has it open. The record of this folder must
+        // be made anew, or the next scan would trust the old values.
+        let stale = |l: &Live| self.writing_files.contains(&(dev, l.ino)) || self.dirty.as_ref().is_some_and(|d| d.file_changed(dev, l.ino));
+        if trusted && f.live.iter().any(stale) {
+            return None;
+        }
+        let ask = |l: &Live| !trusted || l.ino == 0 || l.blocks * 512 >= MB;
+        let dirfd = if f.live.iter().any(ask) { Some(open_dir(dir)?) } else { None };
         *sum = Sum {
             bytes: f.bytes,
             files: f.files,
@@ -620,12 +670,14 @@ impl Ctx<'_> {
             read: f.read,
         };
         *kinds = f.kinds;
-        if let Some(fd) = dirfd {
-            for name in f.live {
-                let Ok(c) = CString::new(name) else { continue };
-                if let Some(m) = fstatat_raw(fd.as_raw_fd(), c.as_ptr()).filter(|m| !m.is_dir()) {
-                    self.file(dir, c.as_bytes(), &m, at, sum, kinds, nodes, worker);
-                }
+        for l in &f.live {
+            if !ask(l) {
+                self.file(dir, &l.name, &Stat::from_live(dev, l), at, sum, kinds, nodes, worker);
+                continue;
+            }
+            let (Some(fd), Ok(c)) = (&dirfd, CString::new(l.name.as_slice())) else { continue };
+            if let Some(m) = fstatat_raw(fd.as_raw_fd(), c.as_ptr()).filter(|m| !m.is_dir()) {
+                self.file(dir, &l.name, &m, at, sum, kinds, nodes, worker);
             }
         }
         let mut subs = Vec::with_capacity(f.subs.len());
@@ -684,7 +736,8 @@ impl Ctx<'_> {
         }
 
         let at = Place { claimed, home, in_git, depth };
-        let recalled = if listed {
+        // A file open for writing can grow while its folder and the watcher stay quiet.
+        let recalled = if listed || self.trust && self.writing.contains(dir) {
             None
         } else {
             self.recall(
@@ -791,7 +844,12 @@ impl Ctx<'_> {
                     }
                     if self.is_live(&cm) {
                         if caches {
-                            live.push(name_bytes.to_vec());
+                            let name = name_bytes.to_vec();
+                            live.push(if self.details {
+                                Live { name, ino: cm.ino, mode: cm.mode, nlink: cm.nlink, blocks: cm.blocks, mtime: cm.mtime, ctime: cm.ctime, atime: cm.atime }
+                            } else {
+                                Live { name, ..Live::default() }
+                            });
                         }
                         self.file(dir, name_bytes, &cm, at, &mut sum, &mut kinds, &mut nodes, worker);
                     } else {
@@ -948,8 +1006,23 @@ fn item(h: &Hit, open: &system::OpenFiles, siblings: &[&Hit]) -> Value {
     v
 }
 
+/// Incremental mode takes unchanged live files from the cache as well. It is off unless `DISKBROOM_INCREMENTAL=1` is
+/// set, or a file named `incremental` lies next to the cache, which also works for scans started over SSH or sudo.
+pub fn incremental() -> bool {
+    match std::env::var_os("DISKBROOM_INCREMENTAL") {
+        Some(v) => v == "1",
+        None => cache::dir().join("incremental").exists(),
+    }
+}
+
 /// Reads only what changed when a full scan from the last day is there, unless `full` is asked for.
 pub fn run(threads: usize, full: bool, emit: impl Fn(&Out<'_>) + Sync) {
+    run_with(threads, full, full, incremental(), &emit);
+}
+
+/// `fresh` asks every command probe again. `walk_all` ignores the cache.
+fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(impl Fn(&Out<'_>) + Sync)) {
+    let full = walk_all;
     let start = Instant::now();
     let matcher = Matcher::load();
     let mounts = system::mounts();
@@ -960,10 +1033,20 @@ pub fn run(threads: usize, full: bool, emit: impl Fn(&Out<'_>) + Sync) {
     let watch_path = watch::state_path();
     let old = if full { None } else { cache::Old::load(&cache_path, (now - DAY) as u64) };
     let watch_id = watch::DirtySet::active_session(&watch_path);
-    if watch_id != 0 && old.is_some() {
-        watch::flush_now(&watch_path);
-    }
-    let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id));
+    // Changes still on their way to the list would be missed.
+    let flushed = watch_id != 0 && watch::flush_now(&watch_path);
+    // Without incremental mode every change of the session counts, as it always did.
+    let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id, if trust { o.stamp } else { 0 }));
+    let details = trust;
+    let trust = trust && flushed && dirty.as_ref().is_some_and(watch::DirtySet::every_write);
+    // A walk of everything has seen all changes saved so far, so the next scan needs only later ones.
+    let stamp = match &dirty {
+        Some(d) => d.stamp,
+        None if flushed => watch::DirtySet::load(&watch_path, watch_id, 0).map_or(0, |d| d.stamp),
+        None => 0,
+    };
+    // Programs that write files are needed before the walk in incremental mode.
+    let early = trust.then(system::OpenFiles::load);
     let full_time = old.as_ref().map_or(now as u64, |o| o.full);
     let mut ctx = Ctx {
         now,
@@ -979,7 +1062,13 @@ pub fn run(threads: usize, full: bool, emit: impl Fn(&Out<'_>) + Sync) {
         detail: 0,
         old,
         dirty,
-        new: Mutex::new(cache::New::create(&cache_path, full_time, watch_id).ok()),
+        new: Mutex::new(cache::New::create(&cache_path, full_time, watch_id, stamp).ok()),
+        trust,
+        details,
+        writing: early.as_ref().map(|o| o.writing_dirs.clone()).unwrap_or_default(),
+        uppers: if trust { system::overlay_uppers() } else { vec![] },
+        writing_files: early.as_ref().map(|o| o.writing.clone()).unwrap_or_default(),
+        met: Mutex::default(),
     };
     let quick = ctx.old.is_some();
     let mut trees = Vec::new();
@@ -1024,6 +1113,11 @@ pub fn run(threads: usize, full: bool, emit: impl Fn(&Out<'_>) + Sync) {
         node.sort_kids();
         trees.push(node);
     }
+    // Everything is read again then.
+    if ctx.missed_changes(&watch_path) {
+        drop(ctx);
+        return run_with(threads, true, fresh, details, emit);
+    }
     if let Some(n) = ctx.new.lock().unwrap().take() {
         let _ = n.finish();
     }
@@ -1037,8 +1131,8 @@ pub fn run(threads: usize, full: bool, emit: impl Fn(&Out<'_>) + Sync) {
 
     // Run /proc open-file scan and all external command probes concurrently.
     let (open, mut probes) = std::thread::scope(|s| {
-        let h_probes = s.spawn(move || system::probe_all_cached(full));
-        let open = system::OpenFiles::load();
+        let h_probes = s.spawn(move || system::probe_all_cached(fresh));
+        let open = early.unwrap_or_else(system::OpenFiles::load);
         let probes = h_probes.join().unwrap_or_default();
         (open, probes)
     });
@@ -1138,6 +1232,12 @@ pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Out<'_>) + Sync) -> Re
         old,
         dirty: None,
         new: Mutex::default(),
+        trust: false,
+        details: false,
+        writing: HashSet::new(),
+        writing_files: HashSet::new(),
+        uppers: vec![],
+        met: Mutex::default(),
     };
     let in_git = path.components().any(|c| c.as_os_str() == ".git");
     // A deep tree needs more stack than the main thread has.
@@ -1211,6 +1311,12 @@ mod tests {
             old: None,
             dirty: None,
             new: Mutex::default(),
+            trust: false,
+            details: false,
+            writing: HashSet::new(),
+            writing_files: HashSet::new(),
+            uppers: vec![],
+            met: Mutex::default(),
         };
         fs::create_dir(app.join("mounted")).unwrap();
         fs::write(app.join("mounted/huge"), vec![1u8; 5 << 20]).unwrap();
@@ -1255,7 +1361,13 @@ mod tests {
                 detail: 0,
                 old,
                 dirty: None,
-                new: Mutex::new(cache::New::create(&cache_path, 1, 0).ok()),
+                new: Mutex::new(cache::New::create(&cache_path, 1, 0, 0).ok()),
+                trust: false,
+                details: false,
+                writing: HashSet::new(),
+                writing_files: HashSet::new(),
+                uppers: vec![],
+                met: Mutex::default(),
             };
             let mut w = Worker::new();
             let m = lstat_path(&root).unwrap();
@@ -1441,11 +1553,11 @@ mod tests {
         // Write a valid watcher state covering `dev` with zero dirty folders, holding its lock.
         fs::create_dir_all(watch_path.parent().unwrap()).unwrap();
         let _lock = watch::acquire_lock_for_test(&watch_path);
-        watch::write_state_for_test(&watch_path, session, &[dev], &[]);
+        watch::write_state_for_test(&watch_path, session, &[dev], 1, &[], &[]);
 
         let run_once = |use_old: bool| {
             let old = use_old.then(|| cache::Old::load(&cache_path, 0)).flatten();
-            let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id));
+            let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id, 0));
             let ctx = Ctx {
                 now,
                 matcher: &matcher,
@@ -1460,7 +1572,13 @@ mod tests {
                 detail: 0,
                 old,
                 dirty,
-                new: Mutex::new(cache::New::create(&cache_path, 1, session).ok()),
+                new: Mutex::new(cache::New::create(&cache_path, 1, session, 0).ok()),
+                trust: false,
+                details: false,
+                writing: HashSet::new(),
+                writing_files: HashSet::new(),
+                uppers: vec![],
+                met: Mutex::default(),
             };
             let mut w = Worker::new();
             let m = lstat_path(&root).unwrap();
@@ -1491,11 +1609,264 @@ mod tests {
 
         let recent_ino = fs::metadata(root.join("recent")).unwrap().ino();
         fs::write(root.join("recent/added.txt"), vec![4u8; 4096]).unwrap();
-        watch::write_state_for_test(&watch_path, session, &[dev], &[(dev, recent_ino)]);
+        watch::write_state_for_test(&watch_path, session, &[dev], 2, &[(dev, recent_ino, 2)], &[]);
         let after_change = run_once(true);
         assert_eq!(after_change.1, 5);
         assert!(after_change.0 > grown.0);
 
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Random changes under a real watcher. After each round a trusted quick walk must equal a walk of everything.
+    /// Needs root for the watcher: `sudo -E cargo test --release -- --ignored random_changes`.
+    /// `DISKBROOM_FUZZ_DIR` picks the disk, `DISKBROOM_FUZZ_ROUNDS` the length.
+    #[test]
+    #[ignore]
+    fn random_changes_keep_a_trusted_quick_walk_exact() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: the watcher needs root");
+            return;
+        }
+        let base = std::env::var_os("DISKBROOM_FUZZ_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+        let rounds: usize = std::env::var("DISKBROOM_FUZZ_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
+        let seed: u64 = std::env::var("DISKBROOM_FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+        let root = base.join(format!("diskbroom-fuzz-{}", std::process::id()));
+        let tree = root.join("t");
+        fs::create_dir_all(&tree).unwrap();
+        // On another disk, because the walk does not meet these files.
+        let state = std::env::temp_dir().join(format!("diskbroom-fuzz-state-{}", std::process::id()));
+        fs::create_dir_all(&state).unwrap();
+        let (cache_path, watch_path) = (state.join("folders"), state.join("watch.state"));
+        watch::start_for_test(&watch_path, &tree);
+        while watch::DirtySet::active_session(&watch_path) == 0 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut x = seed;
+        let mut rnd = move |n: usize| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) as usize % n.max(1)
+        };
+        let old_time = |p: &Path, days: i64| {
+            let t = libc::timespec { tv_sec: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 - days * DAY - DAY / 2, tv_nsec: 0 };
+            let c = CString::new(p.as_os_str().as_bytes()).unwrap();
+            unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), [t, t].as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+        };
+        // Everything under the tree, read fresh each time, so the changes stay valid.
+        let list = |want_dirs: bool| {
+            let mut out = vec![];
+            let mut todo = vec![tree.clone()];
+            while let Some(d) = todo.pop() {
+                for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+                    let p = e.path();
+                    if e.file_type().unwrap().is_dir() {
+                        todo.push(p.clone());
+                        if want_dirs {
+                            out.push(p);
+                        }
+                    } else if !want_dirs {
+                        out.push(p);
+                    }
+                }
+            }
+            out.sort();
+            out
+        };
+        let matcher = Matcher::new(vec![]);
+        let walk_once = |trust: bool, now: i64| {
+            let old = trust.then(|| cache::Old::load(&cache_path, 0)).flatten();
+            let flushed = watch::flush_now(&watch_path);
+            assert!(flushed, "the watcher did not answer");
+            let since = old.as_ref().map_or(0, |o| o.stamp);
+            let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id, since));
+            let session = watch::DirtySet::active_session(&watch_path);
+            let stamp = watch::DirtySet::load(&watch_path, session, 0).map_or(0, |d| d.stamp);
+            let open = trust.then(system::OpenFiles::load);
+            let ctx = Ctx {
+                now,
+                matcher: &matcher,
+                mounts: HashSet::new(),
+                mount_parents: HashSet::new(),
+                min_node: 1,
+                spare: AtomicIsize::new(0),
+                files: AtomicU64::new(0),
+                bytes: AtomicU64::new(0),
+                errors: AtomicU64::new(0),
+                links: Mutex::default(),
+                detail: 0,
+                trust: trust && dirty.is_some(),
+                details: true,
+                old,
+                dirty,
+                new: Mutex::new(trust.then(|| cache::New::create(&cache_path, 1, session, stamp).ok()).flatten()),
+                writing: open.as_ref().map(|o| o.writing_dirs.clone()).unwrap_or_default(),
+                writing_files: open.as_ref().map(|o| o.writing.clone()).unwrap_or_default(),
+                uppers: vec![],
+                met: Mutex::default(),
+            };
+            let mut w = Worker::new();
+            let m = lstat_path(&tree).unwrap();
+            let (s, kids) = ctx.walk(&tree, m.dev, m.ino, Some(m), false, 0, false, &mut w);
+            let fallback = ctx.missed_changes(&watch_path);
+            if let Some(n) = ctx.new.lock().unwrap().take() {
+                n.finish().unwrap();
+            }
+            let mut node = Node { name: "t".into(), sum: s, dir: true, kids };
+            // Real scans never list small files, and the cache does not name them.
+            fn only_listed(n: &mut Node) {
+                n.kids.retain(|k| k.dir || k.sum.bytes >= MB);
+                n.kids.iter_mut().for_each(only_listed);
+            }
+            only_listed(&mut node);
+            node.sort_kids();
+            let mut top: Vec<_> = w.top.into_vec().into_iter().map(|Reverse(t)| t).collect();
+            top.sort();
+            let mut hits: Vec<_> = w.hits.iter().map(|h| format!("{} {}", h.rule.id, h.path.display())).collect();
+            hits.sort();
+            let state = json!({
+                "sum": [s.bytes, s.files, s.older, s.newest, s.used, s.idle, s.read],
+                "kinds": w.kinds, "top": top, "hits": hits, "tree": serde_json::to_value(&node).unwrap(),
+                "errors": ctx.errors.load(Relaxed),
+            });
+            (state, fallback, ctx.trust)
+        };
+        let mut open: Vec<fs::File> = vec![];
+        let mut made = 0usize;
+        let mut log: Vec<String> = vec![];
+        for i in 0..40 {
+            let d = tree.join(format!("d{}", i % 8));
+            fs::create_dir_all(&d).unwrap();
+            let p = d.join(format!("f{i}.txt"));
+            fs::write(&p, vec![1u8; rnd(20_000)]).unwrap();
+            if i % 2 == 0 {
+                old_time(&p, 40);
+            }
+        }
+        let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        walk_once(true, now() + 10);
+        let (mut trusted_rounds, mut fallbacks, mut changes) = (0, 0, 0);
+        for round in 0..rounds {
+            for _ in 0..1 + rnd(30) {
+                let files = list(false);
+                let dirs = list(true);
+                let any_dir = |r: usize| if dirs.is_empty() || r == 0 { tree.clone() } else { dirs[r % dirs.len()].clone() };
+                let pick = files.get(rnd(files.len().max(1))).cloned();
+                let dir = any_dir(rnd(dirs.len() + 1));
+                made += 1;
+                changes += 1;
+                let size = if rnd(15) == 0 { (1 << 20) + rnd(1 << 20) } else { rnd(30_000) };
+                let what = rnd(15);
+                log.push(format!("{round}: {what} file {pick:?} folder {dir:?} number {made} inode {:?}", pick.as_ref().map(|p| fs::symlink_metadata(p).unwrap().ino())));
+                match (what, pick) {
+                    (0 | 1, _) | (_, None) => {
+                        let p = dir.join(format!("n{made}.{}", ["txt", "log", "png", "bin", "db"][rnd(5)]));
+                        fs::write(&p, vec![2u8; size]).unwrap();
+                        if rnd(2) == 0 {
+                            old_time(&p, 1 + rnd(400) as i64);
+                        }
+                    }
+                    (2, Some(f)) => {
+                        // Grows a file and dates it back, so nothing but its size changes.
+                        let back = fs::symlink_metadata(&f).unwrap().mtime();
+                        fs::OpenOptions::new().append(true).open(&f).unwrap().write_all(&vec![3u8; size]).unwrap();
+                        if rnd(2) == 0 {
+                            let t = libc::timespec { tv_sec: back, tv_nsec: 0 };
+                            let c = CString::new(f.as_os_str().as_bytes()).unwrap();
+                            unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), [t, t].as_ptr(), 0) };
+                        }
+                    }
+                    (3, Some(f)) => {
+                        // By name, without opening it.
+                        let c = CString::new(f.as_os_str().as_bytes()).unwrap();
+                        unsafe { libc::truncate(c.as_ptr(), (rnd(4096)) as i64) };
+                    }
+                    (4, Some(f)) => {
+                        let _ = fs::rename(&f, dir.join(format!("m{made}")));
+                    }
+                    (5, Some(f)) => {
+                        let _ = fs::hard_link(&f, dir.join(format!("h{made}")));
+                    }
+                    (6 | 7, Some(f)) => {
+                        let _ = fs::remove_file(&f);
+                    }
+                    (8, Some(f)) => {
+                        let _ = fs::set_permissions(&f, fs::Permissions::from_mode([0o600, 0o644, 0o400][rnd(3)]));
+                    }
+                    (9, Some(f)) => old_time(&f, rnd(400) as i64),
+                    (10, _) => fs::create_dir_all(dir.join(format!("s{made}"))).unwrap(),
+                    (11, _) if dir != tree => {
+                        // Moves a folder somewhere that is not inside it.
+                        let to = any_dir(rnd(dirs.len() + 1));
+                        if !to.starts_with(&dir) {
+                            let _ = fs::rename(&dir, to.join(format!("r{made}")));
+                        }
+                    }
+                    (12, _) if dir != tree && rnd(3) == 0 => {
+                        let _ = fs::remove_dir_all(&dir);
+                    }
+                    (13, Some(f)) => {
+                        // Kept open and written to, as a log is.
+                        if let Ok(mut h) = fs::OpenOptions::new().append(true).open(&f) {
+                            h.write_all(&vec![4u8; size]).unwrap();
+                            open.push(h);
+                        }
+                    }
+                    (_, _) => {
+                        for h in &mut open {
+                            h.write_all(&vec![5u8; 1 + rnd(9000)]).unwrap();
+                        }
+                        if rnd(3) == 0 && !open.is_empty() {
+                            open.swap_remove(rnd(open.len()));
+                        }
+                    }
+                }
+            }
+            if round % 10 == 9 {
+                // Damage on the disk. Folders it hits must be read again.
+                let mut raw = fs::read(&cache_path).unwrap();
+                for _ in 0..20 {
+                    let i = rnd(raw.len());
+                    raw[i] ^= 1 << rnd(8);
+                }
+                fs::remove_file(&cache_path).unwrap();
+                fs::write(&cache_path, raw).unwrap();
+            }
+            // Later than it is, or folders changed a moment ago would never be cached.
+            let t = now() + 10;
+            let (quick, fallback, trusted) = walk_once(true, t);
+            if fallback {
+                // The quick walk gave up on its result. The next one starts from a walk of everything.
+                fallbacks += 1;
+                fs::remove_file(&cache_path).unwrap();
+                walk_once(true, t);
+                continue;
+            }
+            let (full, _, _) = walk_once(false, t);
+            if quick != full {
+                // The deepest folder that differs, what lies in it, and what happened to it.
+                let (mut q, mut f, mut at) = (&quick["tree"], &full["tree"], tree.clone());
+                while let Some((a, b)) = q["c"].as_array().into_iter().flatten().zip(f["c"].as_array().into_iter().flatten()).find(|(a, b)| a["n"] == b["n"] && a != b) {
+                    (q, f) = (a, b);
+                    at.push(a["n"].as_str().unwrap());
+                }
+                let inside: Vec<_> = fs::read_dir(&at).into_iter().flatten().flatten().map(|e| (e.path(), e.metadata().unwrap())).collect();
+                let inodes: Vec<_> = inside.iter().map(|(_, m)| format!("Some({})", m.ino())).collect();
+                for (p, m) in &inside {
+                    eprintln!("{p:?} inode {} names {} blocks {} mtime {} ctime {}", m.ino(), m.nlink(), m.blocks(), m.mtime(), m.ctime());
+                }
+                for l in log.iter().filter(|l| inodes.iter().any(|i| l.contains(i)) || l.contains(at.to_str().unwrap())) {
+                    eprintln!("{l}");
+                }
+                panic!("round {round} differs in {at:?}\nquick {q}\nfull {f}\nsums {} {}", quick["sum"], full["sum"]);
+            }
+            trusted_rounds += usize::from(trusted);
+        }
+        eprintln!("{rounds} rounds, {changes} changes, {trusted_rounds} trusted, {fallbacks} fell back to a full walk");
+        assert!(trusted_rounds * 2 > rounds, "the watcher vouched too rarely");
+        drop(open);
+        // The watcher still writes there until the test program ends.
+        let _ = fs::remove_dir_all(&state);
         fs::remove_dir_all(&root).unwrap();
     }
 }

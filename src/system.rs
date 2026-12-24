@@ -161,6 +161,10 @@ pub struct OpenFiles {
     names: Vec<String>,
     paths: BTreeMap<PathBuf, u32>,
     pub ghosts: Vec<Value>,
+    /// Files open for writing or mapped for shared writing, by disk and number, and the folders they lie in.
+    /// A path is as the program sees it, which can differ inside a container. The number is the same everywhere.
+    pub writing: HashSet<(u64, u64)>,
+    pub writing_dirs: HashSet<PathBuf>,
 }
 
 impl OpenFiles {
@@ -218,6 +222,17 @@ impl OpenFiles {
                 for line in buf.lines() {
                     if let Some(i) = line.find('/') {
                         let path = Path::new(&line[i..]);
+                        // address, permissions, offset, device as major:minor in hex, file number
+                        let f: Vec<&str> = line[..i].split_whitespace().collect();
+                        if let [_, perms, _, dev, ino] = f[..]
+                            && perms.contains('w')
+                            && perms.ends_with('s')
+                            && let (Some((ma, mi)), Ok(ino)) = (dev.split_once(':'), ino.parse::<u64>())
+                            && let (Ok(ma), Ok(mi)) = (u32::from_str_radix(ma, 16), u32::from_str_radix(mi, 16))
+                        {
+                            o.writing.insert((libc::makedev(ma, mi), ino));
+                            o.writing_dirs.extend(path.parent().map(Path::to_path_buf));
+                        }
                         if !o.paths.contains_key(path) {
                             o.paths.insert(path.into(), name_id);
                         }
@@ -238,6 +253,14 @@ impl OpenFiles {
                         o.ghosts.push(json!({"path": gone, "size": size, "pid": pid, "process": name}));
                     }
                 } else {
+                    // The link itself carries the open mode: write permission means open for writing.
+                    if std::fs::symlink_metadata(f.path()).is_ok_and(|l| l.mode() & 0o200 != 0)
+                        && let Ok(m) = std::fs::metadata(f.path())
+                        && m.is_file()
+                    {
+                        o.writing.insert((m.dev(), m.ino()));
+                        o.writing_dirs.extend(t.parent().map(Path::to_path_buf));
+                    }
                     o.paths.entry(t).or_insert(name_id);
                 }
             }
@@ -259,6 +282,15 @@ impl OpenFiles {
         let scope = if rule.beside.is_empty() { path } else { path.parent()? };
         self.user_of(scope).map(|n| format!("in use by {n}"))
     }
+}
+
+/// Upper folders of overlay mounts, where containers write.
+pub fn overlay_uppers() -> Vec<PathBuf> {
+    let text = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    text.split([',', ' ', '\n'])
+        .filter_map(|o| o.strip_prefix("upperdir="))
+        .map(|p| PathBuf::from(unescape(p)))
+        .collect()
 }
 
 /// Runs a tool with a time limit so that a hung daemon cannot stall a scan.

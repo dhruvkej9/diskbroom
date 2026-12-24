@@ -52,9 +52,11 @@ flowchart LR
 | Watcher started again, events lost or over 250,000 changed folders | New session. The older cache counts by its dates only |
 | Disk the watcher does not cover | Compares dates |
 
-- It needs root and Linux 5.9 or newer. Only one can run per machine.
+- It needs root and Linux 5.17 or newer. Only one can run per machine.
 - Before reading `watch.state`, a quick scan asks the watcher to flush pending kernel events synchronously over `watch.sock` (~1 ms), falling back to a 0.6 s wait only if an older watcher without `watch.sock` is running.
 - Better run it as its own service than run a hub that faces the internet as root.
+
+A scan can also trust the watcher for single files: see [incremental-scan.md](incremental-scan.md).
 
 ## Last use
 

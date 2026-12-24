@@ -10,6 +10,7 @@ All scripts read only, apart from `fixtures.py`, which writes test folders where
 | `same.py OLD NEW PATH...` | compares the output of two binaries for each folder, and of a full scan with `scan` |
 | `micro.c` | the kernel's share: listing and asking about every file in one folder, sorted, unsorted, `statx` and `io_uring` |
 | `visit.py`, `replay.c` | how many folders and files a quick scan has to ask about, and how long that takes alone |
+| `writes.c` | what a running watcher costs programs that write files |
 
 Example:
 
