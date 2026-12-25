@@ -8,7 +8,7 @@
 - Fixed: a program that has a file mapped whose name is not valid text lost the protection of its other mapped files.
 - A cleanup is refused when a newer scan exists or when somebody else kept one of its items after it was picked. A running scan goes on then. Two taps on "Delete" send one request.
 - The question before a cleanup lists every path. It closes when a newer scan arrives, and what was picked by hand has to be picked again.
-- Reading service files, folders of old versions and probed folders leaves their access dates alone, as the scan does already.
+- Reading service files, folders of old versions and probed folders leaves their access dates alone, as the scan does already. Linux allows that to root and to the owner. For other users a folder counts as read, as with `ls`, at most once a day.
 - Nothing can be marked "always keep" while a cleanup runs, because it may already be gone.
 - Fixed: two scans that end in the same second no longer show the result of the first.
 - Fixed: a saved link to a disk that is no longer mounted showed the folders of another disk under its path.
