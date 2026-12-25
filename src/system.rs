@@ -413,26 +413,33 @@ impl OpenFiles {
                 if !text.starts_with('/') {
                     continue;
                 }
+                // The kernel adds this to the path of a deleted file, but a file can also be named so, and a deleted
+                // name can have left another one. Only a file without any name is gone.
+                let mut target = None;
                 if let Some(gone) = text.strip_suffix(" (deleted)") {
-                    let Some(m) = fds.stat(&fd, 0) else { continue };
-                    let size = m.st_blocks as u64 * 512;
-                    let memory = ["/memfd:", "/dev/shm/", "/dev/zero", "/SYSV"].iter().any(|x| gone.starts_with(x));
-                    if m.st_mode & libc::S_IFMT == libc::S_IFREG && m.st_nlink == 0 && !memory && size >= 10 << 20 && !o.ghost_ids.contains(&(m.st_dev, m.st_ino)) {
-                        o.ghost_ids.push((m.st_dev, m.st_ino));
-                        o.ghosts.push(json!({"path": gone, "size": size, "pid": pid, "process": name}));
+                    target = fds.stat(&fd, 0);
+                    if let Some(m) = target.filter(|m| m.st_nlink == 0) {
+                        let size = m.st_blocks as u64 * 512;
+                        let memory = ["/memfd:", "/dev/shm/", "/dev/zero", "/SYSV"].iter().any(|x| gone.starts_with(x));
+                        if m.st_mode & libc::S_IFMT == libc::S_IFREG && !memory && size >= 10 << 20 && !o.ghost_ids.contains(&(m.st_dev, m.st_ino)) {
+                            o.ghost_ids.push((m.st_dev, m.st_ino));
+                            o.ghosts.push(json!({"path": gone, "size": size, "pid": pid, "process": name}));
+                        }
+                        continue;
                     }
-                } else {
-                    // The link itself carries the open mode: write permission means open for writing.
-                    if writing
-                        && fds.stat(&fd, libc::AT_SYMLINK_NOFOLLOW).is_some_and(|l| l.st_mode & 0o200 != 0)
-                        && let Some(m) = fds.stat(&fd, 0)
-                        && m.st_mode & libc::S_IFMT == libc::S_IFREG
-                    {
+                }
+                // The link itself carries the open mode: write permission means open for writing.
+                if writing && fds.stat(&fd, libc::AT_SYMLINK_NOFOLLOW).is_none_or(|l| l.st_mode & 0o200 != 0) {
+                    let file = target.or_else(|| fds.stat(&fd, 0));
+                    if let Some(m) = file.filter(|m| m.st_mode & libc::S_IFMT == libc::S_IFREG) {
                         o.writing.insert((m.st_dev, m.st_ino));
+                    }
+                    // Without an answer it counts as a file: a scan then looks at everything in its folder.
+                    if file.is_none_or(|m| m.st_mode & libc::S_IFMT == libc::S_IFREG) {
                         o.writing_dirs.extend(folder_of(pid, t));
                     }
-                    o.paths.entry(t.into()).or_insert(name_id);
                 }
+                o.paths.entry(t.into()).or_insert(name_id);
             }
         }
         o
@@ -850,6 +857,151 @@ mod tests {
             assert!(o.user_of(p).is_some() && o.writing.contains(&(m.dev(), m.ino())), "{p:?}");
         }
         maps.into_iter().for_each(|m| assert_eq!(unsafe { libc::munmap(m, 4096) }, 0));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A program of its own that holds `files` as its first open files until it is dropped.
+    struct Holder(std::process::Child);
+
+    impl Holder {
+        fn new(files: [std::fs::File; 2]) -> Self {
+            let [a, b] = files;
+            Holder(Command::new("sleep").arg("300").stdin(a).stdout(b).spawn().unwrap())
+        }
+        fn pid(&self) -> String {
+            self.0.id().to_string()
+        }
+    }
+
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn open(p: &Path, write: bool) -> std::fs::File {
+        std::fs::OpenOptions::new().read(true).write(write).open(p).unwrap()
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        let d = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("diskbroom-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_file_named_like_a_deleted_one_is_in_use() {
+        let d = fixture("named");
+        let p = d.join("real (deleted)");
+        std::fs::write(&p, vec![1; 12 << 20]).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(100 * 86400);
+        std::fs::File::open(&p).unwrap().set_times(std::fs::FileTimes::new().set_accessed(old)).unwrap();
+        let (m, dir) = (std::fs::metadata(&p).unwrap(), std::fs::metadata(&d).unwrap());
+        for write in [false, true] {
+            let held = Holder::new([open(&p, write), open(&p, write)]);
+            for writing in [false, true] {
+                let o = OpenFiles::load(writing);
+                let what = format!("open for writing: {write}, asked for writers: {writing}");
+                assert_eq!((o.user_of(&p), o.user_of(&d), o.user_of(&d.join("real"))), (Some("sleep"), Some("sleep"), None), "{what}");
+                assert_eq!(o.holds(&p).as_deref(), Some("in use by sleep"), "{what}");
+                assert_eq!(o.writing.contains(&(m.dev(), m.ino())), write && writing, "{what}");
+                assert_eq!(o.writing_dirs.contains(&(dir.dev(), dir.ino())), write && writing, "{what}");
+                assert!(!o.ghost_ids.contains(&(m.dev(), m.ino())), "{what}");
+            }
+            drop(held);
+            let o = OpenFiles::load(true);
+            assert!(o.user_of(&p).is_none() && !o.writing.contains(&(m.dev(), m.ino())), "closed again");
+        }
+        let after = std::fs::metadata(&p).unwrap();
+        assert_eq!((m.atime(), m.atime_nsec()), (after.atime(), after.atime_nsec()));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn only_a_file_without_any_name_left_is_a_ghost() {
+        let d = fixture("ghost");
+        let (gone, one, two) = (d.join("gone (deleted)"), d.join("one"), d.join("in/two"));
+        std::fs::create_dir_all(d.join("in")).unwrap();
+        for p in [&gone, &one] {
+            std::fs::write(p, vec![1; 12 << 20]).unwrap();
+        }
+        std::fs::hard_link(&one, &two).unwrap();
+        let memory = unsafe { std::fs::File::from_raw_fd(libc::memfd_create(c"held".as_ptr(), libc::MFD_CLOEXEC)) };
+        std::io::Write::write_all(&mut &memory, &vec![1; 12 << 20]).unwrap();
+        let of = |f: std::io::Result<std::fs::Metadata>| f.map(|m| (m.dev(), m.ino())).unwrap();
+        let (gone_id, linked, memory_id, dir) = (of(gone.metadata()), of(one.metadata()), of(memory.metadata()), of(d.metadata()));
+        let held = [
+            Holder::new([open(&gone, true), open(&gone, false)]),
+            Holder::new([open(&gone, true), open(&one, true)]),
+            Holder::new([memory.try_clone().unwrap(), memory]),
+        ];
+        std::fs::remove_file(&gone).unwrap();
+        std::fs::remove_file(&one).unwrap();
+        for writing in [false, true] {
+            let o = OpenFiles::load(writing);
+            let ghosts: Vec<_> = o.ghost_ids.iter().zip(&o.ghosts).filter(|(id, _)| [gone_id, linked, memory_id].contains(id)).collect();
+            assert_eq!(ghosts.len(), 1, "{ghosts:?}");
+            assert!(*ghosts[0].0 == gone_id && ghosts[0].1["path"] == gone.to_str().unwrap() && ghosts[0].1["size"].as_u64() >= Some(12 << 20), "{ghosts:?}");
+            // The other name still shows this file, which can grow.
+            assert_eq!((o.writing.contains(&linked), o.writing_dirs.contains(&dir)), (writing, writing));
+            assert!(!o.writing.contains(&gone_id) && !o.writing.contains(&memory_id));
+        }
+        drop(held);
+        assert!(!OpenFiles::load(true).ghost_ids.contains(&gone_id));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_asked_about_stays_protected() {
+        let d = fixture("unasked");
+        let files = [d.join("real (deleted)"), d.join("plain")];
+        files.iter().for_each(|p| std::fs::write(p, "x").unwrap());
+        let held = Holder::new(files.each_ref().map(|p| open(p, true)));
+        let pid = held.pid();
+        // From here on the kernel refuses this one call to this thread. Folders are looked up with another call.
+        let o = std::thread::spawn(move || {
+            let step = |code: u32, jt, jf, k| libc::sock_filter { code: code as u16, jt, jf, k };
+            let mut steps = [
+                step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+                step(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 0, 1, libc::SYS_newfstatat as u32),
+                step(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ERRNO | libc::ESTALE as u32),
+                step(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+            ];
+            let filter = libc::sock_fprog { len: steps.len() as u16, filter: steps.as_mut_ptr() };
+            unsafe {
+                assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+                assert_eq!(libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &filter), 0);
+            }
+            assert!(Dir(std::fs::File::open("/").unwrap().into()).stat(c"etc", 0).is_none());
+            OpenFiles::of([pid].iter(), true)
+        });
+        let o = o.join().unwrap();
+        let dir = d.metadata().unwrap();
+        assert!(files.iter().all(|p| o.user_of(p).is_some()) && o.ghosts.is_empty());
+        assert!(o.writing_dirs.contains(&(dir.dev(), dir.ino())));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_held_file_is_seen_while_others_open_and_close() {
+        let d = fixture("busy");
+        let (p, other) = (d.join("real (deleted)"), d.join("other (deleted)"));
+        [&p, &other].iter().for_each(|p| std::fs::write(p, vec![1; 12 << 20]).unwrap());
+        let id = |p: &Path| p.metadata().map(|m| (m.dev(), m.ino())).unwrap();
+        let script = r#"exec 3<>"$1"; while :; do exec 4<>"$2"; exec 4>&-; exec 4<"$1"; exec 4>&-; done"#;
+        let busy = Holder(Command::new("sh").args(["-c", script, "sh"]).args([&p, &other]).spawn().unwrap());
+        let sees = |o: &OpenFiles| o.user_of(&p).is_some() && o.writing.contains(&id(&p));
+        let ready = (0..500).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            sees(&OpenFiles::of([busy.pid()].iter(), true))
+        });
+        assert!(ready);
+        for _ in 0..2000 {
+            let o = OpenFiles::of([busy.pid()].iter(), true);
+            assert!(sees(&o) && o.ghosts.is_empty());
+        }
+        drop(busy);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

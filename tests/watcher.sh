@@ -153,6 +153,26 @@ stop; truncate -s 700000 "$home/mix/d/in/f3"; touch -d "200 days ago" "$home/mix
 same "a small file there that grew without a watcher"
 mv "$home/.cache/pip/moved" "$home/mix/a"; mv "$home/mix/was-cache" "$home/.cache/pip/a"; scan full > /dev/null
 
+# A file can really be named like a deleted one. The second one here is deleted, but has another name left.
+odd="$home/mix/d/in/real (deleted)"; head -c 9000 /dev/zero > "$odd"
+mkdir "$home/mix/left"; for i in $(seq 30); do head -c 9000 /dev/zero > "$home/mix/left/f$i"; done
+head -c 9000 /dev/zero > "$home/mix/a/in/linked"; ln "$home/mix/a/in/linked" "$home/mix/left/linked"
+find "$home/mix" -exec touch -h -d "200 days ago" {} +
+python3 -c 'import os, sys, time
+files = [open(p, "r+b") for p in sys.argv[2:]]
+for f in files: os.ftruncate(f.fileno(), 500000); os.utime(f.fileno(), (1, 1))
+os.unlink(sys.argv[3])
+open(sys.argv[1] + "/ready3", "w").close()
+while not os.path.exists(sys.argv[1] + "/go3"): time.sleep(.02)
+for f in files: os.pwrite(f.fileno(), b"x" * 400000, 0); os.utime(f.fileno(), (1, 1)); os.fsync(f.fileno())
+open(sys.argv[1] + "/done3", "w").close(); time.sleep(60)' "$tmp/turn" "$odd" "$home/mix/a/in/linked" & holder=$!
+turn ready3; sleep 3; scan full > /dev/null; touch "$tmp/turn/go3"; turn done3
+same "an open file named like a deleted one" quick
+close "a close look at that file" "${home#"$root"}"
+kill "$holder"; wait "$holder" 2> /dev/null || true
+same "the same file, closed" quick
+rm -r "$odd" "$home/mix/left"; scan full > /dev/null
+
 # The other names of these files lie in folders that look unchanged. All of them stay below 1 MB: in larger folders the
 # name that is met first gets the size, and with several threads that is not always the same one.
 for d in calm calm2; do mkdir "$home/$d"; for i in $(seq 40); do echo "$i" > "$home/$d/f$i"; done; find "$home/$d" -exec touch -d "200 days ago" {} +; done

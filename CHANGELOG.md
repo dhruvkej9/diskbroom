@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.1
+
+- Fixed: an open file whose own name ends in " (deleted)" did not count as in use, so a cleanup did not refuse it, and a quick scan did not know that it can still grow. Linux marks deleted files the same way. The number of names a file has left now decides.
+- Fixed: the same for a quick scan and a file that a program holds through a deleted name while another name is left.
+- When Linux gives no answer about a file that a program holds, it stays protected, and a quick scan reads its folder again.
+
 ## 1.1.0
 
 - **Automatic updates.** A timer installs new stable releases, also for the watcher. The installed program checks an Ed25519 signature and the checksum, waits for a running scan or cleanup, and brings the old version back when the new one does not work. `sudo diskbroom update off` stops it, `diskbroom status` shows it, and so does the page.

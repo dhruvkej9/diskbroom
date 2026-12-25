@@ -239,7 +239,7 @@ def fill():
     put("/var/log/big.log", b"\1" * (55 << 20))
     put("/etc/precious")
     put(HOME + "/.ssh/id")
-    for n in ["picked.bin", "changed.bin", "swapped.bin", "held.bin", "video.bin"]:
+    for n in ["picked.bin", "changed.bin", "swapped.bin", "held.bin", "held (deleted)", "video.bin"]:
         put(f"{HOME}/work/{n}", mb)
     for n in ODD:
         put(f"{HOME}/{n}")
@@ -272,7 +272,7 @@ def cleaning(hub, sid):
     put(work + "/changed.bin", b"\2" * (3 << 20))
     os.makedirs(real(work + "/disk/in"), exist_ok=True)
     sh("mount", "--bind", real("/data"), real(work + "/disk/in"))
-    held = subprocess.Popen(["chroot", ROOT, "/bin/sh", "-c", f"exec 3<{work}/held.bin; echo; read x"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    held = subprocess.Popen(["chroot", ROOT, "/bin/sh", "-c", f"exec 3<{work}/held.bin 4<>'{work}/held (deleted)'; echo; read x"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     held.stdout.readline()
     refuse = {
         "a system path": ("custom", "/etc/precious", 0), "a home": ("custom", HOME, 0), "the root": ("custom", "/", 0),
@@ -282,13 +282,13 @@ def cleaning(hub, sid):
         "a path of another rule": ("dev-caches", work + "/video.bin", 0), "a file that became a link": ("custom", work + "/swapped.bin", 0),
         "a cache that became a link": ("dev-caches", HOME + "/.cache/uv", 0), "a folder on the way that became a link": ("dev-caches", HOME + "/.npm/_cacache", 0),
         "a file changed since the scan": ("custom", work + "/changed.bin", 0), "a folder with a disk in it": ("custom", work + "/disk", 0),
-        "a file in use": ("custom", work + "/held.bin", 0), "the newest version": ("ai-versions", HOME + "/.vscode-server/bin/new", 0),
+        "a file in use": ("custom", work + "/held.bin", 0), "a file in use named like a deleted one": ("custom", work + "/held (deleted)", 0), "the newest version": ("ai-versions", HOME + "/.vscode-server/bin/new", 0),
         "a strange age": ("ai-sessions", HOME + "/.claude/projects", 1), "something that is gone": ("custom", work + "/nothing", 0),
     }
     r = hub.clean(sid, *refuse.values(), ("custom", work + "/video.bin", 0), ("ai-versions", HOME + "/.vscode-server/bin/old", 0), ("ai-sessions", HOME + "/.claude/projects", 7))
     for name, why in zip(refuse, r):
         check(f"{name} is refused", why, r)
-    stay = [real(p) for p in ["/etc/precious", HOME + "/.ssh/id", work + "/app/node_modules/a/i.js", work + "/changed.bin", work + "/held.bin", HOME + "/.vscode-server/bin/new/x", HOME + "/.claude/projects/p/new.jsonl", "/srv/uv/x", "/srv/npm/_cacache/x"]] + [outside]
+    stay = [real(p) for p in ["/etc/precious", HOME + "/.ssh/id", work + "/app/node_modules/a/i.js", work + "/changed.bin", work + "/held.bin", work + "/held (deleted)", HOME + "/.vscode-server/bin/new/x", HOME + "/.claude/projects/p/new.jsonl", "/srv/uv/x", "/srv/npm/_cacache/x"]] + [outside]
     check("nothing refused was touched", all(map(os.path.exists, stay)) and os.path.islink(real(work + "/swapped.bin")) and os.path.islink(real(HOME + "/.cache/uv")), [p for p in stay if not os.path.exists(p)])
     check("the rest of that cleanup went on", not os.path.exists(real(work + "/video.bin")) and not os.path.exists(real(HOME + "/.vscode-server/bin/old")), r)
     held.communicate(b"\n", timeout=5)

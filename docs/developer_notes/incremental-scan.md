@@ -83,6 +83,7 @@ It counts only under the conditions for a whole folder: nothing below the folder
 | Case | What catches it |
 |---|---|
 | A program holds a file open and writes | The kernel reports each write; files open for writing are also read from `/proc` |
+| An open file is really named `x (deleted)`, or its name was deleted and another is left | `/proc` shows both like a deleted file. Only one with no names left (`st_nlink` 0) is taken as gone |
 | `truncate` by name, never opened | The watcher listens for `FAN_MODIFY` |
 | Memory-mapped writes | Shared writable maps in `/proc/*/maps`. The folder is looked up through `/proc/PID/root`, because a container knows it under another path |
 | A project file such as `Cargo.toml` that is a symlink, and its target comes or goes | Only real files mark a project |
