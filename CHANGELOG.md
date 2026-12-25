@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.4
+
+- A scan needs less memory in a folder with very many subfolders: 6.9 MB instead of 8.7 MB for 30,000 empty ones. Results are the same.
+
 ## 1.1.3
 
 - Scans of folders in which new sparse files lie between ordinary ones wait less too: up to 512 files in a row share one wait. Only the files without blocks are asked again.
