@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "diskbroom"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "axum",
  "chacha20poly1305",

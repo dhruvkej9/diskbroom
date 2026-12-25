@@ -53,7 +53,9 @@ fn agent(args: &[String]) {
             unsafe { pool::turn_on() };
             system::be_nice();
             let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-            scan::run(cpus.clamp(2, 4), args.get(1).is_some_and(|a| a == "full"), |v| emit(v));
+            if let Err(e) = scan::run(cpus.clamp(2, 4), args.get(1).is_some_and(|a| a == "full"), |v| emit(v)) {
+                fail(&e);
+            }
         }
         Some("folder") => {
             // SAFETY: no other thread runs yet.

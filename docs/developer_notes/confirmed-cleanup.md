@@ -32,6 +32,6 @@ A link to a disk that is not part of the scan says "Mount unavailable" and offer
 
 | Test | What it covers |
 |---|---|
-| `tests/page.sh` | The real page in Chrome with an invented service: 26 checks on old links, scans in the same second, slow answers, two taps, lost answers |
+| `tests/page.sh` | The real page in Chrome with an invented service: 31 checks on incomplete scans, old links, scans in the same second, slow answers, two taps, lost answers |
 | `two_people` in `tests/e2e.py` | The real service: older or missing `rev`, a kept item, a running scan, six requests at once, one sent again |
 | `a_scan_in_the_same_second_is_loaded_and_ends_an_open_question` in `src/tui.rs` | The terminal screen |

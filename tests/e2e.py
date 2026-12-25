@@ -301,6 +301,88 @@ def dates(hub, sid):
     check("a close look does too", status == 200 and look["ages"]["total"] > 0 and now == before, [p for p in seen if now[p] != before[p]][:5])
 
 
+def agent(action, ask="", uid=0, home=HOME, wrap=(), at="/diskbroom"):
+    """Runs the agent as somebody and returns its last line, or what it complained about."""
+    def enter():
+        # The program `chroot` would read /etc/passwd, and only the agent may touch anything here.
+        if at == "/diskbroom":
+            os.chroot(ROOT)
+            os.chdir("/")
+        os.setgroups([])
+        os.setgid(uid)
+        os.setuid(uid)
+    out = subprocess.run([*wrap, at, "agent", *action.split()], input=ask + "\n", capture_output=True, text=True, timeout=60, env={"HOME": home, "PATH": os.environ["PATH"]}, preexec_fn=enter)
+    lines = [l for l in out.stdout.splitlines() if l.startswith("{")]
+    return json.loads(lines[-1]) if lines and not out.returncode else {"exit": out.returncode, "error": out.stderr.strip()}
+
+
+def strict(binary):
+    """What cannot be read without changing its access date is not read, and the result says so."""
+    uid, old, size = 1001, time.time() - 100 * DAY, 3 << 20
+    home, mine, other = "/home/v", "/home/v/mine", "/home/v/mine/other"
+    put(home + "/.cache/pip/used/f", b"\1" * size)
+    put(mine + "/f", b"\1" * size)
+    put(other + "/deep/f", b"\1" * size)
+    put("/data/theirs/f", b"\1" * size)
+    put("/etc/cron.d/pip", b"0 0 * * * v /home/v/.cache/pip/used/f\n")
+    users = open(real("/etc/passwd")).read()
+    open(real("/etc/passwd"), "w").write(users + f"v:x:{uid}:{uid}::{home}:/bin/sh\n")
+    sh("chown", "-R", f"{uid}:{uid}", real(home))
+    sh("chown", "-R", "0:0", real(other))
+    sh("chmod", "755", real("/etc/cron.d"), real(other), real(other + "/deep"))
+    seen = []
+    for base in ["/etc", home, "/data/theirs"]:
+        seen += [os.path.join(d, n) for d, _, names in os.walk(real(base)) for n in names + ["."] if "/.cache/diskbroom" not in d and (d, n) != (real(home + "/.cache"), ".")]
+    seen += [real("/"), real("/home"), real("/data")]
+    for p in seen:
+        os.utime(p, (old, os.lstat(p).st_mtime), follow_symlinks=False)
+    state = lambda: {p: (os.lstat(p).st_atime_ns, os.lstat(p).st_mtime_ns, os.lstat(p).st_ctime_ns) for p in seen}
+    before = state()
+    same = lambda name: check(name, state() == before, [p for p, s in state().items() if s != before[p]][:5])
+    look = lambda path, **kw: agent("folder", json.dumps({"path": path}), **kw)
+    clean = lambda **kw: agent("clean", json.dumps({"items": [{"rule": "dev-caches", "path": home + "/.cache/pip"}]}), **kw)
+
+    for path in ["/", "/data/theirs", other]:
+        v = look(path, uid=uid, home=home)
+        check(f"without root, a close look at {path} says what to do", "node" not in v and "sudo" in v["error"], v)
+    v = look(mine, uid=uid, home=home)
+    check("a folder with one closed folder in it is marked as incomplete", v.get("unreadable") == 1 and size <= v["node"]["s"] < 2 * size, v)
+    scan = agent("scan full", uid=uid, home=home)
+    check("without root, the home is read and the rest is named", scan.get("closed") == ["/", "/data"] and scan["unreadable"] >= 3 and 2 * size <= scan["ages"]["total"] < 3 * size, scan)
+    top = scan["trees"][0]
+    check("its folders have their real place", [top["n"], top["c"][0]["n"], top["c"][0]["c"][0]["n"]] == ["/", "home", "v"] and top["c"][0]["c"][0]["s"] == top["s"], top)
+    items = [i for g in scan["groups"] if g["id"] == "dev-caches" for i in g["items"]]
+    check("a cache is kept while service files are closed", len(items) == 1 and "only root" in items[0].get("blocked", ""), items)
+    check("nothing readable is an error, not an empty result", "sudo" in agent("scan full", uid=1002, home="/home/none").get("error", ""))
+    same(f"no scan without root changes one of {len(seen)} access dates")
+    v = clean(uid=uid, home=home)
+    check("and a cleanup removes nothing then", v.get("freed") == 0 and os.path.exists(real(home + "/.cache/pip/used/f")), v)
+    same("nor does a cleanup that is refused")
+
+    v = look(mine)
+    check("root reads all of it", v["unreadable"] == 0 and 2 * size <= v["node"]["s"] < 3 * size, v)
+    scan = agent("scan full")
+    items = [i for g in scan["groups"] if g["id"] == "dev-caches" for i in g["items"] if i["path"].startswith(home)]
+    check("a scan by root is complete and names the service", not scan["closed"] and scan["unreadable"] == 0 and items[0].get("blocked", "").startswith("in use by a service"), (scan["closed"], scan["unreadable"], items))
+    same("a scan by root changes no access date either")
+
+    if not shutil.which("strace"):
+        print("not run: refused access dates by strace, which is not installed")
+    else:
+        # Even the owner is refused once here, as some disks and sandboxes do.
+        wrap = ["strace", "-f", "-qq", "-o", "/dev/null", "-P", real(mine), "-e", "trace=open,openat", "-e", "inject=open,openat:error=EPERM:when=1"]
+        v = look(real(mine), wrap=wrap, at=binary, home=real(home))
+        check("a refusal by the system reads nothing", "node" not in v and "sudo" in v["error"], v)
+        same("and changes nothing")
+
+    sh("mount", "-o", "remount,noatime", ROOT)
+    v = look(other, uid=uid, home=home)
+    check("on a disk without access dates others may read too", v.get("unreadable") == 0 and v["node"]["s"] >= size, v)
+    sh("mount", "-o", "remount,relatime", ROOT)
+    open(real("/etc/passwd"), "w").write(users)
+    sh("rm", "-r", real(home), real("/data/theirs"), real("/etc/cron.d/pip"))
+
+
 def two_people(hub, sid):
     """One confirms a selection while another one changes what it was based on."""
     path = HOME + "/work/two/fixture.bin"
@@ -443,6 +525,7 @@ def inside(binary):
     no_login("/data/open")
     cleaning(hub, sid)
     dates(hub, sid)
+    strict(binary)
     two_people(hub, sid)
     hub = killed(hub, sid)
     damaged(hub, sid)

@@ -128,16 +128,8 @@ fn fstatat_raw(dirfd: libc::c_int, name_ptr: *const libc::c_char) -> Option<Stat
     (r == 0).then(|| Stat::from_libc(&st))
 }
 
-fn open_dir(dir: &Path) -> Option<OwnedFd> {
-    let c = CString::new(dir.as_os_str().as_bytes()).ok()?;
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let open = |more| unsafe { libc::openat(libc::AT_FDCWD, c.as_ptr(), flags | more) };
-    // A scan is not use, so it leaves the access date alone. Linux allows that only to the owner and root.
-    let mut fd = open(libc::O_NOATIME);
-    if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
-        fd = open(0);
-    }
-    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+fn open_dir(dir: &Path) -> std::io::Result<OwnedFd> {
+    system::quiet_open(&CString::new(dir.as_os_str().as_bytes())?, libc::O_DIRECTORY | libc::O_NOFOLLOW)
 }
 
 /// Where in the tree a file lies.
@@ -311,6 +303,8 @@ pub struct ResultOut {
     ms: u64,
     files: u64,
     unreadable: u64,
+    /// Disks this user may not read from the top. Only their own home was read there, if it lies on them.
+    closed: Vec<PathBuf>,
     disks: Vec<Disk>,
     ages: AgesOut,
     kinds: Vec<KindOut>,
@@ -964,7 +958,7 @@ impl Ctx<'_> {
         }
         let ask = |l: &Live| !trusted || l.ino == 0 || l.blocks * 512 >= MB;
         // To open the folder pays off from the third file on.
-        let dirfd = if f.live.iter().filter(|l| ask(l)).nth(2).is_some() { Some(open_dir(dir)?) } else { None };
+        let dirfd = if f.live.iter().filter(|l| ask(l)).nth(2).is_some() { Some(open_dir(dir).ok()?) } else { None };
         let raw = if f.parent == parent {
             Cow::Borrowed(raw)
         } else {
@@ -1170,9 +1164,13 @@ impl Ctx<'_> {
                 }
                 _ => HashSet::default(),
             };
-            let Some(fd) = open_dir(dir) else {
-                self.errors.fetch_add(1, Relaxed);
-                return (sum, nodes.finish(), None);
+            let fd = match open_dir(dir) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    // A folder that is gone by now leaves no gap.
+                    self.errors.fetch_add(u64::from(e.kind() != std::io::ErrorKind::NotFound), Relaxed);
+                    return (sum, nodes.finish(), None);
+                }
             };
             let dirfd = fd.as_raw_fd();
             // Only a scan of everything writes the cache.
@@ -1408,6 +1406,9 @@ fn item(h: &Hit, open: &system::OpenFiles, siblings: &[&Hit]) -> Value {
     }
     if r.how == How::Older {
         v["older"] = json!(h.sum.older[..3]);
+        if let Some(why) = &open.unread {
+            v["blocked"] = json!(why);
+        }
         return v;
     }
     if r.how == How::Truncate {
@@ -1460,12 +1461,12 @@ impl Known {
 }
 
 /// Reads only what changed when a full scan from the last day is there, unless `full` is asked for.
-pub fn run(threads: usize, full: bool, emit: impl Fn(&Out<'_>) + Sync) {
-    run_with(threads, full, full, incremental(), &emit);
+pub fn run(threads: usize, full: bool, emit: impl Fn(&Out<'_>) + Sync) -> Result<(), String> {
+    run_with(threads, full, full, incremental(), &emit)
 }
 
 /// `fresh` asks every command probe again. `walk_all` ignores the cache.
-fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(impl Fn(&Out<'_>) + Sync)) {
+fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(impl Fn(&Out<'_>) + Sync)) -> Result<(), String> {
     let full = walk_all;
     let start = Instant::now();
     let matcher = Matcher::load();
@@ -1520,7 +1521,7 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
         ctx.stirred = Stirred::new(old, dirty, (&ctx.writing_files, &ctx.writing), inside);
     }
     let quick = ctx.old.is_some();
-    let mut trees = Vec::new();
+    let (mut trees, mut closed, mut homes) = (Vec::new(), Vec::new(), 0);
     let mut total = Sum::default();
     let mut root_worker = Worker::new();
     // Mostly they wait for other programs, so they run next to the walk.
@@ -1529,6 +1530,13 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
         ctx.min_node = (d.used / 10_000).max(MB);
         let done = AtomicBool::new(false);
         let ctx = &ctx;
+        // Without root the top of a disk is often closed, but not the home on it.
+        let mut home = None;
+        if open_dir(&d.mount).is_err() {
+            closed.push(d.mount.clone());
+            home = matcher.homes.iter().map(Path::new).find(|h| open_dir(h).is_ok() && on_disk(&mounts, h) == Some(&d.mount));
+        }
+        let top = home.unwrap_or(&d.mount);
         let (sum, kids, mut w) = std::thread::scope(|s| {
             let ticker = s.spawn(|| {
                 while !done.load(Relaxed) {
@@ -1546,8 +1554,8 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
                 .stack_size(STACK)
                 .spawn_scoped(s, || {
                     let mut w = Worker::new();
-                    let m = lstat_path(&d.mount)?;
-                    let (sum, kids, _) = ctx.walk(&d.mount, m.dev, m.ino, 0, Some(m), Place::top(false, false), &mut w, None);
+                    let m = lstat_path(top)?;
+                    let (sum, kids, _) = ctx.walk(top, m.dev, m.ino, 0, Some(m), Place::top(false, false), &mut w, None);
                     Some((sum, kids, w))
                 })
                 .ok()
@@ -1560,9 +1568,22 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
         ctx.report(&mut w);
         total.add(&sum);
         root_worker.merge(w);
-        let mut node = Node { name: d.mount.to_string_lossy().into(), sum: sum.into(), dir: true, kids };
+        let node = |name: &OsStr, kids| Node { name: name.to_string_lossy().into(), sum: sum.into(), dir: true, kids };
+        let kids = match home {
+            Some(h) => {
+                ctx.errors.fetch_add(1, Relaxed);
+                homes += 1;
+                // The folders on the way hold only what was read of them.
+                h.strip_prefix(&d.mount).into_iter().flatten().rev().fold(kids, |kids, n| vec![node(n, kids)])
+            }
+            None => kids,
+        };
+        let mut node = node(d.mount.as_os_str(), kids);
         node.sort_kids();
         trees.push(node);
+    }
+    if !disks.is_empty() && closed.len() == disks.len() && homes == 0 {
+        return Err(format!("Nothing could be read: every disk belongs to somebody else, and reading it would change when its folders were last used. {HINT}"));
     }
     // Everything is read again then.
     if ctx.missed_changes(&watch_path) {
@@ -1634,6 +1655,7 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
         ms: start.elapsed().as_millis() as u64,
         files: total.files,
         unreadable: ctx.errors.load(Relaxed),
+        closed,
         disks,
         ages: AgesOut { total: total.bytes, older: total.older },
         kinds,
@@ -1642,6 +1664,14 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
         ghosts: open.ghosts,
         trees,
     }));
+    Ok(())
+}
+
+const HINT: &str = "Allow passwordless sudo or add a sudo password for this server, or open a folder of your own.";
+
+/// The mount that `path` lies on.
+fn on_disk<'a>(mounts: &'a [system::Mount], path: &Path) -> Option<&'a PathBuf> {
+    mounts.iter().filter(|m| path.starts_with(&m.path)).max_by_key(|m| m.path.components().count()).map(|m| &m.path)
 }
 
 /// Most entries shown per folder in a close look. The rest is summed up by the page.
@@ -1655,9 +1685,15 @@ pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Out<'_>) + Sync) -> Re
     let mounts = system::mounts();
     let disks = system::disks(&mounts);
     // Windows drives, network folders and /proc are no disks of this server.
-    let on = mounts.iter().filter(|m| path.starts_with(&m.path)).max_by_key(|m| m.path.components().count());
-    if !on.is_some_and(|m| disks.iter().any(|d| d.mount == m.path)) {
+    if !on_disk(&mounts, path).is_some_and(|m| disks.iter().any(|d| d.mount == *m)) {
         return Err("This folder is not on a disk of this server.".into());
+    }
+    if let Err(e) = open_dir(path) {
+        return Err(match e.raw_os_error() {
+            Some(libc::EPERM) => format!("This folder belongs to somebody else, and reading it would change when it was last used. {HINT}"),
+            Some(libc::EACCES) => format!("This user may not open this folder. {HINT}"),
+            _ => format!("This folder could not be read: {e}"),
+        });
     }
     let start = Instant::now();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
@@ -2028,8 +2064,6 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
         r.unwrap();
         assert_eq!(seen, 1_000_000);
-        // A folder of somebody else still opens, only without that courtesy.
-        assert!(open_dir(Path::new("/")).is_some());
     }
 
     #[test]

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.2
+
+- Looking never changes an access date now, for no user and in no folder. What cannot be read that way is not read: folders and service files of others, when diskbroom runs without root on a disk that keeps access dates. Before, such a folder counted as read, as with `ls`.
+- A close look at such a folder says why it stays closed and what to do: use sudo, or open a folder of your own.
+- A scan without root starts at your home when the top of the disk is closed. The page and the terminal screen say that the result is not complete, how many folders stayed closed and on which disks. They say so too when root could not read a folder.
+- Cleanups stop when it is not known what services and cron jobs use, because one of their files could not be read. The reason names the file. **Without root this is now the normal case**, so a cleanup needs sudo. A version is also kept when the versions next to it could not be read.
+- A service file with text that is not valid UTF-8 is no longer ignored.
+
 ## 1.0.1
 
 - Fixed: a small file with an old date that grew while the watcher was restarted, not running, or had lost events could keep its old size for up to a day, in totals and in cleanup suggestions. The next scan now reads everything, and the one after that is quick again.
@@ -15,10 +23,6 @@
 - Fixed: a history that a full disk cut in the middle of a letter counted as empty. A first start on a full disk no longer blocks the next one.
 - Folders up to about 4,000 levels deep can be deleted. Before, it ended at about 500.
 - The first scan after the update reads everything once. Other programs that use `/api/servers/{id}/clean` have to send the `rev` of the scan they saw.
-
-Not done yet:
-
-- "Looking never changes an access date" holds for root and for a user's own files. A scan without root still changes the access date of folders and service files that belong to others, at most once a day on most disks (`relatime`). Run the scan as root, or with sudo, to avoid that. The planned change is to stop with a clear message at such a folder and to mark the result as incomplete.
 
 ## 1.0.0
 

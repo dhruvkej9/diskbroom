@@ -492,7 +492,8 @@ function serverPage(sv) {
     busy && jobBox(sv),
     sv.status.error && h('div', { className: 'note bad', role: 'alert' }, sv.status.error),
     last && cleaned(last),
-    m && ready && !m.root && h('div', { className: 'note warn' }, `This scan ran without root, so ${count(scan.unreadable)} folders stayed closed. Allow passwordless sudo or add a sudo password to see and clean everything.`),
+    m && ready && !m.root && h('div', { className: 'note warn' }, `This scan is not complete. It ran without root, so ${count(scan.unreadable)} folders stayed closed${scan.closed?.length ? ', and at most your own home was read on ' + scan.closed.join(', ') : ''}. Reading folders of others would change when they were last used. Allow passwordless sudo or add a sudo password to see and clean everything.`),
+    m && ready && m.root && scan.unreadable > 0 && h('div', { className: 'note warn' }, `${count(scan.unreadable)} folders could not be read, so the totals are not complete.`),
     m && ready && scan.wsl && h('div', { className: 'note' }, 'This is WSL. Windows drives such as /mnt/c are never scanned. Linux reuses the space you free. To give it back to Windows, run ', h('span', { className: 'mono' }, 'wsl --shutdown'), ' and then compact the virtual disk.'),
     m && !ready ? h('p', { className: 'dim' }, 'Loading the last scan') : !m ? !busy && h('div', { className: 'panel empty' }, h('h2', {}, 'Not scanned yet'), h('p', { className: 'dim' }, 'A scan reads file sizes at the lowest priority. It changes nothing.'), h('button', { className: 'btn main', onclick: startScan(sv) }, icon('scan'), 'Scan now'))
       : [summaryPanel(),
@@ -711,6 +712,7 @@ function placeBar({ at, node, look, lost }) {
     h('div', { className: 'crumbs', role: 'navigation', 'aria-label': 'Folder path' }, at.map((n, i) => [i > 1 || (i === 1 && at[0] !== '/') ? '/' : '', h('button', { onclick: () => enter(at.slice(0, i + 1)) }, n)]), node && h('span', { className: 'dim', style: { marginLeft: 'auto' } }, `${size(node.s)}, ${count(node.f)} files`)),
     lost ? h('div', { className: 'note warn' }, `${look.error}: ${at[0]} is not part of the last scan. `, scan.trees.map(t => h('button', { className: 'btn small', 'data-k': 'disk' + t.n, onclick: () => enter([t.n]) }, `Open ${t.n}`)))
       : look?.error ? h('div', { className: 'note warn' }, look.error, ' ', h('button', { className: 'btn small', onclick: () => { looks.delete(pathOf(at)); render(); } }, 'Try again'))
+      : look?.unreadable > 0 ? h('div', { className: 'note warn' }, `${count(look.unreadable)} folders in here could not be read, so the totals are not complete.${scan.root ? '' : ' With sudo everything can be read.'}`)
       : at.length > 1 && !look && h('p', { className: 'dim small', role: 'status' }, 'Reading every item in this folder')];
 }
 function folderTab() {

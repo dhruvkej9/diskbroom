@@ -427,9 +427,12 @@ impl Matcher {
         Matcher { mark: mark.finish(), homes, loose: find("home-loose").expect("rule is in the table"), by_name, by_folder, wild }
     }
 
-    /// Homes of root and of people (uid 1000 and up), from /etc/passwd.
+    /// Homes of root and of people (uid 1000 and up), from /etc/passwd. A user who may not read that without a trace
+    /// still knows their own.
     pub fn load() -> Self {
-        let passwd = crate::system::quiet_read("/etc/passwd").unwrap_or_default();
+        let passwd = crate::system::quiet_read("/etc/passwd").unwrap_or_else(|_| {
+            format!("me:x:{}:0::{}:", unsafe { libc::geteuid() }, std::env::var("HOME").unwrap_or_default())
+        });
         let mut homes: Vec<String> = passwd
             .lines()
             .filter_map(|l| {

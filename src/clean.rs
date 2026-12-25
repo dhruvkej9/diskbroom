@@ -168,15 +168,21 @@ impl Cleaner {
             if let Some(why) = rules::protected(path, &self.matcher.homes) {
                 return Err(why.into());
             }
-            if let Some(user) = self.open.user_of(path) {
-                return Err(format!("in use by {user}"));
+            if let Some(why) = self.open.holds(path) {
+                return Err(why);
             }
         } else {
             let r = rule.ok_or("unknown rule")?;
             if !rules::plain(path) || !self.matcher.check(r, path) {
                 return Err("this path no longer matches its rule".into());
             }
-            if !matches!(r.how, How::Older | How::Truncate) && let Some(why) = self.open.blocks(r, path) {
+            let why = match r.how {
+                How::Truncate => None,
+                // Open files are skipped one by one.
+                How::Older => self.open.unread.clone(),
+                _ => self.open.blocks(r, path),
+            };
+            if let Some(why) = why {
                 return Err(why);
             }
             if r.worktree {
@@ -243,15 +249,26 @@ impl Cleaner {
         Ok((s.freed, s.error))
     }
 
+    /// Also true when a version could not be read, because then nobody knows.
     fn is_newest(&self, path: &Path) -> bool {
-        let newest = |p: &Path| -> i64 {
+        let newest = |p: &Path| -> Result<i64, Error> {
             let own = std::fs::symlink_metadata(p).map_or(0, |m| m.mtime().max(m.ctime()));
-            let inner = system::names(p).into_iter().flatten().filter_map(|n| std::fs::symlink_metadata(p.join(n)).ok());
-            inner.map(|m| m.mtime().max(m.ctime())).fold(own, i64::max)
+            let inner = match system::names(p) {
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => vec![],
+                r => r?,
+            };
+            let inner = inner.into_iter().filter_map(|n| std::fs::symlink_metadata(p.join(n)).ok());
+            Ok(inner.map(|m| m.mtime().max(m.ctime())).fold(own, i64::max))
         };
-        let mine = newest(path);
-        let Some(dir) = path.parent() else { return true };
-        !system::names(dir).into_iter().flatten().map(|n| dir.join(n)).any(|p| p != path && newest(&p) > mine)
+        let newer = || -> Result<bool, Error> {
+            let (mine, dir) = (newest(path)?, path.parent().ok_or(ErrorKind::InvalidInput)?);
+            let mut newer = false;
+            for p in system::names(dir)?.into_iter().map(|n| dir.join(n)).filter(|p| p != path) {
+                newer |= newest(&p)? > mine;
+            }
+            Ok(newer)
+        };
+        !newer().unwrap_or(false)
     }
 }
 
@@ -321,6 +338,29 @@ mod tests {
         for (r, p) in [("dev-caches", home.join("docs")), ("nope", pip.clone()), ("custom", home.clone()), ("custom", "/etc/hosts".into())] {
             assert!(c.clean(&item(r, p, 0)).is_err());
         }
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn nothing_goes_while_services_are_unknown() {
+        let (home, mut c) = setup("unread");
+        let (pip, logs) = (home.join(".cache/pip/f"), home.join(".claude/debug/p/f"));
+        for f in [&pip, &logs] {
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, "x").unwrap();
+        }
+        c.now = i64::MAX / 2;
+        c.open.unread = Some("closed".into());
+        let picks = [("dev-caches", ".cache/pip", 0), ("custom", ".cache/pip", 0), ("ai-logs", ".claude/debug", 7)];
+        for (rule, path, days) in picks {
+            assert_eq!(c.clean(&item(rule, home.join(path), days)), Err("closed".into()), "{rule}");
+        }
+        assert!(pip.exists() && logs.exists());
+        c.open.unread = None;
+        for (rule, path, days) in picks {
+            assert!(c.clean(&item(rule, home.join(path), days)).is_ok(), "{rule}");
+        }
+        assert!(!pip.exists() && !logs.exists());
         fs::remove_dir_all(&home).unwrap();
     }
 

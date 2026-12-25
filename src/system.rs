@@ -10,7 +10,7 @@ use std::io::Read;
 use std::ops::Bound;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -137,33 +137,76 @@ pub fn os_name() -> String {
     format!("{} · {}", name.trim_matches('"'), std::env::consts::ARCH)
 }
 
-/// Service files and cron tables. What they start may not run right now. Each comes with its owner's home.
-fn planned() -> Vec<(String, String)> {
-    let mut files = vec![(String::new(), PathBuf::from("/etc/crontab"))];
-    let mut add = |home: &str, dir: PathBuf| {
-        files.extend(names(&dir).into_iter().flatten().map(|n| (home.to_string(), dir.join(n))));
+/// Service files and cron tables, each with its owner's home. What they start may not run right now.
+/// Also says why the list is not complete, if something is there that could not be read.
+fn planned() -> (Vec<(String, String)>, Option<String>) {
+    let mut unread = None;
+    let mut miss = |p: &Path, e: std::io::Error| {
+        // Nothing can be started from a file that is not there.
+        if !matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)) {
+            let why = if unsafe { libc::geteuid() } == 0 { e.to_string() } else { "only root can check it".into() };
+            unread.get_or_insert_with(|| format!("a service may use this, {} could not be read: {why}", p.display()));
+        }
     };
-    for d in ["/etc/systemd/system", "/etc/cron.d", "/var/spool/cron/crontabs"] {
-        add("", d.into());
+    // Without the list of users, their services are unknown.
+    if let Err(e) = quiet(Path::new("/etc/passwd"), 0) {
+        miss(Path::new("/etc/passwd"), e);
     }
-    for h in crate::rules::Matcher::load().homes {
-        add(&h, Path::new(&h).join(".config/systemd/user"));
+    let mut dirs: Vec<_> = ["/etc/systemd/system", "/etc/cron.d", "/var/spool/cron/crontabs"].map(|d| (String::new(), PathBuf::from(d))).into();
+    dirs.extend(crate::rules::Matcher::load().homes.into_iter().map(|h| (h.clone(), Path::new(&h).join(".config/systemd/user"))));
+    let mut files = vec![(String::new(), PathBuf::from("/etc/crontab"))];
+    for (home, dir) in dirs {
+        match names(&dir) {
+            Ok(all) => files.extend(all.into_iter().map(|n| (home.clone(), dir.join(n)))),
+            Err(e) => miss(&dir, e),
+        }
     }
-    let small = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() < 1 << 20);
-    files.into_iter().filter(|(_, p)| small(p)).filter_map(|(h, p)| Some((h, quiet_read(p).ok()?))).collect()
+    let mut texts = Vec::new();
+    for (home, p) in files {
+        let read = std::fs::metadata(&p).and_then(|m| match m.len() {
+            _ if !m.is_file() => Ok(String::new()),
+            0..=0xf_ffff => quiet_read(&p),
+            _ => Err(std::io::Error::other("larger than 1 MB")),
+        });
+        match read {
+            Ok(text) => texts.push((home, text)),
+            Err(e) => miss(&p, e),
+        }
+    }
+    (texts, unread)
 }
 
-/// Opens a file or folder without changing its access date: to look for what can go is not use. Linux allows that only
-/// to the owner and root. For others the date changes like with any program, at most once a day.
-fn quiet(path: &Path, flags: libc::c_int) -> std::io::Result<std::fs::File> {
-    let open = |more| std::fs::OpenOptions::new().read(true).custom_flags(flags | more).open(path);
-    open(libc::O_NOATIME).or_else(|e| if e.raw_os_error() == Some(libc::EPERM) { open(0) } else { Err(e) })
+/// Opens a file or folder so that reading it leaves its access date alone: to look for what can go is not use.
+/// Linux promises that only to the owner and root, or when the disk is mounted without access dates. Otherwise this is
+/// an `EPERM` error, and nothing was read.
+pub fn quiet_open(path: &CStr, flags: libc::c_int) -> std::io::Result<OwnedFd> {
+    let open = |more| {
+        let fd = unsafe { libc::open(path.as_ptr(), flags | libc::O_RDONLY | libc::O_CLOEXEC | more) };
+        if fd < 0 { Err(std::io::Error::last_os_error()) } else { Ok(unsafe { OwnedFd::from_raw_fd(fd) }) }
+    };
+    let refused = match open(libc::O_NOATIME) {
+        Err(e) if e.raw_os_error() == Some(libc::EPERM) => e,
+        r => return r,
+    };
+    // To open alone changes no date. The open file itself says how its disk is mounted.
+    let fd = open(0)?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    let known = unsafe { libc::fstatvfs(fd.as_raw_fd(), &mut s) } == 0;
+    if known && leaves_dates(s.f_flag, flags & libc::O_DIRECTORY != 0) { Ok(fd) } else { Err(refused) }
+}
+
+fn leaves_dates(mount: libc::c_ulong, dir: bool) -> bool {
+    mount & libc::ST_NOATIME != 0 || dir && mount & libc::ST_NODIRATIME != 0
+}
+
+fn quiet(path: &Path, flags: libc::c_int) -> std::io::Result<OwnedFd> {
+    quiet_open(&CString::new(path.as_os_str().as_bytes())?, flags)
 }
 
 pub fn quiet_read(path: impl AsRef<Path>) -> std::io::Result<String> {
-    let mut text = String::new();
-    quiet(path.as_ref(), libc::O_NONBLOCK)?.read_to_string(&mut text)?;
-    Ok(text)
+    let mut raw = Vec::new();
+    std::fs::File::from(quiet(path.as_ref(), libc::O_NONBLOCK)?).read_to_end(&mut raw)?;
+    Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
 /// The names in a folder. `std::fs::read_dir` would change its access date.
@@ -244,6 +287,8 @@ pub struct OpenFiles {
     /// A path is as the program sees it, which can differ inside a container. The number is the same everywhere.
     pub writing: IdSet,
     pub writing_dirs: IdSet,
+    /// Why some services are unknown. Then nothing counts as unused.
+    pub unread: Option<String>,
 }
 
 impl OpenFiles {
@@ -269,15 +314,16 @@ impl OpenFiles {
         let pids: Vec<String> = pids.filter(|p| p.bytes().all(|b| b.is_ascii_digit()) && *p != me).collect();
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
         let next = &AtomicUsize::new(0);
-        let texts = std::thread::scope(|s| {
+        let (texts, unread) = std::thread::scope(|s| {
             let texts = s.spawn(planned);
             // Kernel threads come first and cost nothing, so equal parts would leave most of the work to one thread.
             let parts: Vec<_> = (0..threads).map(|_| s.spawn(|| Self::of(std::iter::from_fn(|| pids.get(next.fetch_add(1, Relaxed))), writing))).collect();
             for p in parts {
                 o.merge(p.join().unwrap_or_default());
             }
-            texts.join().unwrap_or_default()
+            texts.join().unwrap_or_else(|_| (vec![], Some("services could not be read".into())))
         });
+        o.unread = unread;
         for (home, text) in texts {
             for t in text.replace("%h", &home).split(|c: char| c.is_whitespace() || "\"'=;,:|&<>()`".contains(c)) {
                 let t = t.trim_end_matches('/');
@@ -406,10 +452,14 @@ impl OpenFiles {
         id.map(|&id| self.names[id as usize].as_str())
     }
 
+    /// Why `path` must stay.
+    pub fn holds(&self, path: &Path) -> Option<String> {
+        self.user_of(path).map(|n| format!("in use by {n}")).or_else(|| self.unread.clone())
+    }
+
     /// For build output the whole project counts: Node closes its source files right after loading them.
     pub fn blocks(&self, rule: &Rule, path: &Path) -> Option<String> {
-        let scope = if rule.beside.is_empty() { path } else { path.parent()? };
-        self.user_of(scope).map(|n| format!("in use by {n}"))
+        self.holds(if rule.beside.is_empty() { path } else { path.parent()? })
     }
 }
 
@@ -718,6 +768,24 @@ mod tests {
         for p in ["/a/b", "/a/b-c/x/y", "/a/b-", "/sr", "/swa", "/z"] {
             assert_eq!(o.user_of(Path::new(p)), None, "{p}");
         }
+    }
+
+    #[test]
+    fn what_cannot_be_read_without_a_trace_stays_closed() {
+        for (mount, dir, ok) in [
+            (libc::ST_NOATIME, false, true),
+            (libc::ST_NOATIME, true, true),
+            (libc::ST_NODIRATIME, true, true),
+            (libc::ST_NODIRATIME, false, false),
+            (libc::ST_NOSUID | libc::ST_NODEV, true, false),
+        ] {
+            assert_eq!(leaves_dates(mount, dir), ok, "{mount} {dir}");
+        }
+        let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::statvfs(c"/etc".as_ptr(), &mut s) }, 0);
+        let mine = unsafe { libc::geteuid() } == std::fs::metadata("/etc").unwrap().uid() || unsafe { libc::geteuid() } == 0;
+        let got = quiet_open(c"/etc", libc::O_DIRECTORY).map(|_| ()).map_err(|e| e.raw_os_error());
+        assert_eq!(got, if mine || leaves_dates(s.f_flag, true) { Ok(()) } else { Err(Some(libc::EPERM)) });
     }
 
     #[test]

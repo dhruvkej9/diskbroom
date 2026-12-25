@@ -7,8 +7,8 @@
 /* An invented hub with one server. `result` is its scan, `posts` holds the cleanups that were asked for. */
 const calls = [], posts = [];
 let summary = { time: 123, rev: 'r1', host: 'h', os: 'o', root: true, ms: 1, files: 1, disks: [{ mount: '/', total: 100, used: 50, avail: 50 }], safe: 0, review: 0, cats: {} };
-let trees = [{ n: '/', s: 100, f: 3, a: 1, m: 1, c: [{ n: 'home', s: 90, f: 2, a: 1, m: 1, c: [] }] }], total = 100, groups = [], big = [], slow = null, seq = 1;
-const result = () => ({ time: summary.time, trees, total, groups, top: big, ghosts: [], kinds: [], ages: { total, older: [0, 0, 0, 0] }, disks: summary.disks });
+let trees = [{ n: '/', s: 100, f: 3, a: 1, m: 1, c: [{ n: 'home', s: 90, f: 2, a: 1, m: 1, c: [] }] }], total = 100, groups = [], big = [], slow = null, seq = 1, closed = {};
+const result = () => ({ time: summary.time, trees, total, groups, top: big, ghosts: [], kinds: [], ages: { total, older: [0, 0, 0, 0] }, disks: summary.disks, ...closed });
 window.fetch = async (url, o = {}) => {
   const path = url.replace(/^\/api\//, ''), answer = (v, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'content-type': 'application/json' } });
   calls.push(path);
@@ -16,8 +16,8 @@ window.fetch = async (url, o = {}) => {
   if (path.startsWith('events')) return new Promise((_, no) => o.signal?.addEventListener('abort', () => no(new Error('ended'))));
   if (path.endsWith('/scan')) { const v = result(); if (slow) await slow; return answer(v); }
   if (path.endsWith('/history')) return answer([]);
-  if (path.endsWith('/plan')) return answer({ keep: [], picks: [], growing: [] });
-  if (path.endsWith('/folder')) return answer({ node: { n: 'x', s: 1, f: 1, a: 1, m: 1, c: [] }, ages: { total: 1, older: [0, 0, 0, 0] }, kinds: [], top: [] });
+  if (path.endsWith('/plan')) return answer({ keep: [], picks: [], growing: [], tools: [], kept: [] });
+  if (path.endsWith('/folder')) return answer({ ...closed, node: { n: 'x', s: 1, f: 1, a: 1, m: 1, c: [] }, ages: { total: 1, older: [0, 0, 0, 0] }, kinds: [], top: [] });
   if (path.endsWith('/clean')) return new Promise((yes, no) => posts.push({ path, body: JSON.parse(o.body), yes: (v, s) => yes(answer(v, s)), no }));
   return answer({});
 };
@@ -95,12 +95,24 @@ async function tests() {
   check('another server ends the question', !$('dialog[open]').length && posts.length === 2, posts.length);
   await go('#/a/folders'); await wait(100); pickFiles(3); remove().click(); await wait(20); posts[2].yes({}); await wait(50);
   check('a new question after that works', posts[2].body.rev === 's3' && posts[2].body.items.length === 3 && !$('dialog[open]').length && !ui.picked.size, posts[2]?.body);
+
+  const note = () => $('main .note.warn').map(n => n.textContent).join(' ');
+  check('a complete scan has no warning', !note(), note());
+  closed = { root: true, unreadable: 2 }; await newer('u1');
+  check('folders that root could not read are counted', /2 folders could not be read/.test(note()), note());
+  closed = { root: false, unreadable: 3, closed: ['/', '/data'] }; summary = { ...summary, root: false }; await newer('u2');
+  check('a scan without root says what is missing and why', /not complete.*3 folders.*\/, \/data.*last used.*sudo/.test(note()), note());
+  await go('#/a/folders/%2F/home'); await until(() => /in here/.test(note()));
+  check('so does a close look', /3 folders in here could not be read/.test(note()), note());
+  groups = [{ id: 'dev-caches', cat: 'dev', title: 'Caches', why: 'w', safe: true, items: [{ path: '/c', size: 5, last: 1, blocked: 'a service may use this' }, { path: '/o', size: 5, older: [5, 5, 5], last: 1, blocked: 'a service may use this' }] }];
+  await newer('u3'); await go('#/a/clean'); $('main .ghead .open')[0]?.click(); await wait(50);
+  check('what a service may use cannot be picked, and the reason is there', $('main .items input:disabled').length === 2 && $('main .ghead input:disabled').length === 1 && (app.textContent.match(/Kept: a service may use this/g) || []).length === 2, app.textContent.slice(0, 900));
 }
 const errors = [];
 addEventListener('error', e => errors.push(e.message)); addEventListener('unhandledrejection', e => errors.push(String(e.reason)));
 tests().catch(e => lines.push('FAILED ' + e.stack)).then(() => {
   check('no error on the page', !errors.length, errors);
-  const good = lines.length === 26 && lines.every(l => l.startsWith('ok '));
+  const good = lines.length === 31 && lines.every(l => l.startsWith('ok '));
   document.body.replaceChildren(Object.assign(document.createElement('pre'), { textContent: ['', 'RESULT', ...lines, good ? 'all passed' : `not passed (${lines.length} checks)`, 'END', ''].join('\n') }));
 });
 </script>

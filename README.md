@@ -132,10 +132,10 @@ Linux reuses the space you free. Windows only gets it back when the virtual disk
 
 ## How it stays safe
 
-- A scan only reads. Nothing is deleted until you select it and confirm.
+- A scan only reads, and leaves even the access dates alone. Nothing is deleted until you select it and confirm.
 - **Safe** means the data comes back by itself or has no further use. Everything else is marked **Check first**.
 - The server checks every item again right before deleting. Paths that no longer match their rule are refused, and so are files and folders that changed or became a symlink since the scan.
-- Files and projects used by a running program, a systemd service or a cron job are left alone.
+- Files and projects used by a running program, a systemd service or a cron job are left alone. If a service or cron file cannot be read, nothing is cleaned. That is why cleaning needs root or sudo.
 - Folders that may belong to an installed program carry a warning.
 - Agent worktrees are only offered if git shows no uncommitted changes and no commits outside a branch.
 - Symlinks are never followed. Each disk is scanned on its own, and Windows and network drives not at all.

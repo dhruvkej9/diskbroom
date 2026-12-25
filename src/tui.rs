@@ -243,6 +243,10 @@ struct Scan {
     wsl: bool,
     root: bool,
     #[serde(default)]
+    unreadable: u64,
+    #[serde(default)]
+    closed: Vec<String>,
+    #[serde(default)]
     tracks_use: bool,
     groups: Vec<smart::Group>,
     kinds: Vec<Kind>,
@@ -297,8 +301,8 @@ enum Msg {
     Loaded(Key, Result<Box<Loaded>, String>),
     /// Suggestions of one server, by its id.
     Plan(String, Value),
-    /// A close look at one folder: the scan it belongs to, path, content.
-    Look(Key, String, Result<Vec<Tree>, String>),
+    /// A close look at one folder: the scan it belongs to, path, content and how many folders in it stayed closed.
+    Look(Key, String, Result<(Vec<Tree>, u64), String>),
     Hosts(Vec<Value>),
     /// The id of a new server.
     Added(Result<String, String>),
@@ -649,7 +653,10 @@ impl App {
                 }
                 self.data += 1;
                 match r {
-                    Ok(kids) => {
+                    Ok((kids, closed)) => {
+                        if closed > 0 {
+                            self.say(format!("{} folders in {path} could not be read, so its totals are not complete", count(closed)), false);
+                        }
                         self.looks.insert(path, kids);
                     }
                     Err(e) => {
@@ -976,6 +983,8 @@ impl App {
         #[derive(Deserialize)]
         struct Found {
             node: Option<Tree>,
+            #[serde(default)]
+            unreadable: u64,
             error: Option<String>,
         }
         self.looking = Some(path.clone());
@@ -985,7 +994,7 @@ impl App {
             let run = || {
                 let raw = c.call(&format!("servers/{}/folder", key.0), Some(&json!({"path": path})))?;
                 let f: Found = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-                f.node.and_then(|n| n.c).ok_or(f.error.unwrap_or_default())
+                f.node.and_then(|n| n.c).map(|c| (c, f.unreadable)).ok_or(f.error.unwrap_or_default())
             };
             Msg::Look(key.clone(), path.clone(), run())
         });
@@ -1522,7 +1531,10 @@ impl App {
                 facts.push("WSL: Windows drives are never scanned".into());
             }
             if !l.scan.root {
-                facts.push("no root access, partial view".into());
+                let home = if l.scan.closed.is_empty() { String::new() } else { format!(", only your home on {}", l.scan.closed.join(", ")) };
+                facts.push(format!("no root access, partial view, {} folders closed{home}", count(l.scan.unreadable)));
+            } else if l.scan.unreadable > 0 {
+                facts.push(format!("not complete, {} folders could not be read", count(l.scan.unreadable)));
             }
             if facts.is_empty() {
                 let tools: Vec<&str> = l.plan["tools"].as_array().into_iter().flatten().filter(|t| t["state"] == "active").filter_map(|t| t["name"].as_str()).take(4).collect();
@@ -2147,6 +2159,21 @@ mod tests {
     }
 
     #[test]
+    fn says_what_stayed_closed() {
+        let (mut a, _rx) = app();
+        let s = &mut a.loaded.as_mut().unwrap().scan;
+        (s.wsl, s.unreadable) = (false, 3);
+        assert!(screen(&mut a, 160, 40).contains("not complete, 3 folders could not be read"));
+        let s = &mut a.loaded.as_mut().unwrap().scan;
+        (s.root, s.closed) = (false, vec!["/".into(), "/data".into()]);
+        let text = screen(&mut a, 160, 40);
+        assert!(text.contains("partial view, 3 folders closed, only your home on /, /data"), "{text}");
+        let key = a.loaded.as_ref().unwrap().key.clone();
+        a.take(Msg::Look(key, "/home".into(), Ok((vec![], 2))));
+        assert!(screen(&mut a, 160, 40).contains("2 folders in /home could not be read"));
+    }
+
+    #[test]
     fn selects_ages_and_never_what_is_blocked() {
         let (mut a, _rx) = app();
         assert_eq!(a.basket.len(), 1);
@@ -2284,8 +2311,8 @@ mod tests {
     #[test]
     fn answers_about_another_server_change_nothing() {
         let (mut a, _rx) = app();
-        a.take(Msg::Look(("b".into(), a.loaded.as_ref().unwrap().key.1.clone()), "/home".into(), Ok(vec![])));
-        a.take(Msg::Look(("a".into(), "older".into()), "/home".into(), Ok(vec![])));
+        a.take(Msg::Look(("b".into(), a.loaded.as_ref().unwrap().key.1.clone()), "/home".into(), Ok((vec![], 0))));
+        a.take(Msg::Look(("a".into(), "older".into()), "/home".into(), Ok((vec![], 0))));
         a.take(Msg::Plan("b".into(), json!({"picks": [], "keep": ["/home/u/.npm"]})));
         assert!(a.looks.is_empty() && a.kept.is_empty() && a.basket.len() == 1);
     }

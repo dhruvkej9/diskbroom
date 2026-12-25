@@ -71,7 +71,7 @@ Linux notes when a file is opened (`relatime`, at most once a day). That is bett
 | 90% of the files unchanged for a month were opened in the last 7 days (at least 20 files) | Change time. A backup or a search read them, a program opens only some |
 | Folders of old versions and backups, where the newest stays | Change time. A text search opens a part of every version. A version that is itself a file still counts by its open date |
 
-A scan opens folders with `O_NOATIME`, so it leaves their access dates alone. Without root this works only for the user's own folders. Folders of others then get a new access date, as with `ls`, at most once a day: to skip them would leave nothing to scan, because `/` itself belongs to root. Service files are read the same way (`system::quiet`). Those dates never count as use, only the dates of files do.
+Looking leaves these dates alone, see [access-dates.md](access-dates.md).
 
 ## What is in use
 
