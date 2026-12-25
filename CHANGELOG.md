@@ -16,6 +16,10 @@
 - Folders up to about 4,000 levels deep can be deleted. Before, it ended at about 500.
 - The first scan after the update reads everything once. Other programs that use `/api/servers/{id}/clean` have to send the `rev` of the scan they saw.
 
+Not done yet:
+
+- "Looking never changes an access date" holds for root and for a user's own files. A scan without root still changes the access date of folders and service files that belong to others, at most once a day on most disks (`relatime`). Run the scan as root, or with sudo, to avoid that. The planned change is to stop with a clear message at such a folder and to mark the result as incomplete.
+
 ## 1.0.0
 
 Scans:
