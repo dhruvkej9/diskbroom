@@ -429,7 +429,7 @@ impl Matcher {
 
     /// Homes of root and of people (uid 1000 and up), from /etc/passwd.
     pub fn load() -> Self {
-        let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+        let passwd = crate::system::quiet_read("/etc/passwd").unwrap_or_default();
         let mut homes: Vec<String> = passwd
             .lines()
             .filter_map(|l| {

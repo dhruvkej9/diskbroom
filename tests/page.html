@@ -7,8 +7,8 @@
 /* An invented hub with one server. `result` is its scan, `posts` holds the cleanups that were asked for. */
 const calls = [], posts = [];
 let summary = { time: 123, rev: 'r1', host: 'h', os: 'o', root: true, ms: 1, files: 1, disks: [{ mount: '/', total: 100, used: 50, avail: 50 }], safe: 0, review: 0, cats: {} };
-let trees = [{ n: '/', s: 100, f: 3, a: 1, m: 1, c: [{ n: 'home', s: 90, f: 2, a: 1, m: 1, c: [] }] }], total = 100, slow = null, seq = 1;
-const result = () => ({ time: summary.time, trees, total, groups: [], top: [], ghosts: [], kinds: [], ages: { total, older: [0, 0, 0, 0] }, disks: summary.disks });
+let trees = [{ n: '/', s: 100, f: 3, a: 1, m: 1, c: [{ n: 'home', s: 90, f: 2, a: 1, m: 1, c: [] }] }], total = 100, groups = [], big = [], slow = null, seq = 1;
+const result = () => ({ time: summary.time, trees, total, groups, top: big, ghosts: [], kinds: [], ages: { total, older: [0, 0, 0, 0] }, disks: summary.disks });
 window.fetch = async (url, o = {}) => {
   const path = url.replace(/^\/api\//, ''), answer = (v, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'content-type': 'application/json' } });
   calls.push(path);
@@ -84,7 +84,14 @@ async function tests() {
   check('a newer scan ends the question', !$('dialog[open]').length && posts.length === 2, posts.length);
   pickFiles(2); summary = { ...summary, rev: 's3' }; state.servers[0].summary = summary; remove().click(); await wait(50);
   check('also when its result is still on the way', !$('dialog[open]').length && posts.length === 2, posts.length);
-  await refresh(); pickFiles(2); await go('#/ab/folders');
+  await refresh();
+  const sample = size => ({ path: '/data/sample', size, last: 1 }), rule = size => ({ id: 'dev-caches', cat: 'dev', title: 'Caches', why: 'w', safe: true, items: [{ path: '/c', size, last: 1 }] });
+  for (const [what, now] of [['changed or replaced', [sample(9999)]], ['deleted', []]]) {
+    big = [sample(100)]; groups = [rule(5)]; await newer('p' + what); pick(CUSTOM, scan.top[0], true); pick(scan.groups[0], scan.groups[0].items[0], true);
+    big = now; groups = [rule(6)]; await newer('q' + what);
+    check(`a file picked by hand and then ${what} has to be picked again`, selection().map(p => p.it.path + p.it.size).join() === '/c6', selection());
+  }
+  ui.picked.clear(); summary = { ...summary, rev: 's3' }; await refresh(); pickFiles(2); await go('#/ab/folders');
   check('another server ends the question', !$('dialog[open]').length && posts.length === 2, posts.length);
   await go('#/a/folders'); await wait(100); pickFiles(3); remove().click(); await wait(20); posts[2].yes({}); await wait(50);
   check('a new question after that works', posts[2].body.rev === 's3' && posts[2].body.items.length === 3 && !$('dialog[open]').length && !ui.picked.size, posts[2]?.body);
@@ -93,7 +100,7 @@ const errors = [];
 addEventListener('error', e => errors.push(e.message)); addEventListener('unhandledrejection', e => errors.push(String(e.reason)));
 tests().catch(e => lines.push('FAILED ' + e.stack)).then(() => {
   check('no error on the page', !errors.length, errors);
-  const good = lines.length === 24 && lines.every(l => l.startsWith('ok '));
+  const good = lines.length === 26 && lines.every(l => l.startsWith('ok '));
   document.body.replaceChildren(Object.assign(document.createElement('pre'), { textContent: ['', 'RESULT', ...lines, good ? 'all passed' : `not passed (${lines.length} checks)`, 'END', ''].join('\n') }));
 });
 </script>

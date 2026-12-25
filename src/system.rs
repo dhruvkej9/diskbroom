@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::io::Read;
 use std::ops::Bound;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -132,7 +132,7 @@ pub fn hostname() -> String {
 }
 
 pub fn os_name() -> String {
-    let text = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let text = quiet_read("/etc/os-release").unwrap_or_default();
     let name = text.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).unwrap_or("Linux");
     format!("{} · {}", name.trim_matches('"'), std::env::consts::ARCH)
 }
@@ -141,7 +141,7 @@ pub fn os_name() -> String {
 fn planned() -> Vec<(String, String)> {
     let mut files = vec![(String::new(), PathBuf::from("/etc/crontab"))];
     let mut add = |home: &str, dir: PathBuf| {
-        files.extend(std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| (home.to_string(), e.path())));
+        files.extend(names(&dir).into_iter().flatten().map(|n| (home.to_string(), dir.join(n))));
     };
     for d in ["/etc/systemd/system", "/etc/cron.d", "/var/spool/cron/crontabs"] {
         add("", d.into());
@@ -150,7 +150,46 @@ fn planned() -> Vec<(String, String)> {
         add(&h, Path::new(&h).join(".config/systemd/user"));
     }
     let small = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() < 1 << 20);
-    files.into_iter().filter(|(_, p)| small(p)).filter_map(|(h, p)| Some((h, std::fs::read_to_string(p).ok()?))).collect()
+    files.into_iter().filter(|(_, p)| small(p)).filter_map(|(h, p)| Some((h, quiet_read(p).ok()?))).collect()
+}
+
+/// Opens a file or folder without changing its access date: to look for what can go is not use. Linux allows that only
+/// to the owner and root. For others the date changes like with any program, at most once a day.
+fn quiet(path: &Path, flags: libc::c_int) -> std::io::Result<std::fs::File> {
+    let open = |more| std::fs::OpenOptions::new().read(true).custom_flags(flags | more).open(path);
+    open(libc::O_NOATIME).or_else(|e| if e.raw_os_error() == Some(libc::EPERM) { open(0) } else { Err(e) })
+}
+
+pub fn quiet_read(path: impl AsRef<Path>) -> std::io::Result<String> {
+    let mut text = String::new();
+    quiet(path.as_ref(), libc::O_NONBLOCK)?.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// The names in a folder. `std::fs::read_dir` would change its access date.
+pub fn names(dir: &Path) -> std::io::Result<Vec<OsString>> {
+    let fd = quiet(dir, libc::O_DIRECTORY)?.into_raw_fd();
+    let d = unsafe { libc::fdopendir(fd) };
+    if d.is_null() {
+        let e = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(e);
+    }
+    let mut all = Vec::new();
+    let end = loop {
+        // The end and an error look the same, except for the error number.
+        unsafe { *libc::__errno_location() = 0 };
+        let e = unsafe { libc::readdir(d) };
+        if e.is_null() {
+            break std::io::Error::last_os_error();
+        }
+        let name = unsafe { CStr::from_ptr((*e).d_name.as_ptr()) }.to_bytes();
+        if name != b"." && name != b".." {
+            all.push(OsStr::from_bytes(name).to_owned());
+        }
+    };
+    unsafe { libc::closedir(d) };
+    if end.raw_os_error() == Some(0) { Ok(all) } else { Err(end) }
 }
 
 /// Without doubled or trailing slashes, so that equal paths have equal bytes.
@@ -414,14 +453,9 @@ fn parse_size(s: &str) -> u64 {
     (n * mul) as u64
 }
 
-fn dir_size(p: &str) -> u64 {
-    let Ok(rd) = std::fs::read_dir(p) else { return 0 };
-    rd.flatten()
-        .filter_map(|e| {
-            let m = e.metadata().ok()?;
-            Some(if m.is_dir() { dir_size(e.path().to_str()?) } else { m.blocks() * 512 })
-        })
-        .sum()
+fn dir_size(p: impl AsRef<Path>) -> u64 {
+    let size = |p: PathBuf| std::fs::symlink_metadata(&p).map_or(0, |m| if m.is_dir() { dir_size(p) } else { m.blocks() * 512 });
+    names(p.as_ref()).into_iter().flatten().map(|n| size(p.as_ref().join(n))).sum()
 }
 
 fn docker_df_from(text: &str, kind: &str) -> Option<(u64, String)> {
@@ -704,6 +738,24 @@ mod tests {
             assert!(o.user_of(p).is_some() && o.writing.contains(&(m.dev(), m.ino())), "{p:?}");
         }
         maps.into_iter().for_each(|m| assert_eq!(unsafe { libc::munmap(m, 4096) }, 0));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn looking_leaves_access_dates_alone() {
+        let d = std::env::temp_dir().join(format!("diskbroom-quiet-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("in")).unwrap();
+        std::fs::write(d.join("in/a.service"), "ExecStart=/srv/run").unwrap();
+        let all = [d.join("in/a.service"), d.join("in"), d.clone()];
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(100 * 86400);
+        for p in &all {
+            std::fs::File::open(p).unwrap().set_times(std::fs::FileTimes::new().set_accessed(old)).unwrap();
+        }
+        let dates = || all.each_ref().map(|p| std::fs::metadata(p).map(|m| (m.atime(), m.atime_nsec(), m.ctime(), m.ctime_nsec())).unwrap());
+        let before = dates();
+        assert_eq!((quiet_read(&all[0]).unwrap().as_str(), names(&d).unwrap()), ("ExecStart=/srv/run", vec!["in".into()]));
+        assert!(dir_size(&d) > 0 && names(&all[0]).is_err());
+        assert_eq!(before, dates());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

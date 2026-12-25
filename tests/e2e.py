@@ -265,6 +265,32 @@ def cleaning(hub, sid):
     check("letting go works", hub.api(f"servers/{sid}/keep", {"rule": "", "path": kept, "on": False})[1]["keep"] == [] and not any(hub.clean(sid, ("dev-node-modules", kept, 0))))
 
 
+def dates(hub, sid):
+    """Looking is not use: no scan and no close look may change an access date."""
+    put("/etc/systemd/system/job.service", b"[Service]\nExecStart=/home/u/work/run.sh\n")
+    put(HOME + "/.config/systemd/user/own.service", b"[Service]\nExecStart=%h/run.sh\n")
+    put("/etc/cron.d/job", b"0 0 * * * root /srv/job\n")
+    put("/etc/crontab", b"")
+    old, seen = time.time() - 100 * DAY, {}
+    for base in ["/etc", HOME]:
+        for d, _, names in os.walk(real(base)):
+            if "/.local/share/diskbroom" not in d and "/.cache" not in d:
+                seen.update((os.path.join(d, n), 0) for n in names + ["."])
+    for p in seen:
+        os.utime(p, (old, os.lstat(p).st_mtime), follow_symlinks=False)
+    state = lambda: {p: (os.lstat(p).st_atime_ns, os.lstat(p).st_ctime_ns) for p in seen}
+    # A folder that is read here gets its date changed here. Nothing is listed between the two.
+    before = state()
+    for full in [True, False]:
+        hub.api(f"servers/{sid}/scan", {"full": full})
+        assert not hub.idle(sid)["status"]["error"]
+        now = state()
+        check(f"a {'full' if full else 'quick'} scan leaves {len(seen)} access dates alone", now == before, [(p, before[p], now[p]) for p in seen if now[p] != before[p]][:5])
+    status, look = hub.api(f"servers/{sid}/folder", {"path": HOME + "/work"})
+    now = state()
+    check("a close look does too", status == 200 and look["ages"]["total"] > 0 and now == before, [p for p in seen if now[p] != before[p]][:5])
+
+
 def two_people(hub, sid):
     """One confirms a selection while another one changes what it was based on."""
     path = HOME + "/work/two/fixture.bin"
@@ -406,6 +432,7 @@ def inside(binary):
     secrets(hub)
     no_login("/data/open")
     cleaning(hub, sid)
+    dates(hub, sid)
     two_people(hub, sid)
     hub = killed(hub, sid)
     damaged(hub, sid)

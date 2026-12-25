@@ -7,7 +7,8 @@
 - Fixed: a scan in normal mode between two in incremental mode could hide a change from the second. A clock that was ahead can no longer make a saved scan last for longer than a day.
 - Fixed: a program that has a file mapped whose name is not valid text lost the protection of its other mapped files.
 - A cleanup is refused when a newer scan exists or when somebody else kept one of its items after it was picked. A running scan goes on then. Two taps on "Delete" send one request.
-- The question before a cleanup lists every path. It closes when a newer scan arrives.
+- The question before a cleanup lists every path. It closes when a newer scan arrives, and what was picked by hand has to be picked again.
+- Reading service files, folders of old versions and probed folders leaves their access dates alone, as the scan does already.
 - Nothing can be marked "always keep" while a cleanup runs, because it may already be gone.
 - Fixed: two scans that end in the same second no longer show the result of the first.
 - Fixed: a saved link to a disk that is no longer mounted showed the folders of another disk under its path.

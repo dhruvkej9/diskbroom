@@ -53,7 +53,7 @@ find "$root/data/quiet" -exec touch -d "200 days ago" {} +
 look() { chroot "$root" /diskbroom agent folder <<< "{\"path\":\"$1\"}" | tail -1 | jq .ages.total; }
 close() { # NAME PATH: a close look has to say the same as one without anything saved
   local seen real; seen=$(look "$2"); mv "$root/var/cache/diskbroom/folders" "$tmp/folders"; real=$(look "$2"); mv "$tmp/folders" "$root/var/cache/diskbroom/folders"
-  [ "$seen" = "$real" ] && [ "$real" -gt 0 ] || { echo "FAILED: $1: $seen, the disk has $real"; exit 1; }
+  if [ "$seen" != "$real" ] || [ "$real" -le 0 ]; then echo "FAILED: $1: $seen, the disk has $real"; exit 1; fi
   echo "ok $1"
 }
 
@@ -148,7 +148,7 @@ while not os.path.exists(sys.argv[2] + "/go2"): time.sleep(.02)
 m[:] = b"x" * len(m); m.flush()
 open(sys.argv[2] + "/done2", "w").close(); time.sleep(60)' "$home/names/map" "$tmp/turn" & mapper=$!
 turn ready2; scan full > /dev/null; touch "$tmp/turn/go2"; turn done2
-close "a close look at a mapped file" "$(sed "s|^$root||" <<< "$home")"
+close "a close look at a mapped file" "${home#"$root"}"
 kill "$mapper"; wait "$mapper" 2> /dev/null || true
 
 before=$(session)

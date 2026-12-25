@@ -26,12 +26,12 @@ sequenceDiagram
 | The service starts again | Every result gets a new name, so pages load it again |
 | A service before 1.0.1 | The page and the terminal screen go by the time of the scan |
 
-The question in the web page holds exactly what it lists: items, age limits, server and `rev`. It closes when a newer scan arrives or another server is opened. The button is switched off before the request leaves. Without an answer the question closes too, because nobody knows if the cleanup started.
+The question in the web page holds exactly what it lists: items, age limits, server and `rev`. It closes when a newer scan arrives or another server is opened. Things picked by hand then have to be picked again: the scan has no check for them, and another file can have the same path. Suggestions stay picked, with their new sizes. The button is switched off before the request leaves. Without an answer the question closes too, because nobody knows if the cleanup started.
 
 A link to a disk that is not part of the scan says "Mount unavailable" and offers the disks that are there. It shows no rows, so nothing can be picked under a wrong path.
 
 | Test | What it covers |
 |---|---|
-| `tests/page.sh` | The real page in Chrome with an invented service: 24 checks on old links, scans in the same second, slow answers, two taps, lost answers |
+| `tests/page.sh` | The real page in Chrome with an invented service: 26 checks on old links, scans in the same second, slow answers, two taps, lost answers |
 | `two_people` in `tests/e2e.py` | The real service: older or missing `rev`, a kept item, a running scan, six requests at once, one sent again |
 | `a_scan_in_the_same_second_is_loaded_and_ends_an_open_question` in `src/tui.rs` | The terminal screen |

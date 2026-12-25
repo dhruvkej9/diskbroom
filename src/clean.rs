@@ -129,8 +129,7 @@ impl Sweep<'_> {
             unsafe { libc::fchmod(raw, own.st_mode & 0o7777 | 0o700) };
         }
         let (mut all, mut any) = (true, false);
-        for e in std::fs::read_dir(format!("/proc/self/fd/{raw}"))? {
-            let name = e?.file_name();
+        for name in system::names(Path::new(&format!("/proc/self/fd/{raw}")))? {
             let child = path.join(&name);
             // A mount point must never be crossed, not even one from the same disk.
             let s = stat(raw, &name);
@@ -247,12 +246,12 @@ impl Cleaner {
     fn is_newest(&self, path: &Path) -> bool {
         let newest = |p: &Path| -> i64 {
             let own = std::fs::symlink_metadata(p).map_or(0, |m| m.mtime().max(m.ctime()));
-            let inner = std::fs::read_dir(p).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok());
+            let inner = system::names(p).into_iter().flatten().filter_map(|n| std::fs::symlink_metadata(p.join(n)).ok());
             inner.map(|m| m.mtime().max(m.ctime())).fold(own, i64::max)
         };
         let mine = newest(path);
-        let all = path.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten();
-        !all.map(|e| e.path()).any(|p| p != path && newest(&p) > mine)
+        let Some(dir) = path.parent() else { return true };
+        !system::names(dir).into_iter().flatten().map(|n| dir.join(n)).any(|p| p != path && newest(&p) > mine)
     }
 }
 

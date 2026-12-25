@@ -294,7 +294,7 @@ struct Loaded {
 enum Msg {
     Input(Event),
     State(Result<Value, String>),
-    Loaded(Result<Box<Loaded>, String>),
+    Loaded(Key, Result<Box<Loaded>, String>),
     /// Suggestions of one server, by its id.
     Plan(String, Value),
     /// A close look at one folder: the scan it belongs to, path, content.
@@ -619,7 +619,7 @@ impl App {
                 let history = c.get(&format!("servers/{}/history", key.0))?.as_array().cloned().unwrap_or_default();
                 Ok(Box::new(Loaded { key: key.clone(), scan, plan, history }))
             };
-            Msg::Loaded(run())
+            Msg::Loaded(key.clone(), run())
         });
     }
 
@@ -689,10 +689,12 @@ impl App {
                 }
             }
             Msg::State(Err(e)) => self.say(e, false),
-            Msg::Loaded(r) => {
+            // A slow answer about another server or an older scan.
+            Msg::Loaded(key, _) if self.loading.as_ref() != Some(&key) => {}
+            Msg::Loaded(_, r) => {
                 self.loading = None;
                 match r {
-                    Ok(l) if l.key.0 == self.id() => {
+                    Ok(l) => {
                         // A new scan of the same server keeps what was selected by hand.
                         let again = self.loaded.replace(l).is_some();
                         self.looks.clear();
@@ -708,7 +710,6 @@ impl App {
                         while self.here().is_none() && self.at.pop().is_some() {}
                         self.look();
                     }
-                    Ok(_) => self.load(),
                     Err(e) => self.say(e, false),
                 }
             }
@@ -789,7 +790,8 @@ impl App {
         let smart: HashMap<_, _> = self.smart_picks().into_iter().map(|(p, _)| ((p.rule.clone(), p.path.clone()), p)).collect();
         self.basket = old.into_iter().filter_map(|(k, p)| {
             let fresh = match now.get(&(k.0.as_str(), k.1.as_str())) {
-                _ if k.0 == "custom" => Some(p),
+                // The scan has no check for these: the file can be another one by now, so it has to be picked again.
+                _ if k.0 == "custom" => None,
                 Some((g, i)) => self.item_pick(g, i, DAYS.iter().position(|d| *d == p.days).unwrap_or(self.days)),
                 None => smart.get(&k).cloned(),
             };
@@ -2100,8 +2102,12 @@ mod tests {
         let pick = json!({"rule": "dev-caches", "cat": "dev", "path": "/home/u/.npm", "title": "Caches", "safe": true, "days": 0, "size": 5_000_000, "on": true, "reasons": ["large"]});
         let history = vec![json!({"t": "scan", "time": t - 9999, "used": 80_000_000_000u64}), json!({"t": "clean", "time": t - 99, "freed": 5, "items": [1]}), json!({"t": "scan", "time": t, "used": 90_000_000_000u64})];
         let loaded = Loaded { key: ("a".into(), t.to_string()), scan: serde_json::from_value(scan).unwrap(), plan: json!({"picks": [pick], "keep": [], "growing": []}), history };
-        app.take(Msg::Loaded(Ok(Box::new(loaded))));
+        arrive(&mut app, Box::new(loaded));
         (app, rx)
+    }
+    fn arrive(a: &mut App, l: Box<Loaded>) {
+        a.loading = Some(l.key.clone());
+        a.take(Msg::Loaded(l.key.clone(), Ok(l)));
     }
     fn press(a: &mut App, keys: &str) {
         for c in keys.chars() {
@@ -2291,7 +2297,13 @@ mod tests {
         assert_eq!(a.loading, Some(("a".into(), "r2".into())));
         let mut l = app().0.loaded.take().unwrap();
         l.key.1 = "r2".into();
-        a.take(Msg::Loaded(Ok(l)));
+        a.basket.insert(("custom".into(), "/home/u/big".into()), hand("/home/u/big", 7));
+        // The older answer comes last, or fails late.
+        a.take(Msg::Loaded(("a".into(), "r1".into()), Err("late".into())));
+        assert!(a.loading.is_some() && a.toast.is_none());
+        a.take(Msg::Loaded(l.key.clone(), Ok(l)));
+        a.take(Msg::Loaded(("a".into(), "r1".into()), Ok(app().0.loaded.take().unwrap())));
+        assert_eq!(a.loaded.as_ref().unwrap().key.1, "r2");
         a.load();
         assert!(a.popup.is_none() && a.loading.is_none() && a.basket.len() == 1);
     }
@@ -2305,7 +2317,7 @@ mod tests {
         assert_eq!(days(&a), Some((7, 8)));
         let mut l = b.loaded.take().unwrap();
         l.plan["picks"] = json!([{"rule": "ai-logs", "cat": "ai", "path": "/tmp/claude-1", "title": "Logs", "safe": true, "days": 30, "size": 6, "on": true, "reasons": []}]);
-        a.take(Msg::Loaded(Ok(l)));
+        arrive(&mut a, l);
         assert_eq!(days(&a), Some((7, 8)));
     }
 

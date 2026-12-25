@@ -169,11 +169,13 @@ async function loadScan() {
   /* An open question was about the older scan. */
   const asked = document.querySelector('dialog.clean[open]');
   if (asked) { asked.close(); toast('There is a newer scan. Look at the selection again.'); }
-  /* A selection made while a scan was running stays. */
+  /* A selection made while a scan was running stays, with the new sizes. What was picked by hand has no check in the
+     scan and can be another file by now, so it has to be picked again. */
   if (same) for (const { g, it } of before) {
-    const group = g.id === 'custom' ? g : scan.groups.find(x => x.id === g.id), item = g.id === 'custom' ? it : group?.items.find(x => x.path === it.path);
+    const group = scan.groups.find(x => x.id === g.id), item = group?.items.find(x => x.path === it.path);
     if (item) pick(group, item, true);
   }
+  if (same && !asked && before.some(p => p.g.id === 'custom')) toast('There is a newer scan. Pick single files and folders again.');
   if (key) markKept();
   if (same && history.at(-2)?.t === 'clean') toast(`Cleanup done, freed ${size(history.at(-2).freed)}`);
 }
