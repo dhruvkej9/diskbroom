@@ -348,6 +348,8 @@ impl DirtySet {
         if session_id != cache_watch_id || data.len() != HEADER_LEN + disks * 8 + (dirs + files) * ENTRY_LEN || !alive(path) {
             return None;
         }
+        // A list older than the cache cannot be: then nothing can be trusted to be seen.
+        let since = if since <= stamp { since } else { 0 };
         let disk_list = (0..disks).map(|i| num(HEADER_LEN + i * 8)).collect();
         let entry = |i: usize| {
             let at = HEADER_LEN + disks * 8 + i * ENTRY_LEN;
@@ -356,11 +358,11 @@ impl DirtySet {
         Some(DirtySet {
             session: session_id,
             disks: disk_list,
-            dirs: (0..dirs).map(entry).collect(),
-            files: (dirs..dirs + files).map(entry).collect(),
+            // Of a long session most entries were seen by an earlier scan.
+            dirs: (0..dirs).map(entry).filter(|e| e.1 > since).collect(),
+            files: (dirs..dirs + files).map(entry).filter(|e| e.1 & !ALONE > since).collect(),
             stamp,
-            // A list older than the cache cannot be: then nothing can be trusted to be seen.
-            since: if since <= stamp { since } else { 0 },
+            since,
         })
     }
 

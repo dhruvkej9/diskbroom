@@ -1,6 +1,6 @@
 # Speed next to other tools
 
-Measured on 2026-12-24 with `bench/suite`, the released diskbroom 1.0.0 and GitHub's hosted machines, which anybody can use (the `bench` workflow). Every single run is in `bench/results/`. Lower is better.
+Measured on 2026-12-24 with `bench/suite`, the released diskbroom 1.0.0 and GitHub's hosted machines, which anybody can use (the `bench` workflow). Every single run is in `bench/results/`. Lower is better. What changed in 1.0.3: [quick scans](#quick-scans) and [folder scans](#folder-scans-in-103).
 
 ## In short
 
@@ -195,7 +195,39 @@ Quick scans reuse saved data, so they are not part of this comparison. On an ARM
 | 0.8.0 | 0.37 s | 0.46 s | 0.68 s |
 | 1.0.0 | 0.20 s | 0.21 s | 0.36 s |
 
+1.0.3 against 1.0.2 on GitHub's machines, the whole disk, 31 pairs in random order ([raw runs](../../bench/results), `1.0.3-quick-*`), median and 95th percentile:
+
+| | Files | Time | CPU | Peak memory | 1.0.3 faster in |
+|---|---|---|---|---|---|
+| x86-64, 1.0.2 | 991,000 | 50.9 ms, 78.4 | 172.9 ms, 175.4 | 27.7 MB | |
+| x86-64, 1.0.3 | 991,000 | 26.6 ms, 63.1 | 80.4 ms, 82.3 | 25.3 MB | 28 of 31 |
+| ARM64, 1.0.2 | 614,000 | 15.3 ms, 17.6 | 44.4 ms, 46.6 | 15.1 MB | |
+| ARM64, 1.0.3 | 614,000 | 9.9 ms, 10.6 | 25.1 ms, 26.6 | 14.8 MB | 31 of 31 |
+
+Five quick scans of each were compared with a full one right after: the same bytes, the same suggestions and the same protection every time.
+
+On the ARM64 server in use the gain is smaller, 0.259 s to 0.213 s, because hundreds of programs run there and finding their open files takes a third of the time.
+
 Where the time goes and what the memory is: [incremental scan](incremental-scan.md#cost).
+
+## Folder scans in 1.0.3
+
+A close look at a folder is as fast as before. Same machines, 31 warm and 15 cold rounds in random order (`1.0.3-folders-*`), median time / CPU in ms and peak memory in MB:
+
+| | x86-64: 1.0.2 | 1.0.3 | du | ncdu | ARM64: 1.0.2 | 1.0.3 | du | ncdu |
+|---|---|---|---|---|---|---|---|---|
+| 300 folders deep, 30K files | 60 / 60 / 4.4 | 61 / 60 / 4.5 | 60 / 60 / 3.8 | 62 / 62 / 2.9 | 22 / 22 / 4.1 | 22 / 22 / 4.2 | 24 / 24 / 7.2 | 26 / 26 / 2.6 |
+| 3,000 folders, 30K files | 30 / 100 / 3.5 | 30 / 100 / 3.8 | 86 / 86 / 2.9 | 87 / 87 / 2.3 | 12 / 38 / 3.3 | 12 / 38 / 3.3 | 34 / 34 / 2.4 | 36 / 36 / 2.1 |
+| nearly all in one branch, 26K files | 28 / 96 / 3.0 | 28 / 96 / 3.0 | 89 / 89 / 2.6 | 88 / 88 / 2.3 | 11 / 36 / 2.7 | 11 / 36 / 2.7 | 35 / 35 / 2.3 | 36 / 36 / 2.0 |
+| 1,000 folders, 150K files | 90 / 339 / 4.6 | 89 / 338 / 4.6 | 276 / 276 / 2.5 | 296 / 296 / 2.3 | 33 / 122 / 5.1 | 33 / 121 / 5.1 | 121 / 121 / 2.1 | 137 / 137 / 2.0 |
+| one folder, 30K files | 20 / 69 / 2.9 | 20 / 68 / 2.9 | 66 / 66 / 10.8 | 59 / 59 / 2.6 | 8 / 25 / 2.6 | 8 / 25 / 2.7 | 27 / 27 / 10.1 | 27 / 27 / 2.3 |
+| cold: 300 deep | 312 / 202 / 4.2 | 308 / 202 / 4.3 | 294 / 204 / 3.8 | 321 / 208 / 2.9 | 125 / 76 / 4.1 | 124 / 76 / 4.3 | 129 / 81 / 7.3 | 132 / 83 / 2.5 |
+| cold: 1,000 folders | 591 / 1317 / 4.2 | 589 / 1322 / 4.3 | 1521 / 1082 / 2.5 | 1912 / 1102 / 2.3 | 228 / 516 / 5.0 | 226 / 515 / 5.3 | 566 / 403 / 2.1 | 576 / 414 / 1.9 |
+
+- **Cold and deep:** level with ncdu on x86-64, where the ranges overlap and `du` is 5% ahead, and first on ARM64.
+- **CPU:** as much as `du` or less on deep trees, and within 10% of it elsewhere on ARM64 while warm. On x86-64 it is 4% to 23% more, and on a cold disk with many folders 22% to 28% more on both. Two virtual cores share a real one on x86-64, so four threads count more time for the same work. With two threads that part is gone, but a scan takes 40% to 60% longer, so it stays at four.
+- **Memory:** over 4 MB on the deep tree and with 1,000 folders. ncdu needs 2 to 3 MB.
+- **Totals:** every run of both versions gave the total of `du` without the folder itself: `du` counts the blocks of the folder it is given, diskbroom only what lies in it.
 
 ## Do the totals agree with du?
 

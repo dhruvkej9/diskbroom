@@ -352,6 +352,13 @@ struct SubEntry {
     same: bool,
 }
 
+impl SubEntry {
+    /// `dev` is the disk of the folder around it.
+    fn saved(&self, dev: u64) -> Sub {
+        Sub { ino: if self.meta.is_some_and(|c| c.dev != dev) { 0 } else { self.ino }, own: self.own, name: self.name.as_bytes().to_vec() }
+    }
+}
+
 /// Largest first. Names decide between equals, so the same folder always gives the same list.
 fn by_size(a: &Node, b: &Node) -> Ordering {
     b.sum.bytes.cmp(&a.sum.bytes).then_with(|| a.name.cmp(&b.name))
@@ -581,7 +588,7 @@ impl Stirred {
         for (dev, mut ino) in dirty.dirty_dirs().chain(writing_dirs.iter().copied()) {
             // Up as the folders lay when the cache was written. One that was moved leaves a changed folder at both ends.
             while ids.insert((dev, ino)) {
-                match old.get_unchecked(dev, ino) {
+                match old.get_unchecked(dev, ino, false) {
                     Some((f, _)) => ino = f.parent,
                     None if old.lists(dev, ino) => return None,
                     None => break,
@@ -811,7 +818,7 @@ impl Ctx<'_> {
             return true;
         }
         let (true, Some(old), Some(dirty)) = (self.trust, &self.old, &self.dirty) else { return false };
-        let unmet: Vec<_> = dirty.alone(dirty.stamp).filter(|id| !met.contains_key(id)).collect();
+        let unmet: IdSet = dirty.alone(dirty.stamp).filter(|id| !met.contains_key(id)).collect();
         // Most of them are temporary files that were deleted during the scan. The watcher knows which still exist. One
         // that changed again since then is left to the next scan.
         !unmet.is_empty()
@@ -846,7 +853,7 @@ impl Ctx<'_> {
             read: sum.read,
             kinds,
             // A subvolume is another disk, which the record does not name. With number 0 it is always asked about.
-            subs: subs.iter().map(|s| Sub { ino: if s.meta.is_some_and(|c| c.dev != m.dev) { 0 } else { s.ino }, own: s.own, name: s.name.as_bytes().to_vec() }).collect(),
+            subs: subs.iter().map(|s| s.saved(m.dev)).collect(),
             live,
             links: vec![],
         };
@@ -855,8 +862,9 @@ impl Ctx<'_> {
         }
     }
 
-    /// The dates and the parent of the record hold what else has to be the same when it is used.
-    fn remember_whole(&self, dev: u64, ino: u64, at: Place, sum: &Sum, whole: Whole) {
+    /// The dates and the parent of the record hold what else has to be the same when it is used. With `others` the totals
+    /// are those of the subfolders without these.
+    fn remember_whole(&self, dev: u64, ino: u64, at: Place, sum: &Sum, whole: Whole, others: Option<Vec<Sub>>) {
         let mut new = self.new.lock().unwrap();
         let Some(n) = new.as_mut().filter(|_| whole.deep) else { return };
         let f = Folder {
@@ -874,6 +882,8 @@ impl Ctx<'_> {
             read: sum.read,
             kinds: whole.kinds,
             links: whole.links,
+            plain: others.is_some(),
+            subs: others.unwrap_or_default(),
             ..Folder::default()
         };
         if n.add_whole(&f).is_err() {
@@ -885,7 +895,7 @@ impl Ctx<'_> {
     /// once per level. Without links that was done already.
     fn remember_links(&self, dev: u64, ino: u64, at: Place, sum: &Sum, whole: Whole) {
         if !whole.links.is_empty() {
-            self.remember_whole(dev, ino, at, sum, whole);
+            self.remember_whole(dev, ino, at, sum, whole, None);
         }
     }
 
@@ -920,46 +930,50 @@ impl Ctx<'_> {
             return None;
         }
         let clean = |ino| self.dirty.as_ref().is_some_and(|d| d.is_clean(dev, ino));
-        // With its dates at hand they are compared as well: a new folder can get the number of a deleted one.
-        let (mut f, raw) = match meta {
-            Some(m) => old.get(m.dev, m.ino, nanos(m.mtime, m.mtime_nsec), nanos(m.ctime, m.ctime_nsec))?,
-            None => old.get_unchecked(dev, ino)?,
-        };
         // In incremental mode a live file is asked about only when it is large, or lies where writes do not reach the
         // watcher.
         let trusted = self.trust && self.dirty.as_ref().is_some_and(|d| d.watches(dev)) && !self.in_upper(dir);
+        // Rules look at the path. Under a rule that was met already they do not count any more.
+        let whole = if trusted
+            && (at.claimed || at.same)
+            && let Some(s) = &self.stirred
+            && !s.ids.contains(&(dev, ino))
+            && !at.reached
+        {
+            old.whole(dev, ino).filter(|w| {
+                w.mtime == at.bits() && w.parent == self.matcher.mark && w.ctime < self.min_node && !w.links.iter().any(|l| s.files.contains(&(dev, l.ino)))
+            })
+        } else {
+            None
+        };
+        // With its dates at hand they are compared as well: a new folder can get the number of a deleted one.
+        let (mut f, raw) = match meta {
+            Some(m) => old.get(m.dev, m.ino, nanos(m.mtime, m.mtime_nsec), nanos(m.ctime, m.ctime_nsec), whole.is_none())?,
+            None => old.get_unchecked(dev, ino, whole.is_none())?,
+        };
         // A file changed through another name, or by a program that still has it open. The record of this folder must
         // be made anew, or the next scan would trust the old values.
         let stale = |ino| self.writing_files.contains(&(dev, ino)) || self.dirty.as_ref().is_some_and(|d| d.file_changed(dev, ino));
         if trusted && f.live.iter().any(|l| stale(l.ino)) {
             return None;
         }
-        // Rules look at the path. Under a rule that was met already they do not count any more.
-        if trusted
-            && (at.claimed || at.same)
-            && !f.subs.is_empty()
-            && let Some(s) = &self.stirred
-            && !s.ids.contains(&(dev, ino))
-            && !at.reached
-            && let Some(w) = old.whole(dev, ino)
-            && w.mtime == at.bits()
-            && w.parent == self.matcher.mark
-            && w.ctime < self.min_node
-            && !w.links.iter().any(|l| s.files.contains(&(dev, l.ino)))
-        {
-            (*sum, *kinds) = (Sum::from(&w), w.kinds);
+        if let Some(w) = &whole {
+            (*sum, *kinds) = (Sum::from(w), w.kinds);
             for l in w.links.iter().filter(|l| self.links.first(dev, l.ino)) {
                 let one = self.sum_of(u64::from(l.blocks) * 512, 0, l.touched.into(), 0);
                 sum.bytes += one.bytes;
                 sum.older = std::array::from_fn(|i| sum.older[i] + one.older[i]);
                 kinds[usize::from(l.kind).min(8)] += one.bytes;
             }
-            return Some(Recalled { subs: vec![], raw: Cow::Borrowed(raw), own: None });
+            if !w.plain {
+                return Some(Recalled { subs: vec![], raw: Cow::Borrowed(raw), own: None });
+            }
         }
         let ask = |l: &Live| !trusted || l.ino == 0 || l.blocks * 512 >= MB;
         // To open the folder pays off from the third file on.
         let dirfd = if f.live.iter().filter(|l| ask(l)).nth(2).is_some() { Some(open_dir(dir).ok()?) } else { None };
-        let raw = if f.parent == parent {
+        // A scan that takes totals of several folders saves nothing.
+        let raw = if f.parent == parent || whole.is_some() {
             Cow::Borrowed(raw)
         } else {
             f.parent = parent;
@@ -967,9 +981,15 @@ impl Ctx<'_> {
             f.encode_into(&mut moved);
             Cow::Owned(moved)
         };
-        *sum = Sum::from(&f);
-        *kinds = f.kinds;
-        let mut own = (f.plain && self.details).then(Whole::default);
+        sum.add(&Sum::from(&f));
+        for (k, v) in kinds.iter_mut().zip(f.kinds) {
+            *k += v;
+        }
+        let mut own = (f.plain && self.details && whole.is_none()).then(Whole::default);
+        // The totals of the others are in already.
+        if let Some(w) = whole {
+            f.subs = w.subs;
+        }
         for l in &f.live {
             let found = match &dirfd {
                 _ if !ask(l) => Some(Stat::from_live(dev, l)),
@@ -1160,7 +1180,7 @@ impl Ctx<'_> {
             // The names the subfolders had when the cache was written.
             let had: HashSet<(u64, Vec<u8>), Hash> = match &self.old {
                 Some(old) if self.stirred.is_some() && at.same && !claimed => {
-                    old.get_unchecked(dev, ino).map(|(f, _)| f.subs.into_iter().map(|s| (s.ino, s.name)).collect()).unwrap_or_default()
+                    old.get_unchecked(dev, ino, true).map(|(f, _)| f.subs.into_iter().map(|s| (s.ino, s.name)).collect()).unwrap_or_default()
                 }
                 _ => HashSet::default(),
             };
@@ -1300,7 +1320,9 @@ impl Ctx<'_> {
         let apart = AtomicBool::new(whole.is_none());
         let run_subs = |w: &mut Worker, boss: Option<&dyn Boss>| {
             let (mut s, mut out, mut parts) = (Sum::default(), Vec::new(), Vec::new());
-            while let Some(sub_ent) = subs.get(next.fetch_add(1, Relaxed)) {
+            loop {
+                let i = next.fetch_add(1, Relaxed);
+                let Some(sub_ent) = subs.get(i) else { break };
                 self.call_helpers(boss);
                 let path = dir.join(&sub_ent.name);
                 let rule = if claimed { None } else { self.matcher.find_known(&path, Some(false)) };
@@ -1317,13 +1339,14 @@ impl Ctx<'_> {
                 if let Some(mut part) = sub_whole {
                     part.largest = part.largest.max(part.most(&sub) + sub_ent.own);
                     let many = links.fetch_add(part.links.len(), Relaxed) + part.links.len() > MAX_LINKS;
-                    if many || rule.is_some() || part.largest >= self.min_node || sub.files >= CROWD || child_dev != dev {
+                    let listed = rule.is_some() || part.largest >= self.min_node || sub.files >= CROWD || child_dev != dev;
+                    if many || listed {
                         apart.store(true, Relaxed);
                     }
-                    if apart.load(Relaxed) {
+                    if many || listed {
                         self.remember_links(child_dev, sub_ent.ino, child_at, &sub, part);
                     } else {
-                        parts.push((sub_ent.ino, child_at, sub, part));
+                        parts.push((i, child_at, sub, part));
                     }
                 } else {
                     apart.store(true, Relaxed);
@@ -1363,13 +1386,31 @@ impl Ctx<'_> {
         }
         if apart.into_inner() {
             whole = None;
-            for (ino, at, sum, part) in wholes {
-                self.remember_links(dev, ino, at, &sum, part);
+            // One record for all that need no look of their own. With a single one nothing is saved. Those with links stay
+            // out: the name that is met first gets the size, so the order has to stay as it is.
+            let (linked, simple): (Vec<_>, Vec<_>) = wholes.into_iter().partition(|x| !x.3.links.is_empty());
+            if simple.len() > 1 && self.details && !home && !holds_mounts {
+                let (mut s, mut rest, mut inside) = (Sum::default(), Whole::default(), vec![false; subs.len()]);
+                for (i, _, sub, part) in simple {
+                    let mut sub = sub;
+                    sub.bytes += subs[i].own;
+                    if sub.swept() {
+                        sub.used = sub.newest;
+                    }
+                    s.add(&sub);
+                    rest.join(part);
+                    inside[i] = true;
+                }
+                let others = subs.iter().zip(inside).filter(|(_, inside)| !inside).map(|(s, _)| s.saved(dev)).collect();
+                self.remember_whole(dev, ino, at, &s, rest, Some(others));
+            }
+            for (i, at, sum, part) in linked {
+                self.remember_links(dev, subs[i].ino, at, &sum, part);
             }
         } else if let Some(w) = &mut whole {
             wholes.into_iter().for_each(|x| w.join(x.3));
             if w.links.is_empty() {
-                self.remember_whole(dev, ino, at, &sum, Whole { links: vec![], ..*w });
+                self.remember_whole(dev, ino, at, &sum, Whole { links: vec![], ..*w }, None);
             }
         }
         let nodes = if depth >= DEEPEST { Best::new(1) } else { nodes.into_inner().unwrap() };
@@ -1476,6 +1517,10 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
     let used: u64 = disks.iter().map(|d| d.used).sum();
     let cache_path = cache::path();
     let watch_path = watch::state_path();
+    // Programs that write files are needed before the walk in incremental mode. Finding them takes longest, so it starts
+    // first. A file opened after that is no loss: its program still has it open in the next scan, or closed it, which the
+    // watcher reports.
+    let early = (trust && !full).then(|| std::thread::spawn(|| system::OpenFiles::load(true)));
     let Known { old, dirty, watch_id, flushed } = Known::load(now, trust, full);
     let details = trust;
     let trust = trust && flushed && dirty.as_ref().is_some_and(watch::DirtySet::every_write);
@@ -1487,8 +1532,7 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
         None if flushed => watch::DirtySet::load(&watch_path, watch_id, 0).map_or(0, |d| d.stamp),
         None => 0,
     };
-    // Programs that write files are needed before the walk in incremental mode.
-    let early = trust.then(|| system::OpenFiles::load(true));
+    let early = early.filter(|_| trust).map(|t| t.join().unwrap_or_else(|_| system::OpenFiles::load(true)));
     // With few changes the saved data stays as it is, and the next scan sees these changes once more. That saves writing
     // all of it for a few folders.
     let keep = details == old.as_ref().is_some_and(|o| o.watch_id & 1 == 1) && dirty.as_ref().is_some_and(|d| d.changes() < FEW);
@@ -1874,7 +1918,7 @@ mod tests {
         let m = fs::metadata(root.join("a/b")).unwrap();
         let at = |s, n| nanos(s, n);
         let old = cache::Old::load(&cache_path, 0).unwrap();
-        assert_eq!(old.get(m.dev(), m.ino(), at(m.mtime(), m.mtime_nsec()), at(m.ctime(), m.ctime_nsec())).unwrap().0.files, 1);
+        assert_eq!(old.get(m.dev(), m.ino(), at(m.mtime(), m.mtime_nsec()), at(m.ctime(), m.ctime_nsec()), true).unwrap().0.files, 1);
         assert_eq!(go(), first);
         fs::write(root.join("a/b/three"), "x").unwrap();
         assert_eq!(go().1, 4);
@@ -1938,7 +1982,7 @@ mod tests {
             let mut records = vec![];
             for d in dirs.iter().flat_map(|d| d.ancestors().take_while(|d| d.starts_with(&tree))) {
                 let m = lstat_path(d).unwrap();
-                let mut f = old.get_unchecked(m.dev, m.ino).unwrap().0;
+                let mut f = old.get_unchecked(m.dev, m.ino, true).unwrap().0;
                 f.subs.sort_by(|a, b| a.name.cmp(&b.name));
                 f.live.sort_by(|a, b| a.name.cmp(&b.name));
                 records.push((f, old.whole(m.dev, m.ino)));
@@ -2167,7 +2211,7 @@ mod tests {
         let cached = cache::Old::load(&cache_path, 0).unwrap();
         for sub in ["bigdir", "link_a", "link_b", "recent"] {
             let m = fs::metadata(root.join(sub)).unwrap();
-            assert_eq!(cached.get_unchecked(m.dev(), m.ino()).expect(sub).0.live.len(), 1);
+            assert_eq!(cached.get_unchecked(m.dev(), m.ino(), true).expect(sub).0.live.len(), 1);
         }
         let quick = run_once(true);
         assert_eq!(quick, full);
@@ -2213,6 +2257,111 @@ mod tests {
             met: Mutex::default(),
             stirred: None,
         }
+    }
+
+    #[test]
+    fn many_deleted_files_cost_no_full_scan_but_one_that_lives_does() {
+        let state = std::env::temp_dir().join(format!("diskbroom-unmet-{}.state", std::process::id()));
+        let _lock = watch::acquire_lock_for_test(&state);
+        let sock = std::os::unix::net::UnixListener::bind(state.with_extension("sock")).unwrap();
+        std::thread::spawn(move || sock.incoming().flatten().for_each(|mut c| drop(std::io::Write::write_all(&mut c, b"ok"))));
+        let matcher = Matcher::new(vec![]);
+        const ALONE: u64 = 1 << 63;
+        for n in [0, 1, 10_000] {
+            for lives in [false, true] {
+                let file = |i| (1, i, 5 | ALONE);
+                let (gone, met): (Vec<_>, Vec<_>) = ((0..n).map(|i| file(100 + i)).collect(), (0..n).map(|i| file(1_000_000 + i)).collect());
+                let live: Vec<_> = lives.then_some(file(99)).into_iter().chain(met.iter().copied()).collect();
+                let all = [&gone[..], &live].concat();
+                watch::write_state_for_test(&state, 777, &[1], 5, &[], &all);
+                let dir = state.with_extension("cache");
+                cache::New::create(&dir, 1, 777, 1).unwrap().finish().unwrap();
+                let ctx = Ctx { trust: true, old: cache::Old::load(&dir, 0), dirty: watch::DirtySet::load(&state, 777, 1), ..blank(&matcher, 0) };
+                assert!(ctx.old.is_some() && ctx.dirty.is_some());
+                ctx.met.lock().unwrap().extend(met.iter().map(|a| ((a.0, a.1), (1, 1))));
+                // The watcher drops the deleted ones.
+                watch::write_state_for_test(&state, 777, &[1], 6, &[], &live);
+                let start = Instant::now();
+                assert_eq!(ctx.missed_changes(&state), lives, "{n} deleted");
+                eprintln!("{n} deleted, one lives: {lives}: {:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
+                // When all of them live, all are looked for.
+                watch::write_state_for_test(&state, 777, &[1], 6, &[], &all);
+                assert_eq!(ctx.missed_changes(&state), lives || n > 0);
+                // A walk that met them needs no second look.
+                ctx.met.lock().unwrap().extend(all.iter().map(|a| ((a.0, a.1), (1, 1))));
+                assert!(!ctx.missed_changes(&state));
+                let _ = fs::remove_file(&dir);
+            }
+        }
+        let _ = fs::remove_file(state.with_extension("sock"));
+        let _ = fs::remove_file(&state);
+    }
+
+    #[test]
+    fn small_folders_beside_a_listed_one_are_taken_from_one_record() {
+        let root = std::env::temp_dir().join(format!("diskbroom-rest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let top = root.join("top");
+        for d in ["a/in", "b", "c", "listed"] {
+            fs::create_dir_all(top.join(d)).unwrap();
+            fs::write(top.join(d).join("f"), vec![1u8; 9000]).unwrap();
+        }
+        fs::write(top.join("listed/large"), vec![1u8; 2 << 20]).unwrap();
+        fs::hard_link(top.join("c/f"), top.join("listed/link")).unwrap();
+        unsafe { libc::sync() };
+        let (cache_path, watch_path) = (root.join("state/folders"), root.join("state/watch.state"));
+        fs::create_dir_all(root.join("state")).unwrap();
+        let _lock = watch::acquire_lock_for_test(&watch_path);
+        let id = |p: &str| fs::metadata(top.join(p)).map(|m| (m.dev(), m.ino())).unwrap();
+        let (dev, ino) = id("");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + 60;
+        let matcher = Matcher::new(vec![]);
+        let walk_once = |trust: bool, save: bool, dirs: &[(u64, u64, u64)], files: &[(u64, u64, u64)]| {
+            watch::write_state_for_test(&watch_path, 777, &[dev], 9, dirs, files);
+            let old = trust.then(|| cache::Old::load(&cache_path, 0)).flatten();
+            let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id, o.stamp));
+            let mut ctx = Ctx {
+                trust: dirty.is_some() || save,
+                old,
+                dirty,
+                new: Mutex::new(save.then(|| cache::New::create(&cache_path, 1, 777, 1).ok()).flatten()),
+                ..blank(&matcher, now)
+            };
+            if let (Some(old), Some(dirty)) = (&ctx.old, &ctx.dirty) {
+                ctx.stirred = Stirred::new(old, dirty, (&ctx.writing_files, &ctx.writing), std::iter::empty());
+            }
+            let mut w = Worker::new();
+            let m = lstat_path(&top).unwrap();
+            let (s, kids, _) = ctx.walk(&top, m.dev, m.ino, 0, Some(m), Place::top(true, false), &mut w, None);
+            if let Some(n) = ctx.new.lock().unwrap().take() {
+                n.finish().unwrap();
+            }
+            (json!([s.bytes, s.files, s.older, s.newest, s.used, s.idle, s.read, w.kinds]), s.bytes, kids.len())
+        };
+        let first = walk_once(false, true, &[], &[]);
+        let saved = cache::Old::load(&cache_path, 0).unwrap();
+        let rest = saved.whole(dev, ino).expect("no record");
+        assert!(rest.plain);
+        // The one with a link stays out.
+        let mut others: Vec<_> = rest.subs.iter().map(|s| s.name.as_slice()).collect();
+        others.sort_unstable();
+        assert_eq!(others, [b"c".as_slice(), b"listed"]);
+        assert_eq!(walk_once(true, false, &[], &[]), first);
+        // Nobody reported this change, so the old size shows that the record was used.
+        fs::write(top.join("b/f"), vec![1u8; 200_000]).unwrap();
+        unsafe { libc::sync() };
+        assert_eq!(walk_once(true, false, &[], &[]), first);
+        let full = walk_once(false, false, &[], &[]);
+        assert_eq!(full.1, first.1 + 200_000u64.next_multiple_of(4096) - 9000u64.next_multiple_of(4096));
+        let b = id("b");
+        assert_eq!(walk_once(true, false, &[(b.0, b.1, 5)], &[]), full);
+        // Through its name in the listed folder, a file grows that lies in another one as well.
+        fs::write(top.join("listed/link"), vec![1u8; 300_000]).unwrap();
+        unsafe { libc::sync() };
+        let (l, f, full) = (id("listed"), id("c/f"), walk_once(false, false, &[], &[]));
+        let quick = walk_once(true, false, &[(b.0, b.1, 5), (l.0, l.1, 6)], &[(f.0, f.1, 6)]);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(quick, full);
     }
 
     #[test]

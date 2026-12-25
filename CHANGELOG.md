@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.3
+
+- Quick scans in incremental mode are faster: 27 ms instead of 51 ms for a million files on a quiet x86-64 machine, 10 ms instead of 15 ms for 614,000 on ARM64, and 0.21 s instead of 0.26 s on a busy server with 2.25 million files. Results are the same. Small folders beside a large one are now taken together, and open files are looked up while the saved data loads.
+- A quick scan stays quick after 10,000 temporary files were made and deleted.
+- The first scan after the update reads everything once.
+- Includes the changes of 1.0.2.
+
 ## 1.0.2
 
 - Looking never changes an access date now, for no user and in no folder. What cannot be read that way is not read: folders and service files of others, when diskbroom runs without root on a disk that keeps access dates. Before, such a folder counted as read, as with `ls`.

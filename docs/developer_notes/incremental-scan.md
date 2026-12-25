@@ -59,6 +59,20 @@ flowchart TD
 | Btrfs subvolumes | A subfolder on another device is always asked about |
 | Damaged records | Every record has a check. When a damaged one lies on the way up from a change, no record of a whole folder is used |
 
+### Small folders beside a large one
+
+A folder with a file of 1 MB, or with a cleanup suggestion somewhere below, is never taken as a whole. It often has many small subfolders beside the one that matters. They share one more record: their totals together, and the names of the subfolders that are not in it. The scan adds the totals and visits only the others.
+
+```mermaid
+flowchart LR
+  P[Folder] --> S["One record:<br/>all small subfolders"]
+  P --> L[Subfolder with a large file]
+  P --> R[Subfolder with a suggestion]
+  P --> H[Subfolder with files that have several names]
+```
+
+It counts only under the conditions for a whole folder: nothing below the folder changed, in none of its subfolders. A change anywhere below means that each subfolder is looked at on its own. Subfolders with files that have several names stay out, because the name that is met first gets the size, and the shared record would change the order.
+
 ## Where a change could hide
 
 | Case | What catches it |
@@ -129,11 +143,11 @@ cargo test --release --no-run
 sudo DISKBROOM_FUZZ_DIR=/mnt/test DISKBROOM_FUZZ_ROUNDS=300 DISKBROOM_FUZZ_SEED=1 target/release/.../diskbroom-... --ignored random_changes
 ```
 
-The `fuzz` workflow runs it with 1,600 seeds of 150 rounds: 400 each on tmpfs, ext4 and Btrfs (x86-64) and on ext4 (ARM64). In 1.0.0 no quick walk differed from the walk of everything.
+The `fuzz` workflow runs it with 1,600 seeds of 150 rounds: 400 each on tmpfs, ext4 and Btrfs (x86-64) and on ext4 (ARM64). In 1.0.3 no quick walk differed from the walk of everything.
 
 It found seven faults while this was built: a stale record after a change through another name, a name that came and went between two scans, writes through a deleted name, moves of a file with several names, a watcher that answered a scan before it read the newest events, a file that stayed unheard after a scan because the watcher stopped listening to it a moment before, and a session that ended for no reason when ext4 gave the number of a deleted file to a new one.
 
-`tests/watcher.sh` covers what random changes cannot: unmounting, swapped disks, lost events, a watcher that is killed, small old files that grow while no watcher runs, damaged caches and a program that writes during the scan. It uses two small disk images in a view of the system of its own. Both tests run on every change to the code, on x86-64 and ARM64, and count as failed when they did not run.
+`tests/watcher.sh` covers what random changes cannot: unmounting, swapped disks, lost events, a watcher that is killed, small old files that grow while no watcher runs, folders moved into a rule and out of one, a file cut or grown through a handle opened before the scan, damaged caches and a program that writes during the scan. It uses two small disk images in a view of the system of its own. Both tests run on every change to the code, on x86-64 and ARM64, and count as failed when they did not run.
 
 ## Cost
 
@@ -145,20 +159,40 @@ ARM server, 2.2 million files, 280,000 folders, warm, incremental mode on, 12 sc
 | 0.8.0 | 0.37 s | 0.46 s | 0.68 s |
 | 1.0.0 | 0.20 s | 0.21 s | 0.36 s |
 
+The same server on 2026-12-25, busier and with 2.25 million files, 16 pairs in random order:
+
+| | Best | Median | 95th percentile | CPU, median | Peak memory |
+|---|---|---|---|---|---|
+| 1.0.2 | 0.248 s | 0.259 s | 0.439 s | 0.39 s | 71.4 MB |
+| 1.0.3 | 0.202 s | 0.213 s | 0.364 s | 0.33 s | 63.8 MB |
+
+These times include `sudo` and the start of the program, about 15 ms. The scan itself has a median of 0.198 s. 1.0.3 was faster in all 16 pairs, with the same files and bytes.
+
 ### Where the time goes
 
-One quick scan of 0.20 s:
+One quick scan of 0.20 s in 1.0.3:
 
 | Step | Time |
 |---|---|
-| Load rules, mounts and the cache, ask the watcher | 4 ms |
-| Find files that programs have open (`/proc`) | 72 ms |
+| Load rules, mounts and the cache, ask the watcher, and at the same time find files that programs have open (`/proc`) | 89 ms |
 | Mark the folders above every change | 1 ms |
-| Go through what is left, ask about 15,000 large files | 125 ms |
+| Go through what is left, 34,000 of 280,000 folders, and ask about 11,000 large files | 95 ms |
+| Ask the watcher whether all changed files were met | 15 ms |
 | Write the cache | 0 ms with fewer than 2,000 changes, else about 30 ms |
-| Build the suggestions | 2 ms |
+| Build the suggestions | 3 ms |
 
-Programs that ask Docker, snap and APT run next to the walk. Reading `/proc/PID/maps` is most of the second step. The newer `PROCMAP_QUERY` call was tried and saved 4 ms of 63.
+Programs that ask Docker, snap and APT run next to the walk. Reading `/proc/PID/maps` is most of the second step. The newer `PROCMAP_QUERY` call was tried twice and saved nothing worth it.
+
+| Change in 1.0.3 | Effect |
+|---|---|
+| One record for small folders beside a large one | 75,000 visited folders become 34,000, about 40 ms |
+| Entries of the watcher's list that an earlier scan saw are skipped while loading | about 8 ms and 6 MB after a day with 88,000 changes |
+| Open files are found while the cache loads and the watcher answers | about 7 ms |
+| Deleted temporary files are looked up in a set | 0.7 ms instead of 27 ms with 10,000 of them, nothing otherwise |
+
+Tried, measured and left out: buffers made only when needed, one path buffer for all subfolders, and handing out subfolders in fours. None was faster than chance on both processors. Two threads instead of four need 18% less processor time on x86-64, where two virtual cores share a real one, but take 40% to 60% longer.
+
+A quick scan and a full one agree on all totals and on what is protected. When folders in different suggestions share files under several names, such as Python environments made by `uv`, the size goes to the folder that is met first, and with several threads that can change from scan to scan. `du` counts such files once too, for the first folder.
 
 ### Where the memory goes
 

@@ -133,6 +133,25 @@ start; grow_all f4
 same "old files that grew before a new watcher was asked"
 same "the scan after that one" quick
 
+# The large file keeps the folder from being taken as one, so its small subfolders have totals of their own.
+for d in a b c d; do mkdir -p "$home/mix/$d/in"; for i in $(seq 30); do head -c 9000 /dev/zero > "$home/mix/$d/in/f$i"; done; done
+head -c 3000000 /dev/zero > "$home/mix/large"; ln "$home/mix/a/in/f1" "$home/mix/b/in/link"
+find "$home/mix" -exec touch -h -d "200 days ago" {} +
+exec 7>> "$home/mix/d/in/f1"; sleep 3; scan full > /dev/null
+same "small folders beside a large file" quick
+grow "$home/mix/a/in/f2"; same "a small file there that grew after the scan" quick
+grow "$home/mix/b/in/link"; same "a file there that grew through its other name" quick
+scan full > /dev/null; head -c 400000 /dev/zero >&7; same "a file there that grew through an open handle" quick
+scan full > /dev/null; python3 -c 'import os; os.ftruncate(7, 100)'; same "the same file cut through that handle" quick
+exec 7>&-
+scan full > /dev/null; mv "$home/mix/c" "$home/.cache/pip/moved"; mv "$home/.cache/pip/a" "$home/mix/was-cache"
+same "folders moved into a rule and out of one" quick
+scan full > /dev/null; mv "$home/mix/b" "$home/mix/c"; mv "$home/mix/a" "$home/mix/b"
+same "folders that took the name of another" quick
+stop; truncate -s 700000 "$home/mix/d/in/f3"; touch -d "200 days ago" "$home/mix/d/in/f3"; start
+same "a small file there that grew without a watcher"
+mv "$home/.cache/pip/moved" "$home/mix/a"; mv "$home/mix/was-cache" "$home/.cache/pip/a"; scan full > /dev/null
+
 # The other names of these files lie in folders that look unchanged.
 scan full > /dev/null; mkdir -p "$home/names/deep"; cp -al "$home/.vscode-server/bin/old" "$home/names/deep/a"
 close "a close look at files with a second name" /data/home

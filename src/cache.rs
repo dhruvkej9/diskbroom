@@ -1,11 +1,11 @@
 //! Remembers folders that did not change, so the next scan can skip their files.
-//! Zero-copy mmap sorted binary format (dbcache8): instant startup, low RAM, raw passthrough for unchanged folders.
+//! Zero-copy mmap sorted binary format (dbcache9): instant startup, low RAM, raw passthrough for unchanged folders.
 
 use std::io::{BufWriter, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"dbcache8";
+const MAGIC: &[u8; 8] = b"dbcache9";
 const END: &[u8; 8] = b"complete";
 const HEADER_LEN: usize = 36; // MAGIC (8) + full (8) + watch_id (8) + stamp (8) + check (4)
 const FOOTER_LEN: usize = 24; // index check (4) + index_offset (8) + count (4) + END (8)
@@ -175,7 +175,8 @@ impl Folder {
         o[..4].copy_from_slice(&sum);
     }
 
-    fn decode(raw: &[u8]) -> Option<Folder> {
+    /// Without `subs` the names of the subfolders are left out, because to copy them takes most of the time.
+    fn decode(raw: &[u8], subs: bool) -> Option<Folder> {
         let (sum, mut b) = raw.split_first_chunk::<4>()?;
         if check(b) != *sum {
             return None;
@@ -208,14 +209,18 @@ impl Folder {
         if sub_count > 1_000_000 {
             return None;
         }
-        f.subs.reserve(sub_count);
+        if subs {
+            f.subs.reserve(sub_count);
+        }
         for _ in 0..sub_count {
             let ino = take(&mut b)?;
             let own = take(&mut b)?.checked_mul(512)?;
             let nlen = take(&mut b)? as usize;
             let (name, rest) = b.split_at_checked(nlen)?;
             b = rest;
-            f.subs.push(Sub { ino, own, name: name.to_vec() });
+            if subs {
+                f.subs.push(Sub { ino, own, name: name.to_vec() });
+            }
         }
         for _ in 0..take(&mut b)? {
             let len = take(&mut b)? as usize;
@@ -369,7 +374,7 @@ impl Old {
     }
 
     /// Binary searches the mmap'd index for `want` and returns `(Folder, raw_record_bytes)`.
-    fn lookup(&self, dev: u64, ino: u64, want: u64) -> Option<(Folder, &[u8])> {
+    fn lookup(&self, dev: u64, ino: u64, want: u64, subs: bool) -> Option<(Folder, &[u8])> {
         let data = self.bytes();
         let mut i = self.first(want);
         while i < self.count {
@@ -381,7 +386,7 @@ impl Old {
             let end = start.checked_add(rlen as usize)?;
             if end <= self.index_offset {
                 let raw = &data[start..end];
-                if let Some(f) = Folder::decode(raw)
+                if let Some(f) = Folder::decode(raw, subs)
                     && f.dev == dev
                     && f.ino == ino
                 {
@@ -393,19 +398,20 @@ impl Old {
         None
     }
 
-    pub fn get(&self, dev: u64, ino: u64, mtime: u64, ctime: u64) -> Option<(Folder, &[u8])> {
-        let (f, raw) = self.lookup(dev, ino, key(dev, ino))?;
+    pub fn get(&self, dev: u64, ino: u64, mtime: u64, ctime: u64, subs: bool) -> Option<(Folder, &[u8])> {
+        let (f, raw) = self.lookup(dev, ino, key(dev, ino), subs)?;
         ((f.mtime, f.ctime) == (mtime, ctime)).then_some((f, raw))
     }
 
     /// Used when the live fanotify watcher guarantees `(dev, ino)` has not changed.
-    pub fn get_unchecked(&self, dev: u64, ino: u64) -> Option<(Folder, &[u8])> {
-        self.lookup(dev, ino, key(dev, ino))
+    pub fn get_unchecked(&self, dev: u64, ino: u64, subs: bool) -> Option<(Folder, &[u8])> {
+        self.lookup(dev, ino, key(dev, ino), subs)
     }
 
-    /// Totals of the folder with everything below it, if a scan could vouch for them. See `New::add_whole`.
+    /// Totals of the folder with everything below it, if a scan could vouch for them. With `plain` they are the totals
+    /// of its subfolders alone, without those in `subs`. See `New::add_whole`.
     pub fn whole(&self, dev: u64, ino: u64) -> Option<Folder> {
-        self.lookup(dev, ino, key(dev, ino) ^ WHOLE).map(|(f, _)| f)
+        self.lookup(dev, ino, key(dev, ino) ^ WHOLE, true).map(|(f, _)| f)
     }
 }
 
@@ -556,12 +562,12 @@ mod tests {
         n.finish().unwrap();
         let old = Old::load(&p, 100).unwrap();
         assert_eq!((old.watch_id, old.stamp), (42, 6));
-        let (got_a, raw_a) = old.get(66305, 9, u64::MAX, 7).unwrap();
+        let (got_a, raw_a) = old.get(66305, 9, u64::MAX, 7, true).unwrap();
         assert_eq!(got_a, a);
-        assert_eq!(old.get(66305, 2, u64::MAX, 7).unwrap().0, b);
-        assert_eq!(old.get_unchecked(66305, 9).unwrap().0, a);
-        assert!(old.get(66305, 9, 1, 7).is_none());
-        assert!(old.get(66305, 3, u64::MAX, 7).is_none());
+        assert_eq!(old.get(66305, 2, u64::MAX, 7, true).unwrap().0, b);
+        assert_eq!(old.get_unchecked(66305, 9, true).unwrap().0, a);
+        assert!(old.get(66305, 9, 1, 7, true).is_none());
+        assert!(old.get(66305, 3, u64::MAX, 7, true).is_none());
         assert!(Old::load(&p, 101).is_none());
 
         let p2 = p.with_extension("p2");
@@ -569,7 +575,7 @@ mod tests {
         n2.add_raw(a.dev, a.ino, raw_a).unwrap();
         n2.finish().unwrap();
         let old2 = Old::load(&p2, 100).unwrap();
-        assert_eq!(old2.get(66305, 9, u64::MAX, 7).unwrap().0, a);
+        assert_eq!(old2.get(66305, 9, u64::MAX, 7, true).unwrap().0, a);
         drop(old2);
         drop(old);
 
@@ -586,7 +592,7 @@ mod tests {
             let Some(old) = Old::load(&p, 0) else { continue };
             assert_eq!((old.full, old.watch_id, old.stamp), (100, 42, 6));
             for want in [&a, &b] {
-                assert!(old.get_unchecked(want.dev, want.ino).is_none_or(|(f, _)| f == *want), "byte {i}");
+                assert!(old.get_unchecked(want.dev, want.ino, true).is_none_or(|(f, _)| f == *want), "byte {i}");
             }
         }
         std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
