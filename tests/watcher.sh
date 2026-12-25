@@ -173,6 +173,14 @@ kill "$holder"; wait "$holder" 2> /dev/null || true
 same "the same file, closed" quick
 rm -r "$odd" "$home/mix/left"; scan full > /dev/null
 
+# New files without blocks, more than share one wait, beside others. Some get blocks later, with an old date.
+mkdir "$home/holes"; for i in $(seq 200); do truncate -s 100000 "$home/holes/s$i"; done
+for i in $(seq 20); do echo "$i" > "$home/holes/f$i"; ln "$home/holes/s$i" "$home/holes/link$i"; done
+same "new files without blocks" quick
+for i in 1 64 65 199; do printf %09000d 1 | dd of="$home/holes/s$i" conv=notrunc status=none; touch -d "200 days ago" "$home/holes/s$i"; done
+same "some of them got blocks" quick
+rm -r "$home/holes"; scan full > /dev/null
+
 # The other names of these files lie in folders that look unchanged. All of them stay below 1 MB: in larger folders the
 # name that is met first gets the size, and with several threads that is not always the same one.
 for d in calm calm2; do mkdir "$home/$d"; for i in $(seq 40); do echo "$i" > "$home/$d/f$i"; done; find "$home/$d" -exec touch -d "200 days ago" {} +; done

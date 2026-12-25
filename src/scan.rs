@@ -1127,6 +1127,35 @@ impl Ctx<'_> {
         nread as libc::c_long
     }
 
+    /// ext4 leaves out blocks for an instant while it writes a new file to the disk. Sparse files look the same.
+    #[inline]
+    fn may_lack_blocks(&self, m: &Stat) -> bool {
+        m.is_file() && m.blocks == 0 && m.size >= 4096 && m.touched() > self.now - 60
+    }
+
+    /// Asks a second time about the first of `entries`, which had the answer `first`, and about those right after it that
+    /// may lack blocks too: up to 64 share one wait. The answer about the one that ends the row comes last, as it was.
+    /// None stands for a file that is gone. `names` holds the name of each entry with a NUL after it.
+    #[cold]
+    #[inline(never)]
+    fn ask_again(&self, dirfd: libc::c_int, names: &[u8], entries: &[(u64, usize, usize)], first: Stat) -> Vec<Option<Stat>> {
+        let ask = |e: &(u64, usize, usize)| fstatat_raw(dirfd, names[e.1..].as_ptr().cast());
+        let (mut all, mut row) = (vec![Some(first)], 1);
+        while row < 64 && let Some(e) = entries.get(row) {
+            let m = ask(e);
+            all.push(m);
+            if !m.is_some_and(|m| self.may_lack_blocks(&m)) {
+                break;
+            }
+            row += 1;
+        }
+        std::thread::sleep(Duration::from_micros(200));
+        for (e, m) in entries.iter().zip(&mut all).take(row) {
+            *m = ask(e).or(*m);
+        }
+        all
+    }
+
     /// Totals of `dir`.
     #[allow(clippy::too_many_arguments)]
     fn walk(
@@ -1247,7 +1276,9 @@ impl Ctx<'_> {
                     // Every thread starts in another part of the disk, or all would wait for the same blocks.
                     let start = entries.len() / 4 * (turns.fetch_add(1, Relaxed) % 4);
                     entries.rotate_left(start);
-                    for &(_, name_start, name_len) in &entries {
+                    // What was asked ahead of its turn, in the order of the names.
+                    let mut ahead = Vec::new().into_iter();
+                    for (i, &(_, name_start, name_len)) in entries.iter().enumerate() {
                         let name_bytes = &dent_buf[name_start..name_start + name_len];
                         let os_name = OsStr::from_bytes(name_bytes);
                         if holds_mounts && self.mounts.contains(dir.join(os_name).as_os_str()) {
@@ -1255,12 +1286,19 @@ impl Ctx<'_> {
                         }
                         // d_name in getdents64 is NUL-terminated right inside dent_buf.
                         let cname_ptr = unsafe { dent_buf.as_ptr().add(name_start) as *const libc::c_char };
-                        let Some(mut cm) = fstatat_raw(askfd, cname_ptr) else { continue };
-                        // ext4 leaves out blocks for an instant while it writes a new file to the disk.
-                        if cm.is_file() && cm.blocks == 0 && cm.size >= 4096 && cm.touched() > self.now - 60 {
-                            std::thread::sleep(Duration::from_micros(200));
-                            cm = fstatat_raw(askfd, cname_ptr).unwrap_or(cm);
-                        }
+                        let cm = match ahead.next() {
+                            Some(known) => known,
+                            None => match fstatat_raw(askfd, cname_ptr) {
+                                Some(m) if self.may_lack_blocks(&m) => {
+                                    // A mount point must not be asked about, so nothing is asked ahead beside one.
+                                    let end = if holds_mounts { i + 1 } else { entries.len() };
+                                    ahead = self.ask_again(askfd, &dent_buf, &entries[i..end], m).into_iter();
+                                    ahead.next().flatten()
+                                }
+                                first => first,
+                            },
+                        };
+                        let Some(cm) = cm else { continue };
                         if cm.is_dir() {
                             found.subs.push(SubEntry {
                                 name: os_name.into(),
@@ -2579,6 +2617,145 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn sparse(p: &Path) {
+        fs::File::create(p).unwrap().set_len(MB).unwrap();
+    }
+
+    /// Bytes and files in `dir` without its subfolders, asked one by one.
+    fn one_by_one(dir: &Path) -> (u64, u64) {
+        let mut seen = HashSet::new();
+        let files = fs::read_dir(dir).unwrap().map(|e| fs::symlink_metadata(e.unwrap().path()).unwrap()).filter(|m| !m.is_dir());
+        files.fold((0, 0), |(b, n), m| (b + if m.nlink() == 1 || seen.insert(m.ino()) { m.blocks() * 512 } else { 0 }, n + 1))
+    }
+
+    #[test]
+    fn files_that_may_lack_blocks_share_a_wait_and_none_is_lost() {
+        let root = std::env::temp_dir().join(format!("diskbroom-sparse-{}", std::process::id()));
+        let matcher = Matcher::new(vec![]);
+        let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        for n in [1, 63, 64, 65, 129, 500] {
+            for mixed in [false, true] {
+                let _ = fs::remove_dir_all(&root);
+                fs::create_dir_all(&root).unwrap();
+                for i in 0..n {
+                    sparse(&root.join(format!("s{i}")));
+                    if mixed && i % 7 == 3 {
+                        fs::write(root.join(format!("f{i}")), vec![1; 5000 + i]).unwrap();
+                        fs::create_dir(root.join(format!("d{i}"))).unwrap();
+                        fs::write(root.join(format!("d{i}/in")), [1; 10]).unwrap();
+                        std::os::unix::fs::symlink("/etc/passwd", root.join(format!("l{i}"))).unwrap();
+                        fs::hard_link(root.join(format!("f{i}")), root.join(format!("h{i}"))).unwrap();
+                        fs::hard_link(root.join(format!("s{i}")), root.join(format!("z{i}"))).unwrap();
+                    }
+                }
+                let ctx = blank(&matcher, now());
+                let (mut w, fd) = (Worker::new(), open_dir(&root).unwrap());
+                let mut names = 0;
+                while Ctx::next_names(fd.as_raw_fd(), &mut w) > 0 {
+                    names += w.entries.len();
+                    let ask = |e: &(u64, usize, usize)| fstatat_raw(fd.as_raw_fd(), w.dent_buf[e.1..].as_ptr().cast()).unwrap();
+                    let mut at = 0;
+                    while at < w.entries.len() {
+                        let first = ask(&w.entries[at]);
+                        if !ctx.may_lack_blocks(&first) {
+                            at += 1;
+                            continue;
+                        }
+                        let row = w.entries[at..].iter().take_while(|e| ctx.may_lack_blocks(&ask(e))).count();
+                        let got = ctx.ask_again(fd.as_raw_fd(), &w.dent_buf, &w.entries[at..], first);
+                        assert_eq!(got.len(), if row >= 64 { 64 } else { (row + 1).min(w.entries.len() - at) }, "{row} of {n}");
+                        assert!(got.iter().zip(&w.entries[at..]).all(|(m, e)| m.unwrap().ino == e.0));
+                        at += got.len();
+                    }
+                }
+                assert_eq!(names, fs::read_dir(&root).unwrap().count());
+                let m = lstat_path(&root).unwrap();
+                let (sum, ..) = ctx.walk(&root, m.dev, m.ino, 0, Some(m), Place::top(false, false), &mut Worker::new(), None);
+                let (mut bytes, mut files) = one_by_one(&root);
+                for d in fs::read_dir(&root).unwrap().map(|e| e.unwrap()).filter(|e| e.file_type().unwrap().is_dir()) {
+                    let (b, f) = one_by_one(&d.path());
+                    (bytes, files) = (bytes + b + d.metadata().unwrap().blocks() * 512, files + f);
+                }
+                assert_eq!((sum.bytes, sum.files), (bytes, files), "{n} {mixed}");
+            }
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_second_look_takes_what_lies_there_now() {
+        let root = std::env::temp_dir().join(format!("diskbroom-second-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let names = ["grown", "file", "folder", "link", "gone", "same"];
+        let (mut buf, mut entries) = (vec![], vec![]);
+        for n in names {
+            sparse(&root.join(n));
+            entries.push((0, buf.len(), n.len()));
+            buf.extend([n.as_bytes(), b"\0"].concat());
+        }
+        let first = names.map(|n| lstat_path(&root.join(n)).unwrap());
+        fs::write(root.join("grown"), vec![1; 9000]).unwrap();
+        fs::write(root.join("new"), vec![1; 5000]).unwrap();
+        fs::rename(root.join("new"), root.join("file")).unwrap();
+        for n in ["folder", "link", "gone"] {
+            fs::remove_file(root.join(n)).unwrap();
+        }
+        fs::create_dir(root.join("folder")).unwrap();
+        std::os::unix::fs::symlink("same", root.join("link")).unwrap();
+        let (matcher, fd) = (Matcher::new(vec![]), open_dir(&root).unwrap());
+        let ctx = blank(&matcher, first[0].touched());
+        let look = |i: usize| ctx.ask_again(fd.as_raw_fd(), &buf, &entries[i..=i], first[i])[0].unwrap();
+        for (i, n) in names.iter().enumerate().filter(|(_, n)| **n != "gone") {
+            let (got, real) = (look(i), lstat_path(&root.join(n)).unwrap());
+            assert_eq!((got.ino, got.mode, got.blocks, got.size), (real.ino, real.mode, real.blocks, real.size), "{n}");
+        }
+        assert!(look(0).ino == first[0].ino && look(0).blocks > 0 && look(2).is_dir() && !look(3).is_file());
+        // One that is gone counts as it was a moment ago, one that was gone at the first look does not count.
+        assert_eq!((look(4).ino, look(4).blocks), (first[4].ino, 0));
+        let row = ctx.ask_again(fd.as_raw_fd(), &buf, &[entries[5], entries[4], entries[0]], first[5]);
+        assert!(row.len() == 2 && row[1].is_none());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn files_that_grow_and_change_during_a_walk_do_no_harm() {
+        let root = std::env::temp_dir().join(format!("diskbroom-moving-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let place = |i: usize| root.join(format!("s{i}"));
+        (0..200).for_each(|i| sparse(&place(i)));
+        let matcher = Matcher::new(vec![]);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let walk = || {
+            let m = lstat_path(&root).unwrap();
+            blank(&matcher, now).walk(&root, m.dev, m.ino, 0, Some(m), Place::top(false, false), &mut Worker::new(), None).0
+        };
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in (0..).take_while(|_| !stop.load(Relaxed)) {
+                    let p = place(i % 100);
+                    match i % 3 {
+                        0 => fs::write(&p, vec![1; 8192]).unwrap(),
+                        1 => sparse(&p),
+                        _ => {
+                            // Takes the place of the old one without a moment in which there is none.
+                            sparse(&root.join("next"));
+                            fs::rename(root.join("next"), &p).unwrap();
+                        }
+                    }
+                }
+            });
+            let sums: Vec<_> = (0..200).map(|_| walk()).collect();
+            stop.store(true, Relaxed);
+            assert!(sums.iter().all(|s| (100..=202).contains(&s.files) && s.bytes <= 202 * 8192));
+        });
+        let sum = walk();
+        assert_eq!((sum.bytes, sum.files), one_by_one(&root));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn cross_dev_sub_is_not_folded_into_whole_on_clean_recall() {
         let root = std::env::temp_dir().join(format!("diskbroom-subvol-{}", std::process::id()));
@@ -2803,7 +2980,7 @@ mod tests {
                 made += 1;
                 changes += 1;
                 let size = if rnd(15) == 0 { (1 << 20) + rnd(1 << 20) } else { rnd(30_000) };
-                let what = rnd(19);
+                let what = rnd(20);
                 log.push(format!("{round}: {what} file {pick:?} folder {dir:?} number {made} inode {:?}", pick.as_ref().map(|p| fs::symlink_metadata(p).unwrap().ino())));
                 match (what, pick) {
                     (0 | 1, _) | (_, None) => {
@@ -2922,6 +3099,12 @@ mod tests {
                         let other = dirs.iter().find(|d| f.parent() != Some(d.as_path()));
                         if let Some(d) = other {
                             let _ = fs::hard_link(&f, d.join(format!("ext_hl_{made}")));
+                        }
+                    }
+                    // New files without blocks. Some get one later, through one of the other changes.
+                    (19, _) if made.is_multiple_of(4) => {
+                        for i in 0..1 + rnd(70) {
+                            sparse(&dir.join(format!("z{made}-{i}")));
                         }
                     }
                     (_, _) => {

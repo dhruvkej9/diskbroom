@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.2
+
+- Scans wait less in folders with many new sparse files or files that are just being written. Such files have no blocks yet, so each was asked about again after 0.2 ms. Now up to 64 in a row share one wait. Every file is still asked again.
+
 ## 1.1.1
 
 - Fixed: an open file whose own name ends in " (deleted)" did not count as in use, so a cleanup did not refuse it, and a quick scan did not know that it can still grow. Linux marks deleted files the same way. The number of names a file has left now decides.

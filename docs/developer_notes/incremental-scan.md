@@ -105,7 +105,7 @@ Known limits:
 
 - Opening a file only to read it is not reported, so the "used" date of a small file can be up to a day old, until the next full scan. Quick scans always had this limit for older files.
 - On a machine that never ran a watcher, and on a disk that the watcher cannot cover, a scan compares dates. It misses a small file with an older date that grew in place, until the file changes again or the next full scan, at most a day.
-- ext4 reports too few blocks, often 0, for a new file in the instant in which it writes it to the disk. `du` sees the same. A scan asks a second time when a new file seems to have no blocks, which leaves very little of this. What is left lasts until the file changes or the next full scan.
+- ext4 reports too few blocks, often 0, for a new file in the instant in which it writes it to the disk. `du` sees the same. A scan asks a second time when a new file seems to have no blocks (up to 64 in a row share one wait of 0.2 ms), which leaves very little of this. What is left lasts until the file changes or the next full scan.
 
 ## When the watcher lost track
 
