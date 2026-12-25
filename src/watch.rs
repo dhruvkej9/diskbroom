@@ -10,7 +10,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const MAGIC: &[u8; 8] = b"dbwatch3";
 const HEADER_LEN: usize = 36; // MAGIC (8) + session_id (8) + stamp (8) + disk count (4) + folder count (4) + file count (4)
@@ -18,7 +18,6 @@ const ENTRY_LEN: usize = 24; // dev (8) + ino (8) + stamp (8)
 /// Set in the stamp of a file that is not where its change was reported.
 const ALONE: u64 = 1 << 63;
 const MAX_DIRTY: usize = 250_000;
-const FLUSH: Duration = Duration::from_millis(250);
 /// Milliseconds to leave events in the kernel after reading some. It joins equal ones, and programs that write a lot do
 /// not wake the watcher each time. In a burst there is no pause, because the queue has an end.
 const PAUSE: libc::c_int = 20;
@@ -127,14 +126,14 @@ fn alive(state: &Path) -> bool {
     unsafe { libc::fcntl(f.as_raw_fd(), libc::F_OFD_GETLK, &mut l) == 0 && l.l_type != libc::F_UNLCK as libc::c_short }
 }
 
-fn bind_sock(state: &Path) -> Option<UnixListener> {
+fn bind_sock(state: &Path) -> std::io::Result<UnixListener> {
     use std::os::unix::fs::PermissionsExt;
     let p = sock_path(state);
     let _ = std::fs::remove_file(&p);
-    let listener = UnixListener::bind(&p).ok()?;
+    let listener = UnixListener::bind(&p)?;
     let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
-    let _ = listener.set_nonblocking(true);
-    Some(listener)
+    listener.set_nonblocking(true)?;
+    Ok(listener)
 }
 
 /// Asks the live watcher to drain fanotify events and flush `watch.state` synchronously (~1 ms).
@@ -366,6 +365,11 @@ impl DirtySet {
         })
     }
 
+    /// These folders count as changed from now on.
+    pub fn mark(&mut self, dirs: &[(u64, u64)]) {
+        self.dirs.extend(dirs.iter().map(|&id| (id, u64::MAX)));
+    }
+
     #[inline]
     pub fn is_dirty(&self, dev: u64, ino: u64) -> bool {
         self.dirs.get(&(dev, ino)).is_some_and(|&g| g > self.since)
@@ -562,7 +566,8 @@ fn run_loop(state: &Path, only: Option<&Path>) -> Result<(), String> {
         return Err(format!("fanotify_init failed: {}", std::io::Error::last_os_error()));
     }
     let fan_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    let sock = bind_sock(state);
+    // Changes stay in memory until a scan asks for them here, so without it no scan could learn of them.
+    let sock = bind_sock(state).map_err(|e| format!("scans could not ask for changes: {e}"))?;
 
     // The kernel reports a changed list of mounts once per change. Opened first, so no change is missed.
     let mount_list = std::fs::File::open("/proc/self/mountinfo").map_err(|e| format!("cannot follow mounts: {e}"))?;
@@ -618,16 +623,15 @@ fn run_loop(state: &Path, only: Option<&Path>) -> Result<(), String> {
 
     let mut buf = vec![0u8; 64 << 10];
     let mut pending_flush = false;
-    let mut last_flush = Instant::now();
     let mut pause = false;
 
     loop {
         // Events were lost, or there are too many to keep. A new session makes the next scan read everything.
         let mut lost = false;
-        let timeout_ms = if pause { PAUSE } else if pending_flush { FLUSH.as_millis() as libc::c_int } else { -1 };
+        let timeout_ms = if pause { PAUSE } else { -1 };
         let mut pfds = [
             libc::pollfd { fd: if pause { -1 } else { fan_fd.as_raw_fd() }, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: sock.as_ref().map_or(-1, AsRawFd::as_raw_fd), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: sock.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: mount_list.as_raw_fd(), events: libc::POLLPRI, revents: 0 },
         ];
         let pr = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
@@ -645,7 +649,7 @@ fn run_loop(state: &Path, only: Option<&Path>) -> Result<(), String> {
         // Taken before the events are read: one that asks later may know of changes this round does not see.
         let mut asking = vec![];
         if pr > 0 && (pfds[1].revents & libc::POLLIN) != 0 {
-            asking.extend(sock.iter().flat_map(|l| std::iter::from_fn(|| l.accept().ok())));
+            asking.extend(std::iter::from_fn(|| sock.accept().ok()));
         }
         let flush_req = !asking.is_empty();
         let moved = pr > 0 && pfds[2].revents != 0;
@@ -655,7 +659,8 @@ fn run_loop(state: &Path, only: Option<&Path>) -> Result<(), String> {
         if (pr > 0 && (pfds[0].revents & libc::POLLIN) != 0) || flush_req {
             pause = drain_events(fan_fd.as_raw_fd(), &mut buf, &mut disks, &mut changes, &mut pending_flush, &mut lost) < BURST;
         }
-        if lost || changes.len() > MAX_DIRTY {
+        lost |= changes.len() > MAX_DIRTY;
+        if lost {
             session_id = random_session(every_write)?;
             changes.unmute(fan_fd.as_raw_fd());
             changes = Changes::default();
@@ -666,11 +671,12 @@ fn run_loop(state: &Path, only: Option<&Path>) -> Result<(), String> {
             pending_flush |= changes.forget_deleted(&mut disks);
         }
         disks.open.clear();
-        if pending_flush && (lost || flush_req || pr == 0 || last_flush.elapsed() >= FLUSH) {
+        // A scan reads the list only after it was answered here. To write it at other times would wear the disk for
+        // nobody. A new session is written at once: whoever still trusts the old one must see that it ended.
+        if pending_flush && (lost || flush_req) {
             // An outdated list would hide changes, so a watcher that cannot save it stops.
             save(session_id, &mut changes)?;
             pending_flush = false;
-            last_flush = Instant::now();
         }
         for (mut client, _) in asking {
             let _ = client.write_all(b"ok");
@@ -700,6 +706,7 @@ pub(crate) fn write_state_for_test(state_path: &Path, session: u64, watched: &[u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn the_list_counts_only_for_its_session_its_disks_and_a_live_watcher() {

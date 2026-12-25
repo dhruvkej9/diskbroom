@@ -22,7 +22,7 @@ flowchart TD
 | Which folders | Every folder that did not change in the last 2 seconds |
 | Live files | 1 MB or more, more than one hard link, or written to in the last 2 days. Every scan asks the disk for their size |
 | Damaged or old file | Ignored, the scan reads everything |
-| Command probes | `docker`, `apt`, `journal`, `snap` results are cached in `probes.json` for 5 minutes on quick scans and cleared after every cleanup |
+| Command probes | `docker`, `apt`, `journal`, `snap` results are cached in `probes.json`. After 5 minutes a quick scan still uses them, says how old they are and has them asked again in the background (`agent probes`). It waits for new ones after a day, in a full scan that was asked for, and after a cleanup that used one of these commands |
 
 A program can keep a log or database open and write to it for days. Its folder does not change, and the watcher hears nothing until the file is closed, or nothing at all when it lies in a container layer. That is why live files are always measured.
 
@@ -38,7 +38,7 @@ Two things wait for the next full scan, at most a day later. **Full scan** asks 
 ```mermaid
 flowchart LR
   K[Kernel events] --> W[Watcher]
-  W -->|on-demand flush via watch.sock, or every 250 ms| S[(watch.state)]
+  W -->|when a scan asks via watch.sock| S[(watch.state)]
   W -->|holds a lock while it lives| L[(watch.lock)]
   S --> Q[Quick scan]
   L --> Q
@@ -54,7 +54,7 @@ flowchart LR
 | Disk the watcher does not cover | Compares dates |
 
 - It needs root and Linux 5.17 or newer. Only one can run per machine.
-- Before reading `watch.state`, a quick scan asks the watcher to flush pending kernel events synchronously over `watch.sock` (~1 ms), falling back to a 0.6 s wait only if an older watcher without `watch.sock` is running.
+- Before reading `watch.state`, a quick scan asks the watcher to flush pending kernel events synchronously over `watch.sock` (~1 ms).
 - Better run it as its own service than run a hub that faces the internet as root.
 
 A scan can also trust the watcher for single files: see [incremental-scan.md](incremental-scan.md).

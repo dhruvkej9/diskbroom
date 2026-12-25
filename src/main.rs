@@ -77,6 +77,10 @@ fn agent(args: &[String]) {
                 _ => fail("bad request"),
             }
         }
+        Some("probes") => {
+            system::be_nice();
+            system::refresh_probes();
+        }
         Some("watch") => {
             if let Err(e) = watch::run() {
                 fail(&format!("diskbroom watch: {e}"));

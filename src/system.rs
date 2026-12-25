@@ -13,7 +13,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const JOURNAL_KEEP: u64 = 200 << 20;
@@ -602,6 +602,8 @@ pub fn probe_all() -> HashMap<&'static str, Value> {
 }
 
 const PROBE_TTL: u64 = 300;
+/// Older answers are not used at all.
+const PROBE_MAX: u64 = 86_400;
 const PROBE_IDS: [&str; 8] = [
     "docker-builder",
     "docker-containers",
@@ -629,29 +631,44 @@ pub fn clear_probe_cache() {
     let _ = std::fs::remove_file(probe_cache_path());
 }
 
+fn load_probes(path: &Path) -> Option<ProbeCache> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+/// Also says whether the answers are old enough to be asked for again.
 fn probe_all_cached_at(
     path: &Path,
     fresh: bool,
     now: u64,
     root: bool,
     run: impl FnOnce() -> HashMap<&'static str, Value>,
-) -> HashMap<&'static str, Value> {
+) -> (HashMap<&'static str, Value>, bool) {
     if !fresh
-        && let Ok(text) = std::fs::read_to_string(path)
-        && let Ok(c) = serde_json::from_str::<ProbeCache>(&text)
+        && let Some(c) = load_probes(path)
         && c.root == root
         && now >= c.time
-        && now - c.time < PROBE_TTL
+        && now - c.time < PROBE_MAX
     {
+        let age = now - c.time;
+        let stale = age >= PROBE_TTL;
         let mut out = HashMap::with_capacity(c.probes.len());
-        for (k, v) in c.probes {
+        for (k, mut v) in c.probes {
             if let Some(&id) = PROBE_IDS.iter().find(|&&id| id == k) {
+                if stale && let Some(note) = v["note"].as_str() {
+                    let ago = if age < 7200 { format!("{} min", age / 60) } else { format!("{} h", age / 3600) };
+                    v["note"] = format!("{note}, checked {ago} ago").into();
+                }
                 out.insert(id, v);
             }
         }
-        return out;
+        return (out, stale);
     }
     let out = run();
+    save_probes(path, now, root, &out);
+    (out, false)
+}
+
+fn save_probes(path: &Path, now: u64, root: bool, out: &HashMap<&'static str, Value>) {
     let payload = ProbeCache {
         time: now,
         root,
@@ -666,16 +683,43 @@ fn probe_all_cached_at(
             let _ = std::fs::rename(&tmp, path);
         }
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Docker, apt and snap can take many seconds to answer. A quick scan does not wait for them when an answer from the
+/// last day is there: it shows that one with its age and has them asked again in the background, for the next scan.
+/// With `fresh`, or after one of their cleanups, it waits.
+pub fn probe_all_cached(fresh: bool) -> HashMap<&'static str, Value> {
+    let root = unsafe { libc::geteuid() } == 0;
+    let (out, stale) = probe_all_cached_at(&probe_cache_path(), fresh, unix_now(), root, probe_all);
+    if stale && let Ok(exe) = std::env::current_exe() {
+        let mut c = Command::new(exe);
+        c.args(["agent", "probes"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        // In a session of its own it outlives the connection of this scan.
+        // SAFETY: setsid may be called between fork and exec.
+        unsafe { c.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
+        let _ = c.spawn();
+    }
     out
 }
 
-/// Reuses command probe results for 5 minutes on quick scans unless `fresh` is requested.
-pub fn probe_all_cached(fresh: bool) -> HashMap<&'static str, Value> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let root = unsafe { libc::geteuid() } == 0;
-    probe_all_cached_at(&probe_cache_path(), fresh, now, root, probe_all)
+/// Asks the slow commands again and saves the answers, unless another process is at it.
+pub fn refresh_probes() {
+    let path = probe_cache_path();
+    let Ok(lock) = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path.with_extension("lock")) else { return };
+    let (Ok(()), Some(before)) = (lock.try_lock(), load_probes(&path)) else { return };
+    // The one before may have just finished.
+    if unix_now().saturating_sub(before.time) < PROBE_TTL {
+        return;
+    }
+    let (now, out) = (unix_now(), probe_all());
+    // After a cleanup these answers are too old. Then there is no file, or a newer one.
+    if load_probes(&path).is_some_and(|c| c.time == before.time) {
+        save_probes(&path, now, unsafe { libc::geteuid() } == 0, &out);
+    }
 }
 
 pub fn run_command(id: &str) -> Result<(), String> {
@@ -892,6 +936,7 @@ mod tests {
             sample(calls)
         });
         assert_eq!(calls, 1);
+        let r1 = r1.0;
         assert_eq!(r1["sys-autoremove"]["size"], 2 << 20);
         // Within TTL and same root flag: cache hit, closure does not run.
         let r2 = probe_all_cached_at(&path, false, 1200, true, || {
@@ -899,6 +944,8 @@ mod tests {
             sample(calls)
         });
         assert_eq!(calls, 1);
+        assert!(!r2.1);
+        let r2 = r2.0;
         assert_eq!(r2["sys-autoremove"]["size"], 2 << 20);
         // Different root flag: cache miss.
         let _ = probe_all_cached_at(&path, false, 1201, false, || {
@@ -906,8 +953,11 @@ mod tests {
             sample(calls)
         });
         assert_eq!(calls, 2);
-        // Expired TTL: cache miss.
-        let _ = probe_all_cached_at(&path, false, 1600, false, || {
+        // Older: the saved answer with its age, and the wish to ask again.
+        let (old, stale) = probe_all_cached_at(&path, false, 1201 + 7200, false, || unreachable!());
+        assert!(stale && old["sys-autoremove"]["note"] == "ok, checked 2 h ago");
+        // More than a day old: asked again.
+        let _ = probe_all_cached_at(&path, false, 1201 + PROBE_MAX, false, || {
             calls += 1;
             sample(calls)
         });

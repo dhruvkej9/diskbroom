@@ -302,7 +302,8 @@ pub fn run(req: Request, emit: impl Fn(&Value)) {
         }
         emit(&json!({"t": "item", "rule": it.rule, "path": it.path.to_string_lossy(), "freed": freed, "error": error}));
     }
-    if !req.items.is_empty() {
+    // Only these commands change what docker, apt and snap say.
+    if req.items.iter().any(|i| i.path.as_os_str().is_empty()) {
         system::clear_probe_cache();
     }
     emit(&json!({"t": "cleaned", "freed": total}));

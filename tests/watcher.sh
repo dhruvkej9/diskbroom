@@ -31,7 +31,8 @@ facts() { jq -S '[.files, [.trees[] | [recurse(.c[]?) | [.n, .s, .f]]], .groups,
 same() { # NAME [quick]: with "quick" the scan must not have fallen back to reading everything
   local q f; q=$(scan); f=$(scan full)
   if ! diff <(facts <<< "$q") <(facts <<< "$f") > "$tmp/diff"; then echo "FAILED $1"; head -40 "$tmp/diff"; exit 1; fi
-  if [ "${2:-}" = quick ] && [ "$(jq .quick <<< "$q")" != true ]; then echo "FAILED $1: not a quick scan"; exit 1; fi
+  if [ "${2:-}" = quick ] && [ "$(jq .quick <<< "$q")" != true ]; then echo "FAILED $1: not a quick scan, $(jq .why <<< "$q")"; exit 1; fi
+  if [ "${2:-}" != quick ] && [ -n "${2:-}" ] && [ "$(jq -r .why <<< "$q")" != "$2" ]; then echo "FAILED $1: the reason is $(jq .why <<< "$q")"; exit 1; fi
   echo "ok $1 (quick: $(jq .quick <<< "$q"), $(jq .files <<< "$q") files)"
 }
 
@@ -114,9 +115,9 @@ same "more events than the kernel keeps"
 
 kill -9 "$pid"; wait "$pid" 2> /dev/null || true
 truncate -s 60000 "$root/data/d800/f1"
-same "no watcher"
+same "no watcher" "the watcher is not running"
 rm "$root/var/cache/diskbroom/watch.sock"; start; truncate -s 65000 "$root/data/d900/f1"
-same "a new watcher"
+same "a new watcher" "the watcher started after the last scan"
 
 scan full > /dev/null
 grow_all f1
@@ -155,7 +156,13 @@ mv "$home/.cache/pip/moved" "$home/mix/a"; mv "$home/mix/was-cache" "$home/.cach
 # The other names of these files lie in folders that look unchanged.
 scan full > /dev/null; mkdir -p "$home/names/deep"; cp -al "$home/.vscode-server/bin/old" "$home/names/deep/a"
 close "a close look at files with a second name" /data/home
-same "files with a second name"
+[ "$(scan | jq '.again // 0')" -gt 0 ] || { echo "FAILED: nothing was looked for"; exit 1; }
+same "files with a second name" quick
+scan full > /dev/null; cp -al "$home/.vscode-server/bin/new" "$home/names/gone"; rm -r "$home/names/gone"
+again=$(scan | jq '.again // 0'); [ "$again" -gt 0 ] || { echo "FAILED: the second look was not needed"; exit 1; }
+[ "$(scan | jq .again)" = null ] || { echo "FAILED: every scan looks twice"; exit 1; }
+same "a second name that came and went" quick
+grow "$home/.vscode-server/bin/new/f7"; same "one of these files that grew after that" quick
 scan full > /dev/null; cp -al "$home/.vscode-server/bin/old" "$home/names/deep/b"
 rm "$root/var/cache/diskbroom/incremental"; scan > /dev/null; touch "$root/var/cache/diskbroom/incremental"
 same "a scan in normal mode in between"
@@ -175,6 +182,21 @@ kill -STOP "$pid"; files "$root/data/flood2" 0 19900; grow_all f5; kill -CONT "$
 same "old files that grew among lost events"
 [ "$(session)" != "$before" ] || { echo "FAILED: lost events went unnoticed"; exit 1; }
 same "the scan after lost events" quick
+
+# The list of changes stays in memory until a scan asks for it.
+written() { sync -f "$state"; awk '/^write_bytes/ {print $2}' "/proc/$pid/io"; }
+for i in $(seq 5000); do : > "$root/data/d$((i % 19 * 100))/many$i"; done; scan > /dev/null
+saved=$(stat -c '%i %Y' "$state") before=$(written)
+for i in $(seq 40); do echo "$i" >> "$root/data/quiet/busy$((i % 5))"; echo "$i" > "$root/data/quiet/new$i"; sleep .1; done
+[ "$(stat -c '%i %Y' "$state") $(written)" = "$saved $before" ] || { echo "FAILED: the watcher wrote without a question"; exit 1; }
+echo "ok changes without a scan write nothing"
+same "the scan after that long silence" quick
+[ "$(stat -c '%i %Y' "$state")" != "$saved" ] || { echo "FAILED: a scan got an old list"; exit 1; }
+rm "$root/data"/*/many*
+mv "${state%.state}.sock" "$state.away"; echo x >> "$root/data/d0/f9"
+same "a watcher that cannot be asked" "the watcher did not answer"
+mv "$state.away" "${state%.state}.sock"
+same "the same watcher, asked again" quick
 
 scan full > /dev/null
 cache=$root/var/cache/diskbroom/folders size=$(stat -c %s "$root/var/cache/diskbroom/folders")

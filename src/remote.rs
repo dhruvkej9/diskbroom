@@ -154,9 +154,9 @@ fn ssh(s: &Server, data: &Path, script: &str) -> Result<(Command, Option<std::fs
     c.args(["-T", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=12"]);
     c.args(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]);
     c.args(["-o", "Compression=yes"]);
-    // Signing in takes most of a short request, so a connection stays open for a minute.
+    // Signing in takes most of a short request, so a connection stays open for ten minutes.
     if let Some(p) = shared(s, data) {
-        c.args(["-o", "ControlMaster=auto", "-o", "ControlPersist=60"]).arg("-o").arg(format!("ControlPath={p}"));
+        c.args(["-o", "ControlMaster=auto", "-o", "ControlPersist=600"]).arg("-o").arg(format!("ControlPath={p}"));
     }
     if let Some(p) = s.port {
         c.args(["-p", &p.to_string()]);

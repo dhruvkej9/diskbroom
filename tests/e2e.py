@@ -184,6 +184,43 @@ def secrets(hub):
     check("saved data is readable by its owner only", set(modes.values()) == {"0o600"}, modes)
 
 
+def several(hub, sid):
+    """One server answers, one hangs, one refuses. A program named ssh stands for the other two."""
+    program("sleep")
+    put("/bin/ssh", b"""#!/bin/sh
+while [ "$1" != -- ]; do shift; done
+echo "$2" >> /ssh.log
+[ "$2" = refuses ] && { echo "connect to host: Connection refused" >&2; exit 255; }
+while [ ! -e /go ]; do sleep .05; done
+exec /diskbroom agent scan
+""")
+    os.chmod(real("/bin/ssh"), 0o755)
+    ids = {n: hub.api("servers", {"id": "", "name": n, "host": n, "auth": "auto"})[1]["id"] for n in ["slow", "refuses"]}
+    now = lambda i: next(s for s in hub.api("state")[1]["servers"] if s["id"] == i)
+    # The slow one first: nobody may wait for it.
+    asked = [hub.api(f"servers/{i}/scan", {})[0] for i in [ids["slow"], ids["refuses"], sid]]
+    here, refuses, slow = hub.idle(sid), hub.idle(ids["refuses"]), now(ids["slow"])
+    check("one server that hangs holds up no other", asked == [200] * 3 and not here["status"]["error"] and here["summary"], asked)
+    check("all were asked before the slow one answered", sorted(open(real("/ssh.log")).read().split()) == ["refuses", "slow"] and slow["status"]["phase"] == "scan" and slow["elapsed"] > 0, slow)
+    check("an error stays with its server", "Nothing listens" in (refuses["status"]["error"] or "") and not slow["status"]["error"], refuses["status"])
+    time.sleep(1)
+    put("/go")
+    slow = hub.idle(ids["slow"])
+    m = slow["summary"]
+    check("the time shown counts the wait to connect", m and m["total_ms"] >= m["ms"] + 1000, m)
+    v = hub.api(f"servers/{ids['slow']}/scan")[1]
+    check("the saved scan and the history keep it", v["total_ms"] == m["total_ms"] == hub.api(f"servers/{ids['slow']}/history")[1][-1]["total_ms"])
+    hub.api(f"servers/{sid}/scan", {"full": True})
+    m = hub.idle(sid)["summary"]
+    check("a full scan says why", not m["quick"] and m["why"] == "it was asked for", m)
+    hub.scan(sid)
+    m = hub.server()["summary"]
+    check("a quick one needs no reason", m["quick"] and not m["why"], m)
+    for i in ids.values():
+        hub.api("servers/" + i, method="DELETE")
+    os.remove(real("/bin/ssh"))
+
+
 def fill():
     mb = b"\1" * (2 << 20)
     put(HOME + "/.cache/pip/a/b", mb)
@@ -523,6 +560,7 @@ def inside(binary):
     login(hub)
     secrets(hub)
     no_login("/data/open")
+    several(hub, sid)
     cleaning(hub, sid)
     dates(hub, sid)
     strict(binary)

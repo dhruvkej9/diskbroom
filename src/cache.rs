@@ -1,11 +1,12 @@
 //! Remembers folders that did not change, so the next scan can skip their files.
-//! Zero-copy mmap sorted binary format (dbcache9): instant startup, low RAM, raw passthrough for unchanged folders.
+//! Zero-copy mmap sorted binary format (dbcachea): instant startup, low RAM, raw passthrough for unchanged folders.
 
+use crate::ids::IdSet;
 use std::io::{BufWriter, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"dbcache9";
+const MAGIC: &[u8; 8] = b"dbcachea";
 const END: &[u8; 8] = b"complete";
 const HEADER_LEN: usize = 36; // MAGIC (8) + full (8) + watch_id (8) + stamp (8) + check (4)
 const FOOTER_LEN: usize = 24; // index check (4) + index_offset (8) + count (4) + END (8)
@@ -71,6 +72,27 @@ pub struct Folder {
     pub live: Vec<Live>,
     /// Left out of the totals too, because only one name of each file counts.
     pub links: Vec<Link>,
+    /// The numbers of the files in the totals, see `pack`. They tell where a file lies whose change came without a folder.
+    /// Reading a folder leaves it empty: few need it, and to copy it takes time. `calm_of` gets it.
+    pub calm: Vec<u8>,
+}
+
+/// `calm` of a record that was read before, so it is known to be whole.
+pub fn calm_of(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut b = raw.get(4..)?;
+    let (_, _, len) = (take(&mut b)?, take(&mut b)?, take(&mut b)?);
+    b.get(..len as usize).map(<[u8]>::to_vec)
+}
+
+/// Sorted numbers as the steps between them, about two bytes each.
+pub fn pack(mut inos: Vec<u64>) -> Vec<u8> {
+    inos.sort_unstable();
+    let (mut out, mut last) = (Vec::with_capacity(inos.len() * 2 + 4), 0);
+    for i in inos {
+        put(&mut out, i - last);
+        last = i;
+    }
+    out
 }
 
 #[inline]
@@ -117,9 +139,11 @@ impl Folder {
     pub fn encode_into(&self, o: &mut Vec<u8>) {
         o.clear();
         o.extend_from_slice(&[0; 4]);
+        for v in [self.dev, self.ino, self.calm.len() as u64] {
+            put(o, v);
+        }
+        o.extend_from_slice(&self.calm);
         for v in [
-            self.dev,
-            self.ino,
             self.mtime,
             self.ctime,
             self.parent,
@@ -175,15 +199,17 @@ impl Folder {
         o[..4].copy_from_slice(&sum);
     }
 
-    /// Without `subs` the names of the subfolders are left out, because to copy them takes most of the time.
+    /// `calm` is left out, see there. Without `subs` the names of the subfolders are too, because to copy them takes most of the time.
     fn decode(raw: &[u8], subs: bool) -> Option<Folder> {
         let (sum, mut b) = raw.split_first_chunk::<4>()?;
         if check(b) != *sum {
             return None;
         }
+        let (dev, ino, len) = (take(&mut b)?, take(&mut b)?, take(&mut b)? as usize);
+        b = b.split_at_checked(len)?.1;
         let mut f = Folder {
-            dev: take(&mut b)?,
-            ino: take(&mut b)?,
+            dev,
+            ino,
             mtime: take(&mut b)?,
             ctime: take(&mut b)?,
             parent: take(&mut b)?,
@@ -398,6 +424,30 @@ impl Old {
         None
     }
 
+    /// The folders whose totals hold these files. None when one of them is in no folder here. Reads all records, so it is
+    /// only for the rare scan that did not meet a changed file. A damaged record names too few or wrong folders, and the
+    /// scan after this still misses the file then.
+    pub fn holders(&self, files: &IdSet) -> Option<Vec<(u64, u64)>> {
+        let (mut found, mut dirs) = (IdSet::default(), Vec::new());
+        for i in 0..self.count {
+            let (_, off, len) = self.index_entry(i);
+            let Some(mut b) = self.bytes().get(off as usize + 4..(off as usize).saturating_add(len as usize)) else { continue };
+            let (Some(dev), Some(ino), Some(len)) = (take(&mut b), take(&mut b), take(&mut b)) else { continue };
+            let Some(mut calm) = b.get(..len as usize) else { continue };
+            let (mut at, before) = (0u64, found.len());
+            while let Some(step) = take(&mut calm) {
+                at = at.wrapping_add(step);
+                if files.contains(&(dev, at)) {
+                    found.insert((dev, at));
+                }
+            }
+            if found.len() > before {
+                dirs.push((dev, ino));
+            }
+        }
+        (found.len() == files.len()).then_some(dirs)
+    }
+
     pub fn get(&self, dev: u64, ino: u64, mtime: u64, ctime: u64, subs: bool) -> Option<(Folder, &[u8])> {
         let (f, raw) = self.lookup(dev, ino, key(dev, ino), subs)?;
         ((f.mtime, f.ctime) == (mtime, ctime)).then_some((f, raw))
@@ -554,8 +604,9 @@ mod tests {
                 Live { name: b"link.rs".to_vec(), ino: 78, mode: 0o120777, nlink: 3, blocks: 8, mtime: 0, ctime: 5, atime: 9 },
             ],
             links: vec![Link { ino: u64::MAX, touched: 1_800_000_003, blocks: 2047, kind: 8 }, Link { ino: 5, ..Default::default() }],
+            calm: pack(vec![9_000_000_000, 12, 700]),
         };
-        let b = Folder { ino: 2, live: vec![], ..a.clone() };
+        let b = Folder { ino: 2, live: vec![], calm: vec![], ..a.clone() };
         let mut n = New::create(&p, 100, 42, 6).unwrap();
         n.add(&a).unwrap();
         n.add(&b).unwrap();
@@ -563,11 +614,16 @@ mod tests {
         let old = Old::load(&p, 100).unwrap();
         assert_eq!((old.watch_id, old.stamp), (42, 6));
         let (got_a, raw_a) = old.get(66305, 9, u64::MAX, 7, true).unwrap();
+        assert_eq!(calm_of(raw_a).unwrap(), a.calm);
+        let a = Folder { calm: vec![], ..a };
         assert_eq!(got_a, a);
         assert_eq!(old.get(66305, 2, u64::MAX, 7, true).unwrap().0, b);
         assert_eq!(old.get_unchecked(66305, 9, true).unwrap().0, a);
         assert!(old.get(66305, 9, 1, 7, true).is_none());
         assert!(old.get(66305, 3, u64::MAX, 7, true).is_none());
+        let holders = |inos: &[u64]| old.holders(&inos.iter().map(|&i| (66305, i)).collect());
+        assert_eq!(holders(&[12, 9_000_000_000]).unwrap().len(), 1);
+        assert!(holders(&[12, 13]).is_none() && old.holders(&[(1, 12)].into_iter().collect()).is_none());
         assert!(Old::load(&p, 101).is_none());
 
         let p2 = p.with_extension("p2");

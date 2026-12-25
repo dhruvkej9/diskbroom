@@ -22,7 +22,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
@@ -50,6 +50,9 @@ struct Status {
     bytes: u64,
     used: u64,
     error: Option<String>,
+    /// When the job was handed out. The clock of the server does not matter for it.
+    #[serde(skip)]
+    begun: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -138,6 +141,15 @@ struct ScanFile {
     files: u64,
     #[serde(default)]
     quick: bool,
+    /// Why everything was read.
+    #[serde(default)]
+    why: String,
+    /// Folders that were read a second time.
+    #[serde(default)]
+    again: u64,
+    /// From the request to the answer, with the time to connect. The hub adds it.
+    #[serde(default)]
+    total_ms: Option<u64>,
     disks: Vec<DiskSum>,
     groups: Vec<smart::Group>,
 }
@@ -164,6 +176,7 @@ fn summarize(raw: &str) -> Option<(Value, Value)> {
     let sizes = json!(smart::sizes(&s.groups));
     let summary = json!({
         "host": s.host, "os": s.os, "root": s.root, "time": s.time, "ms": s.ms, "files": s.files, "quick": s.quick,
+        "why": s.why, "again": s.again, "total_ms": s.total_ms.unwrap_or(s.ms),
         // Names this result. Two scans can end in the same second.
         "rev": random_hex().ok()?,
         "disks": s.disks, "safe": safe, "review": review, "cats": cats,
@@ -260,13 +273,14 @@ impl Hub {
         }
         let p: P = serde_json::from_str(line).unwrap_or_default();
         self.with(id, |e| {
-            e.status = Status { phase: e.status.phase, note: p.phase, files: p.files, bytes: p.bytes, used: p.used, error: None }
+            e.status = Status { phase: e.status.phase, note: p.phase, files: p.files, bytes: p.bytes, used: p.used, error: None, begun: e.status.begun }
         });
         self.notify();
     }
 
     async fn scan(&self, s: &Server, full: bool) -> Result<(), String> {
-        let mut result = String::new();
+        let (mut result, begun) = (String::new(), Instant::now());
+        self.with(&s.id, |e| e.status.begun = Some(begun));
         remote::run(s, &self.cfg.data, &self.agents, if full { "scan full" } else { "scan" }, "", |l| {
             if l.starts_with("{\"t\":\"progress\"") || l.contains("\"t\":\"progress\"") && l.len() < 400 {
                 self.progress(&s.id, &l)
@@ -275,11 +289,13 @@ impl Hub {
             }
         })
         .await?;
+        let result = result.replacen('{', &format!("{{\"total_ms\":{},", begun.elapsed().as_millis()), 1);
         let (summary, groups) = summarize(&result).ok_or("The server sent an incomplete scan.")?;
         save(&self.scan_path(&s.id), result.as_bytes()).map_err(|e| format!("could not save the scan: {e}"))?;
         let used: u64 = summary["disks"].as_array().into_iter().flatten().filter_map(|d| d["used"].as_u64()).sum();
         let total: u64 = summary["disks"].as_array().into_iter().flatten().filter_map(|d| d["total"].as_u64()).sum();
-        let find = json!({"t": "scan", "time": now(), "used": used, "total": total, "files": summary["files"], "ms": summary["ms"], "groups": groups});
+        let find = json!({"t": "scan", "time": now(), "used": used, "total": total, "files": summary["files"], "ms": summary["ms"],
+            "total_ms": summary["total_ms"], "quick": summary["quick"], "why": summary["why"], "groups": groups});
         self.log(&s.id, &find);
         self.with(&s.id, |e| {
             e.summary = Some(summary);
@@ -474,7 +490,7 @@ async fn state(State(hub): State<App>) -> Json<Value> {
             json!({
                 "id": s.id, "name": s.name, "host": s.host, "user": s.user, "port": s.port, "auth": s.auth,
                 "has_secret": !s.secret.is_empty(), "has_sudo_password": !s.sudo_password.is_empty(),
-                "status": e.status, "summary": e.summary, "gone": e.gone,
+                "status": e.status, "elapsed": e.status.begun.map(|b| b.elapsed().as_millis() as u64), "summary": e.summary, "gone": e.gone,
             })
         })
         .collect();

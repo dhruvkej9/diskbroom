@@ -44,7 +44,10 @@ function ago(t) {
   if (d < 60) return 'just now';
   for (const [n, u] of [[31536000, 'y'], [2592000, 'mo'], [86400, 'd'], [3600, 'h'], [60, 'min']]) if (d >= n) return Math.floor(d / n) + ' ' + u + ' ago';
 }
-const took = ms => ms < 1000 ? ms + ' ms' : ms < 90000 ? (ms / 1000).toFixed(1) + ' s' : Math.round(ms / 60000) + ' min';
+const took = ms => ms < 1000 ? ms + ' ms' : ms < 90000 ? (ms / 1000).toFixed(1) + ' s' : ms < 600000 ? `${Math.floor(ms / 60000)} min ${Math.floor(ms / 1000) % 60} s` : Math.round(ms / 60000) + ' min';
+/* The time from the tap to the answer. A slow login is named, because the scan is not to blame for it. */
+const howScanned = m => { const all = m.total_ms ?? m.ms, wait = all - m.ms; return `${m.quick ? 'quick' : 'full'} scan ${ago(m.time)} in ${took(all)}${wait >= 1000 ? `, ${took(wait)} of it to connect` : ''}`; };
+const whyScanned = m => m.why ? `Everything was read, because ${m.why}.` : m.again ? `${count(m.again)} ${m.again === 1 ? 'folder was' : 'folders were'} read again, because files in them got another name.` : '';
 const when = t => new Date(t * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 const pct = d => d.total ? 100 * d.used / (d.used + d.avail || d.total) : 0;
 const level = p => p >= 90 ? 'bad' : p >= 80 ? 'warn' : '';
@@ -123,7 +126,7 @@ async function refresh() {
   let failed = false;
   try {
     const next = await api('state');
-    const shape = v => JSON.stringify(v && v.servers.map(x => [x, x.status.phase, x.status.error].map((y, i) => i ? y : { ...y, status: 0 })));
+    const shape = v => JSON.stringify(v && v.servers.map(x => [x, x.status.phase, x.status.error].map((y, i) => i ? y : { ...y, status: 0, elapsed: 0 })));
     const same = shape(next) === shape(state);
     state = next;
     if (next.seq) eventSeq = next.seq;
@@ -412,7 +415,7 @@ function jobText(sv) {
   const t = sv.status, share = t.used ? Math.min(99, 100 * t.bytes / t.used) : 0;
   const text = t.phase === 'clean' ? `${t.note}${t.bytes ? ', ' + size(t.bytes) + ' freed so far' : ''}`
     : t.note || `${count(t.files)} files, ${size(t.bytes)}${t.used ? ' of ' + size(t.used) : ''}`;
-  return [h('b', {}, t.phase === 'clean' ? 'Cleaning' : 'Scanning'), ' ', h('span', { className: 'dim' }, text),
+  return [h('b', {}, t.phase === 'clean' ? 'Cleaning' : 'Scanning'), ' ', h('span', { className: 'dim' }, text + (sv.elapsed >= 1000 ? `, ${took(sv.elapsed)}` : '')),
     h('div', { className: 'meter' }, h('i', { style: { width: (t.phase === 'clean' ? 0 : share) + '%', background: 'var(--ai)' } }))];
 }
 function sidebar() {
@@ -447,12 +450,17 @@ function homePage() {
       h('div', { className: 'grow' }, can ? [h('div', { className: 'hero' }, size(can)), h('p', { className: 'dim' }, `can go across ${done.length} scanned ${done.length === 1 ? 'server' : 'servers'}`)]
         : [h('h1', {}, 'All servers'), h('p', { className: 'dim' }, done.length ? 'Nothing to clean right now.' : 'Scan a server to see what fills it. Scanning never changes a file.')]),
       h('div', { className: 'btns' }, h('button', { className: 'btn', onclick: () => serverForm() }, icon('plus'), 'Add server'),
-        h('button', { className: 'btn main', disabled: !idle.length, onclick: attempt(async () => { await Promise.all(idle.map(x => api(`servers/${x.id}/scan`, {}))); refresh(); }) }, icon('scan'), 'Scan all')),
+        h('button', { className: 'btn main', disabled: !idle.length, onclick: attempt(async () => {
+          /* Each server on its own: one that cannot start must not hide the others. */
+          const asked = await Promise.allSettled(idle.map(x => api(`servers/${x.id}/scan`, {}))), failed = asked.find(x => x.status === 'rejected');
+          await refresh();
+          if (failed) throw failed.reason;
+        }) }, icon('scan'), 'Scan all')),
       can > 0 && split(cats, true)),
     h('div', { className: 'fleet' }, list.map(sv => {
       const m = sv.summary, d = m && main(m);
       return h('div', { className: 'panel card' },
-        h('div', {}, h('a', { href: `#/${sv.id}` }, sv.name), h('div', { className: 'dim small' }, m ? `scanned ${ago(m.time)}` : sv.auth === 'local' ? 'this machine' : sv.host)),
+        h('div', {}, h('a', { href: `#/${sv.id}` }, sv.name), h('div', { className: 'dim small' }, m ? howScanned(m) : sv.auth === 'local' ? 'this machine' : sv.host), m?.why && h('div', { className: 'dim small' }, whyScanned(m))),
         h('div', { className: 'use' }, sv.status.phase !== 'idle' ? h('div', { 'data-job': sv.id }) : sv.status.error ? h('span', { className: 'small', style: { color: 'var(--bad)' } }, sv.status.error)
           : d ? [h('div', { className: 'small' }, `${size(d.used)} of ${size(d.total)} · `, h('b', {}, `${size(d.avail)} free`)), meter(d, true), flags(m)] : h('span', { className: 'dim' }, 'Not scanned yet')),
         m && m.safe + m.review > 0 && h('div', { className: 'can' }, h('div', {}, h('b', { className: 'big' }, size(m.safe + m.review)), h('span', { className: 'dim small' }, ' can go')), split(m.cats)),
@@ -484,7 +492,7 @@ function serverPage(sv) {
   const last = ready && history.at(-1)?.t === 'scan' && history.at(-2)?.t === 'clean' ? history.at(-2) : null;
   return [
     h('div', { className: 'head' },
-      h('div', { className: 'grow' }, h('h1', {}, sv.name), h('p', { className: 'dim small' }, m ? `${m.os} · ${count(m.files)} files · ${m.quick ? 'quick' : 'full'} scan ${ago(m.time)} in ${took(m.ms)}` : sv.auth === 'local' ? 'This machine' : [sv.user, sv.host].filter(Boolean).join('@'))),
+      h('div', { className: 'grow' }, h('h1', {}, sv.name), h('p', { className: 'dim small' }, m ? `${m.os} · ${count(m.files)} files · ${howScanned(m)}` : sv.auth === 'local' ? 'This machine' : [sv.user, sv.host].filter(Boolean).join('@')), m && whyScanned(m) && h('p', { className: 'dim small' }, whyScanned(m))),
       h('div', { className: 'btns' },
         h('button', { className: 'btn icon', title: 'Edit server', 'aria-label': 'Edit server', onclick: () => serverForm(sv) }, icon('edit')),
         h('button', { className: 'btn main', disabled: busy, onclick: startScan(sv) }, icon('scan'), m ? 'Scan again' : 'Scan'),
@@ -817,6 +825,7 @@ function chartsTab() {
 }
 function logTab() {
   return h('div', { className: 'panel' }, [...history].reverse().map(x => h('div', { className: 'log' }, h('div', { className: 'row' }, h('b', { className: 'grow' }, x.t === 'scan' ? `Scan: ${size(x.used)} used` : `Cleanup: ${size(x.freed)} freed`), h('span', { className: 'dim small' }, when(x.time))),
+    x.quick !== undefined && h('div', { className: 'dim small' }, `${x.quick ? 'Quick' : 'Full'}, ${took(x.total_ms)}${x.why ? `, because ${x.why}` : ''}`),
     x.error && h('div', { className: 'small', style: { color: 'var(--bad)' } }, x.error),
     x.items && h('details', {}, h('summary', { className: 'dim small' }, `${x.items.length} ${x.items.length === 1 ? 'item' : 'items'}`), h('ul', {}, x.items.map(i => h('li', { className: 'small' }, h('span', { className: 'mono grow' }, i.path || i.rule, i.error && h('div', { className: 'dim' }, i.error)), h('span', { className: 'num' }, size(i.freed)))))))));
 }

@@ -28,8 +28,13 @@ flowchart TD
   R --> F{All changed files met,<br/>under all their names?}
   E --> F
   F -->|yes| G[Done]
-  F -->|no| H[Read everything]
+  F -->|no| I{Does the cache name the folders<br/>that hold the missing files?}
+  I -->|yes, at most twice| J[Mark these folders as changed<br/>and walk again]
+  J --> F
+  I -->|no| H[Read everything]
 ```
+
+Some changes come without a folder: the kernel reports a file that got or lost a name, but not where its other names are. A program that makes a linked copy of a tree and deletes it again (`cp -al`, package managers) leaves thousands of such files in folders that look unchanged. Each folder record therefore lists the numbers of its small files, about two bytes each. When a file was not met, `Old::holders` in `src/cache.rs` finds its folder there, and the scan reads that folder and no other. The second walk is checked like the first. Its result is saved, so the next scan starts clean.
 
 Every save of the watcher has a number, and every change carries the number of its save. The cache keeps the number it was made at, so the next scan looks only at later changes.
 
@@ -114,6 +119,54 @@ flowchart TD
 ```
 
 Only one scan pays for it: the next one is quick again. The rule is in `Known::load` in `src/scan.rs`.
+
+The result names the reason, and the page, the terminal screen and the history show it:
+
+| Reason | When |
+|---|---|
+| it was asked for | `agent scan full` |
+| there was no saved scan to start from | First scan, a damaged file, or a new version of the format |
+| the last full scan was more than a day ago | Once a day |
+| the clock was set back | The saved scan is from the future |
+| the watcher is not running | It ran during the last scan |
+| the watcher started after the last scan | Nobody followed the changes in between |
+| the watcher started again, or lost changes | Another session: restart, other disks, a full event queue, more than 250,000 changes |
+| the watcher did not answer | Three tries of half a second each |
+| a changed file was not found in the folders that changed | Neither the walk nor the cache knows where it lies |
+
+The time shown runs from the request to the answer, on the clock of the hub: connecting, every walk and all waiting. The part that the server did not need itself is named when it is over a second.
+
+## What the watcher writes
+
+Changes stay in memory. The list goes to the disk in two cases only:
+
+```mermaid
+sequenceDiagram
+  participant K as Kernel
+  participant W as Watcher
+  participant D as watch.state
+  participant S as Scan
+  K->>W: changes, all day
+  Note over W: kept in memory, at most 250,000
+  S->>W: connects to watch.sock
+  W->>K: reads what is still queued
+  W->>D: new file, renamed over the old one
+  W-->>S: ok
+  S->>D: reads the list
+  K->>W: events were lost, or a disk came or went
+  W->>D: a new, empty session at once
+```
+
+| Question | Answer |
+|---|---|
+| A scan that gets no answer | Does not use the list. It reads everything |
+| The watcher crashes or is killed | Its lock is gone, so its list counts for nothing. The next watcher starts a new session |
+| The list cannot be written | The watcher ends without an answer |
+| It cannot listen for questions | It does not start |
+| A change during the answer | Gets the next number, so the next scan sees it |
+| Agents from 1.0.1 on with this watcher, and this agent with an older watcher | Work, because they use the list only after the answer |
+| Agents up to 1.0.0 with this watcher | If the watcher needs over half a second to answer, they go on with an old list. Update both together |
+| Why not in `/run`, in memory | Other versions look for the file here, and one small file per scan does not matter |
 
 ## Disks that come and go
 
@@ -219,3 +272,20 @@ A watcher for incremental mode also hears of every single write (`FAN_MODIFY`). 
 The watcher used about a seventh of the processor time in this test. Whole programs, such as a database or a compiler: [comparison](comparison.md#what-the-watcher-costs).
 
 The watcher asks for single writes only when incremental mode is on as it starts. Restart it after turning the mode on or off. A scan does not trust single files when its watcher runs without them.
+
+### What 1.0.4 changed
+
+GitHub runners with 4 processors, 1.0.3 against 1.0.4, medians:
+
+| | x86-64, 1.0.3 | x86-64, 1.0.4 | ARM64, 1.0.3 | ARM64, 1.0.4 |
+|---|---|---|---|---|
+| Quick scan, nothing special | 22.8 ms | 24.2 ms | 9.2 ms | 9.3 ms |
+| Quick scan, answers of Docker and APT over 5 minutes old | 445 ms | 55 ms | 493 ms | 22 ms |
+| 2,000 old files got a second name and lost it, warm | 1,476 ms | 382 ms | 365 ms | 160 ms |
+| The same with a cold disk cache | 64.4 s | 1.8 s | 29.4 s | 1.1 s |
+| Watcher, written in 65 s with 30,000 changes in the list | 183 MB | 0 | 183 MB | 0 |
+| Watcher, processor time in these 65 s | 690 ms | 200 ms | 560 ms | 145 ms |
+| Watcher, memory (RSS) | 3.8 MB | 3.9 MB | 3.6 MB | 3.7 MB |
+| Watcher, time to answer a scan | 2.3 ms | 2.4 ms | 1.9 ms | 2.3 ms |
+
+A scan makes the watcher write its list once, 0.7 MB in this test. The numbers of the small files make the saved scan about a tenth larger.

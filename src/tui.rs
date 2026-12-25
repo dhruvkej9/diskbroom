@@ -92,6 +92,22 @@ fn ago(t: u64) -> String {
     }
 }
 
+fn took(ms: u64) -> String {
+    match ms {
+        0..1000 => format!("{ms} ms"),
+        1000..90_000 => format!("{:.1} s", ms as f64 / 1000.0),
+        _ => format!("{} min {} s", ms / 60_000, ms / 1000 % 60),
+    }
+}
+
+/// What kind of scan it was, its time from the request to the answer, and why everything was read.
+fn how_scanned(v: &Value) -> String {
+    let Some(quick) = v["quick"].as_bool() else { return String::new() };
+    let time = v["total_ms"].as_u64().or(v["ms"].as_u64()).map_or(String::new(), |ms| format!(" in {}", took(ms)));
+    let why = v["why"].as_str().filter(|w| !w.is_empty()).map_or(String::new(), |w| format!(", because {}", plain(w)));
+    format!("{} scan{time}{why}", if quick { "quick" } else { "full" })
+}
+
 /// Columns a text takes on screen. Chinese letters and emoji take two.
 fn width(s: &str) -> usize {
     if s.is_ascii() { s.len() } else { Span::raw(s).width() }
@@ -949,7 +965,8 @@ impl App {
                         rows.push(Row { dot: Some(if ok { GOOD } else { WARN }), note: if ok { when } else { format!("{when}. {text}") }, ..row });
                     } else {
                         let row = Row::new(Act::None, format!("Scan, {} files", count(h["files"].as_u64().unwrap_or(0))), h["used"].as_u64().unwrap_or(0));
-                        rows.push(Row { dot: Some(FAINT), note: when, ..row });
+                        let how = how_scanned(h);
+                        rows.push(Row { dot: Some(FAINT), note: if how.is_empty() { when } else { format!("{when}. {how}") }, ..row });
                     }
                 }
             }
@@ -1495,7 +1512,7 @@ impl App {
         }
         title.push(plain(s["name"].as_str().unwrap_or("diskbroom")).into_owned().bold());
         if let Some(t) = m["time"].as_u64() {
-            title.push(Span::styled(format!("  {} · {} files, scanned {}", m["os"].as_str().unwrap_or(""), count(m["files"].as_u64().unwrap_or(0)), ago(t)), DIM));
+            title.push(Span::styled(format!("  {} · {} files, scanned {}{}", m["os"].as_str().unwrap_or(""), count(m["files"].as_u64().unwrap_or(0)), ago(t), Some(how_scanned(m)).filter(|h| !h.is_empty()).map_or(String::new(), |h| format!(", {h}"))), DIM));
         }
         let mut lines = vec![Line::from(title)];
         if let Some((pct, d)) = fullest(m) {
@@ -1515,6 +1532,7 @@ impl App {
             let clean = st["phase"] == "clean";
             let note = st["note"].as_str().unwrap_or("");
             let text = if !note.is_empty() { format!(" {note}") } else { format!(" {} files, {}", count(st["files"].as_u64().unwrap_or(0)), size(b)) };
+            let text = s["elapsed"].as_u64().filter(|e| *e >= 1000).map_or(text.clone(), |e| format!("{text}, {}", took(e)));
             let share = if used > 0 && !clean { b as f64 / used as f64 } else { 0.0 };
             lines.push(Line::from([vec![Span::styled(if clean { "Cleaning " } else { "Scanning " }, Style::new().bold().fg(ACCENT))], bar(share, 24, ACCENT), vec![Span::styled(text, DIM)]].concat()));
         } else if let Some(e) = st["error"].as_str() {

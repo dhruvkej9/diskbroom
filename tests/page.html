@@ -6,7 +6,8 @@
 <script>
 /* An invented hub with one server. `result` is its scan, `posts` holds the cleanups that were asked for. */
 const calls = [], posts = [];
-let summary = { time: 123, rev: 'r1', host: 'h', os: 'o', root: true, ms: 1, files: 1, disks: [{ mount: '/', total: 100, used: 50, avail: 50 }], safe: 0, review: 0, cats: {} };
+let summary = { time: 123, rev: 'r1', host: 'h', os: 'o', root: true, ms: 1, files: 1, disks: [{ mount: '/', total: 100, used: 50, avail: 50 }], safe: 0, review: 0, cats: {}, total_ms: 3301, quick: false, why: 'the watcher is not running' };
+let refuse = '';
 let trees = [{ n: '/', s: 100, f: 3, a: 1, m: 1, c: [{ n: 'home', s: 90, f: 2, a: 1, m: 1, c: [] }] }], total = 100, groups = [], big = [], slow = null, seq = 1, closed = {};
 const result = () => ({ time: summary.time, trees, total, groups, top: big, ghosts: [], kinds: [], ages: { total, older: [0, 0, 0, 0] }, disks: summary.disks, ...closed });
 window.fetch = async (url, o = {}) => {
@@ -14,6 +15,7 @@ window.fetch = async (url, o = {}) => {
   calls.push(path);
   if (path === 'state') return answer({ version: 't', seq, servers: ['a', 'ab'].map(id => ({ id, name: id, host: id, auth: 'local', status: { phase: 'idle' }, summary, gone: [] })) });
   if (path.startsWith('events')) return new Promise((_, no) => o.signal?.addEventListener('abort', () => no(new Error('ended'))));
+  if (path.endsWith('/scan') && o.method === 'POST') return path.includes(refuse || '?') ? answer({ error: 'This server is already busy.' }, 409) : answer({});
   if (path.endsWith('/scan')) { const v = result(); if (slow) await slow; return answer(v); }
   if (path.endsWith('/history')) return answer([]);
   if (path.endsWith('/plan')) return answer({ keep: [], picks: [], growing: [], tools: [], kept: [] });
@@ -96,6 +98,13 @@ async function tests() {
   await go('#/a/folders'); await wait(100); pickFiles(3); remove().click(); await wait(20); posts[2].yes({}); await wait(50);
   check('a new question after that works', posts[2].body.rev === 's3' && posts[2].body.items.length === 3 && !$('dialog[open]').length && !ui.picked.size, posts[2]?.body);
 
+  await newer('t1');
+  check('a scan says how long all of it took and why', /full scan .* in 3\.3 s, 3\.3 s of it to connect/.test(app.textContent) && /Everything was read, because the watcher is not running\./.test(app.textContent), $('main')[0].textContent.slice(0, 300));
+  await go('#/'); calls.length = 0; refuse = 'servers/a/'; $('.total .btn.main')[0].click(); await wait(100);
+  check('Scan all asks every server, also when one refuses', calls.filter(c => c.endsWith('/scan')).join() === 'servers/a/scan,servers/ab/scan' && calls.includes('state') && document.getElementById('toast').textContent.includes('already busy'), calls);
+  check('the list shows it too', /in 3\.3 s/.test($('.fleet')[0].textContent) && /the watcher is not running/.test($('.fleet')[0].textContent), $('.fleet')[0].textContent);
+  refuse = ''; await go('#/a/folders'); await wait(100);
+
   const note = () => $('main .note.warn').map(n => n.textContent).join(' ');
   check('a complete scan has no warning', !note(), note());
   closed = { root: true, unreadable: 2 }; await newer('u1');
@@ -112,7 +121,7 @@ const errors = [];
 addEventListener('error', e => errors.push(e.message)); addEventListener('unhandledrejection', e => errors.push(String(e.reason)));
 tests().catch(e => lines.push('FAILED ' + e.stack)).then(() => {
   check('no error on the page', !errors.length, errors);
-  const good = lines.length === 31 && lines.every(l => l.startsWith('ok '));
+  const good = lines.length === 34 && lines.every(l => l.startsWith('ok '));
   document.body.replaceChildren(Object.assign(document.createElement('pre'), { textContent: ['', 'RESULT', ...lines, good ? 'all passed' : `not passed (${lines.length} checks)`, 'END', ''].join('\n') }));
 });
 </script>

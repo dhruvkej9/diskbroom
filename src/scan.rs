@@ -12,7 +12,7 @@ use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -299,6 +299,12 @@ pub struct ResultOut {
     root: bool,
     time: i64,
     quick: bool,
+    /// Why everything was read, when it was not a quick scan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    why: Option<&'static str>,
+    /// Folders that were read once more, because a file in them changed under another name.
+    #[serde(skip_serializing_if = "is_zero")]
+    again: usize,
     tracks_use: bool,
     ms: u64,
     files: u64,
@@ -312,6 +318,10 @@ pub struct ResultOut {
     top: Vec<TopOut>,
     ghosts: Vec<Value>,
     trees: Vec<Node>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize)]
@@ -610,6 +620,8 @@ impl Stirred {
 struct Found {
     subs: Vec<SubEntry>,
     live: Vec<Live>,
+    /// Numbers of the files that are not live.
+    calm_files: Vec<u64>,
     linked: Whole,
     plain: bool,
     /// Everything was read.
@@ -627,6 +639,7 @@ impl Found {
         Self {
             subs: Vec::new(),
             live: Vec::new(),
+            calm_files: Vec::new(),
             linked: Whole::default(),
             plain: true,
             whole: true,
@@ -641,6 +654,7 @@ impl Found {
     fn merge(&mut self, o: Found) {
         self.subs.extend(o.subs);
         self.live.extend(o.live);
+        self.calm_files.extend(o.calm_files);
         self.linked.join(o.linked);
         self.linked.deep = false;
         self.plain &= o.plain;
@@ -811,19 +825,21 @@ impl Ctx<'_> {
         m.own_bytes() >= MB || m.is_linked() || m.mtime >= self.now - QUIET
     }
 
-    /// A changed file has names in folders that were taken from the cache. They count it as it was.
-    fn missed_changes(&self, watch_path: &Path) -> bool {
+    /// Changed files with names in folders that were taken from the cache. They count there as they were.
+    fn missed_changes(&self, watch_path: &Path) -> IdSet {
         let met = self.met.lock().unwrap();
-        if met.values().any(|&(names, met)| met < names) {
-            return true;
-        }
-        let (true, Some(old), Some(dirty)) = (self.trust, &self.old, &self.dirty) else { return false };
+        let mut missed: IdSet = met.iter().filter(|(_, (names, met))| met < names).map(|(&id, _)| id).collect();
+        let (true, Some(old), Some(dirty)) = (self.trust, &self.old, &self.dirty) else { return missed };
         let unmet: IdSet = dirty.alone(dirty.stamp).filter(|id| !met.contains_key(id)).collect();
         // Most of them are temporary files that were deleted during the scan. The watcher knows which still exist. One
         // that changed again since then is left to the next scan.
-        !unmet.is_empty()
-            && !(watch::flush_now(watch_path)
-                && watch::DirtySet::load(watch_path, old.watch_id, old.stamp).is_some_and(|d| !d.alone(dirty.stamp).any(|id| unmet.contains(&id))))
+        if !unmet.is_empty() {
+            match watch::flush_now(watch_path).then(|| watch::DirtySet::load(watch_path, old.watch_id, old.stamp)).flatten() {
+                Some(d) => missed.extend(d.alone(dirty.stamp).filter(|id| unmet.contains(id))),
+                None => missed.extend(unmet),
+            }
+        }
+        missed
     }
 
     /// Compares bytes, because comparing paths part by part is slow and this runs for every folder.
@@ -834,7 +850,7 @@ impl Ctx<'_> {
 
     /// Lets the next scan skip this folder, except for its `live` files.
     #[allow(clippy::too_many_arguments)]
-    fn remember(&self, m: &Stat, parent: u64, plain: bool, sum: &Sum, kinds: [u64; 9], subs: &[SubEntry], live: Vec<Live>) {
+    fn remember(&self, m: &Stat, parent: u64, plain: bool, sum: &Sum, kinds: [u64; 9], subs: &[SubEntry], live: Vec<Live>, calm: Vec<u64>) {
         let mut new = self.new.lock().unwrap();
         let Some(n) = new.as_mut() else { return };
         let f = Folder {
@@ -856,6 +872,7 @@ impl Ctx<'_> {
             subs: subs.iter().map(|s| s.saved(m.dev)).collect(),
             live,
             links: vec![],
+            calm: cache::pack(calm),
         };
         if n.add(&f).is_err() {
             *new = None;
@@ -977,6 +994,7 @@ impl Ctx<'_> {
             Cow::Borrowed(raw)
         } else {
             f.parent = parent;
+            f.calm = cache::calm_of(raw)?;
             let mut moved = Vec::new();
             f.encode_into(&mut moved);
             Cow::Owned(moved)
@@ -1263,6 +1281,9 @@ impl Ctx<'_> {
                                 found.linked.link(name_bytes, &cm, added);
                             }
                         } else {
+                            if caches && self.details {
+                                found.calm_files.push(cm.ino);
+                            }
                             self.file(dir, name_bytes, &cm, at, &mut found.calm, &mut found.calm_kinds, &mut found.nodes, worker);
                         }
                     }
@@ -1292,7 +1313,7 @@ impl Ctx<'_> {
             let saved = caches && quiet && found.whole && !holds_mounts;
             own = (saved && found.plain && self.details).then_some(found.linked);
             if saved {
-                self.remember(&m, parent, found.plain, &found.calm, found.calm_kinds, &found.subs, found.live);
+                self.remember(&m, parent, found.plain, &found.calm, found.calm_kinds, &found.subs, found.live, found.calm_files);
             }
             found.subs
         };
@@ -1480,36 +1501,67 @@ struct Known {
     dirty: Option<watch::DirtySet>,
     watch_id: u64,
     flushed: bool,
+    /// Why there is no `old`.
+    why: Option<&'static str>,
 }
 
 impl Known {
     /// Without `old`, everything is read from the disk. With no watcher, then or now, only dates are compared.
     /// Everything is read when a watcher should have followed the changes since
     /// the last scan and did not, all of them or up to now: a small old file that grew in that time shows nowhere else.
-    fn load(now: i64, trust: bool, full: bool) -> Known {
+    fn load(now: i64, trust: bool, full: Option<&'static str>) -> Known {
         let watch_path = watch::state_path();
-        let old = if full { None } else { cache::Old::load(&cache::path(), (now - DAY) as u64) };
+        let old = match full {
+            Some(why) => Err(why),
+            None => cache::Old::load(&cache::path(), 0).ok_or("there was no saved scan to start from"),
+        };
+        let old = old.and_then(|o| if o.full < (now - DAY) as u64 { Err("the last full scan was more than a day ago") } else { Ok(o) });
         let watch_id = watch::DirtySet::active_session(&watch_path);
         // Changes still on their way to the list would be missed. A busy machine can need more than one try.
         let flushed = watch_id != 0 && (0..3).any(|_| watch::flush_now(&watch_path));
         // Without incremental mode every change of the session counts, as it always did.
-        let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id, if trust { o.stamp } else { 0 }));
-        let follows = |o: &cache::Old| if dirty.is_some() { flushed } else { o.watch_id == 0 && watch_id == 0 };
-        // A clock that was ahead must not make a scan last longer than a day.
-        let old = old.filter(|o| o.full <= now as u64 && follows(o));
-        Known { dirty: dirty.filter(|_| old.is_some()), old, watch_id, flushed }
+        let dirty = old.as_ref().ok().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id, if trust { o.stamp } else { 0 }));
+        let old = old.and_then(|o| match (&dirty, o.watch_id) {
+            // A clock that was ahead must not make a scan last longer than a day.
+            _ if o.full > now as u64 => Err("the clock was set back"),
+            (Some(_), _) if flushed => Ok(o),
+            (Some(_), _) => Err("the watcher did not answer"),
+            (None, 0) if watch_id == 0 => Ok(o),
+            (None, 0) => Err("the watcher started after the last scan"),
+            (None, _) if watch_id == 0 => Err("the watcher is not running"),
+            (None, _) => Err("the watcher started again, or lost changes"),
+        });
+        let (old, why) = old.map_or_else(|why| (None, Some(why)), |o| (Some(o), None));
+        Known { dirty: dirty.filter(|_| old.is_some()), old, watch_id, flushed, why }
     }
 }
 
 /// Reads only what changed when a full scan from the last day is there, unless `full` is asked for.
 pub fn run(threads: usize, full: bool, emit: impl Fn(&Out<'_>) + Sync) -> Result<(), String> {
-    run_with(threads, full, full, incremental(), &emit)
+    let plan = Plan {
+        start: Instant::now(),
+        full: full.then_some("it was asked for"),
+        again: vec![],
+        // Mostly they wait for other programs, so they run next to the walk.
+        probes: std::thread::spawn(move || system::probe_all_cached(full)),
+    };
+    run_with(threads, plan, incremental(), MAX_AGAIN, &emit)
 }
 
-/// `fresh` asks every command probe again. `walk_all` ignores the cache.
-fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(impl Fn(&Out<'_>) + Sync)) -> Result<(), String> {
-    let full = walk_all;
-    let start = Instant::now();
+struct Plan {
+    /// Stays the same when a scan has to look twice, so the time it reports is all of it.
+    start: Instant,
+    /// Why the cache must not be used.
+    full: Option<&'static str>,
+    /// Folders to read although nothing says that they changed.
+    again: Vec<(u64, u64)>,
+    probes: std::thread::JoinHandle<HashMap<&'static str, Value>>,
+}
+
+/// More would be a machine that changes faster than it can be looked at.
+const MAX_AGAIN: usize = 2;
+
+fn run_with(threads: usize, mut plan: Plan, trust: bool, tries: usize, emit: &(impl Fn(&Out<'_>) + Sync)) -> Result<(), String> {
     let matcher = Matcher::load();
     let mounts = system::mounts();
     let disks = system::disks(&mounts);
@@ -1520,8 +1572,11 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
     // Programs that write files are needed before the walk in incremental mode. Finding them takes longest, so it starts
     // first. A file opened after that is no loss: its program still has it open in the next scan, or closed it, which the
     // watcher reports.
-    let early = (trust && !full).then(|| std::thread::spawn(|| system::OpenFiles::load(true)));
-    let Known { old, dirty, watch_id, flushed } = Known::load(now, trust, full);
+    let early = (trust && plan.full.is_none()).then(|| std::thread::spawn(|| system::OpenFiles::load(true)));
+    let Known { old, mut dirty, watch_id, flushed, why } = Known::load(now, trust, plan.full);
+    if let Some(d) = &mut dirty {
+        d.mark(&plan.again);
+    }
     let details = trust;
     let trust = trust && flushed && dirty.as_ref().is_some_and(watch::DirtySet::every_write);
     // A walk of everything has seen all changes saved so far, so the next scan needs only later ones.
@@ -1534,8 +1589,9 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
     };
     let early = early.filter(|_| trust).map(|t| t.join().unwrap_or_else(|_| system::OpenFiles::load(true)));
     // With few changes the saved data stays as it is, and the next scan sees these changes once more. That saves writing
-    // all of it for a few folders.
-    let keep = details == old.as_ref().is_some_and(|o| o.watch_id & 1 == 1) && dirty.as_ref().is_some_and(|d| d.changes() < FEW);
+    // all of it for a few folders. What had to be looked for is saved, or every scan would look for it.
+    let keep = plan.again.is_empty()
+        && details == old.as_ref().is_some_and(|o| o.watch_id & 1 == 1) && dirty.as_ref().is_some_and(|d| d.changes() < FEW);
     let full_time = old.as_ref().map_or(now as u64, |o| o.full);
     let mut ctx = Ctx {
         now,
@@ -1568,8 +1624,6 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
     let (mut trees, mut closed, mut homes) = (Vec::new(), Vec::new(), 0);
     let mut total = Sum::default();
     let mut root_worker = Worker::new();
-    // Mostly they wait for other programs, so they run next to the walk.
-    let probes = std::thread::spawn(move || system::probe_all_cached(fresh));
     for d in &disks {
         ctx.min_node = (d.used / 10_000).max(MB);
         let done = AtomicBool::new(false);
@@ -1629,10 +1683,24 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
     if !disks.is_empty() && closed.len() == disks.len() && homes == 0 {
         return Err(format!("Nothing could be read: every disk belongs to somebody else, and reading it would change when its folders were last used. {HINT}"));
     }
-    // Everything is read again then.
-    if ctx.missed_changes(&watch_path) {
+    let missed = ctx.missed_changes(&watch_path);
+    if !missed.is_empty() {
+        let note = |phase: &str| {
+            emit(&Out::Progress(ProgressOut { t: "progress", phase: Some(phase), files: ctx.files.load(Relaxed), bytes: ctx.bytes.load(Relaxed), used }));
+        };
+        // The folders that hold these files are read, and nothing else. If that does not help either, everything is.
+        match ctx.old.as_ref().filter(|_| tries > 0).and_then(|o| o.holders(&missed)) {
+            Some(dirs) => {
+                note(&format!("Reading {} folders again, files in them got another name", dirs.len()));
+                plan.again.extend(dirs);
+            }
+            None => {
+                note("Reading everything, a changed file was not found");
+                plan.full = Some("a changed file was not found in the folders that changed");
+            }
+        }
         drop(ctx);
-        return run_with(threads, true, fresh, details, emit);
+        return run_with(threads, plan, details, tries.saturating_sub(1), emit);
     }
     if let Some(n) = ctx.new.lock().unwrap().take() {
         let _ = n.finish();
@@ -1646,7 +1714,7 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
     }));
 
     let open = early.unwrap_or_else(|| system::OpenFiles::load(false));
-    let mut probes = probes.join().unwrap_or_default();
+    let mut probes = plan.probes.join().unwrap_or_default();
 
     let hits = root_worker.hits;
     let mut groups = Vec::new();
@@ -1695,8 +1763,10 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
         root: unsafe { libc::geteuid() } == 0,
         time: now,
         quick,
+        why,
+        again: if quick { plan.again.len() } else { 0 },
         tracks_use: system::tracks_use(&mounts),
-        ms: start.elapsed().as_millis() as u64,
+        ms: plan.start.elapsed().as_millis() as u64,
         files: total.files,
         unreadable: ctx.errors.load(Relaxed),
         closed,
@@ -1743,7 +1813,7 @@ pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Out<'_>) + Sync) -> Re
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let matcher = Matcher::new(vec![]);
     let exact = incremental();
-    let Known { mut old, dirty, .. } = Known::load(now, exact, false);
+    let Known { mut old, dirty, .. } = Known::load(now, exact, None);
     // A file with a new name somewhere else can have its other names in folders that look unchanged.
     if exact && dirty.as_ref().is_some_and(|d| d.alone(d.stamp).next().is_some()) {
         old = None;
@@ -2282,14 +2352,14 @@ mod tests {
                 // The watcher drops the deleted ones.
                 watch::write_state_for_test(&state, 777, &[1], 6, &[], &live);
                 let start = Instant::now();
-                assert_eq!(ctx.missed_changes(&state), lives, "{n} deleted");
+                assert_eq!(!ctx.missed_changes(&state).is_empty(), lives, "{n} deleted");
                 eprintln!("{n} deleted, one lives: {lives}: {:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
                 // When all of them live, all are looked for.
                 watch::write_state_for_test(&state, 777, &[1], 6, &[], &all);
-                assert_eq!(ctx.missed_changes(&state), lives || n > 0);
+                assert_eq!(!ctx.missed_changes(&state).is_empty(), lives || n > 0);
                 // A walk that met them needs no second look.
                 ctx.met.lock().unwrap().extend(all.iter().map(|a| ((a.0, a.1), (1, 1))));
-                assert!(!ctx.missed_changes(&state));
+                assert!(ctx.missed_changes(&state).is_empty());
                 let _ = fs::remove_file(&dir);
             }
         }
@@ -2531,7 +2601,7 @@ mod tests {
         let mut fake_sm = sm;
         fake_sm.dev = fake_subvol_dev;
         let sub_entry = SubEntry { name: OsString::from("subvol"), ino: sm.ino, own: sm.own_bytes(), meta: Some(fake_sm), same: true };
-        ctx_save.remember(&pm, 0, true, &Sum::default(), [0; 9], &[sub_entry], vec![]);
+        ctx_save.remember(&pm, 0, true, &Sum::default(), [0; 9], &[sub_entry], vec![], vec![]);
         ctx_save.new.lock().unwrap().take().unwrap().finish().unwrap();
 
         // Now recall `parent` when watcher reports pm.dev clean.
@@ -2618,7 +2688,9 @@ mod tests {
         let sizes = |files: &[PathBuf]| -> Vec<_> { files.iter().map(|p| fs::symlink_metadata(p).map(|m| (p.clone(), m.ino(), m.blocks(), m.size())).ok()).collect() };
         // Lists every folder, to find the one that differs.
         let fine = std::cell::Cell::new(false);
-        let walk_once = |trust: bool, now: i64, save: bool| {
+        // How often a second look at a few folders was enough.
+        let rescued = std::cell::Cell::new(0);
+        let walk_try = |trust: bool, now: i64, save: bool, again: &mut Vec<(u64, u64)>| {
             // Until a new file is on the disk, ext4 can report too few blocks.
             if trust {
                 unsafe { libc::syncfs(fs::File::open(&tree).unwrap().as_raw_fd()) };
@@ -2628,7 +2700,10 @@ mod tests {
             let flushed = (0..20).any(|_| watch::flush_now(&watch_path));
             assert!(flushed, "the watcher did not answer");
             let since = old.as_ref().map_or(0, |o| o.stamp);
-            let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id, since));
+            let mut dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id, since));
+            if let Some(d) = &mut dirty {
+                d.mark(again);
+            }
             let session = watch::DirtySet::active_session(&watch_path);
             let stamp = watch::DirtySet::load(&watch_path, session, 0).map_or(0, |d| d.stamp);
             let open = trust.then(|| system::OpenFiles::load(true));
@@ -2656,14 +2731,20 @@ mod tests {
                 met: Mutex::default(),
                 stirred: None,
             };
-            if wholes && !fine.get() && ctx.trust && !save && let (Some(old), Some(dirty)) = (&ctx.old, &ctx.dirty) {
+            if wholes && !fine.get() && ctx.trust && !save && again.is_empty() && let (Some(old), Some(dirty)) = (&ctx.old, &ctx.dirty) {
                 ctx.stirred = Stirred::new(old, dirty, (&ctx.writing_files, &ctx.writing), std::iter::empty());
             }
             let only_dates = ctx.old.is_some() && ctx.dirty.is_none();
             let mut w = Worker::new();
             let m = lstat_path(&tree).unwrap();
             let (s, kids, _) = ctx.walk(&tree, m.dev, m.ino, 0, Some(m), Place::top(claimed, false), &mut w, None);
-            let fallback = ctx.missed_changes(&watch_path) || only_dates;
+            let missed = ctx.missed_changes(&watch_path);
+            if !missed.is_empty() && again.is_empty() && let Some(dirs) = ctx.old.as_ref().and_then(|o| o.holders(&missed)) {
+                *again = dirs;
+                return None;
+            }
+            rescued.set(rescued.get() + usize::from(missed.is_empty() && !again.is_empty()));
+            let fallback = !missed.is_empty() || only_dates;
             if let Some(n) = ctx.new.lock().unwrap().take() {
                 n.finish().unwrap();
             }
@@ -2684,7 +2765,11 @@ mod tests {
                 "kinds": w.kinds, "top": top, "hits": hits, "tree": serde_json::to_value(&node).unwrap(),
                 "errors": ctx.errors.load(Relaxed),
             });
-            (state, fallback, ctx.trust)
+            Some((state, fallback, ctx.trust))
+        };
+        let walk_once = |trust: bool, now: i64, save: bool| {
+            let mut again = vec![];
+            walk_try(trust, now, save, &mut again).or_else(|| walk_try(trust, now, save, &mut again)).unwrap()
         };
         let mut open: Vec<fs::File> = vec![];
         let mut made = 0usize;
@@ -2742,7 +2827,12 @@ mod tests {
                         let _ = fs::rename(&f, dir.join(format!("m{made}")));
                     }
                     (5, Some(f)) => {
-                        let _ = fs::hard_link(&f, dir.join(format!("h{made}")));
+                        let other = dir.join(format!("h{made}"));
+                        let _ = fs::hard_link(&f, &other);
+                        if rnd(2) == 0 {
+                            // Leaves a changed file in a folder that looks unchanged.
+                            let _ = fs::remove_file(other);
+                        }
                     }
                     (6 | 7, Some(f)) => {
                         let _ = fs::remove_file(&f);
@@ -2821,7 +2911,7 @@ mod tests {
                             }
                         }
                     }
-                    // Not often: when such a file changes, all is read again to find its other names.
+                    // Not often: when such a file changes, the folders of its other names have to be found.
                     (18, Some(f)) if made.is_multiple_of(4) => {
                         let other = dirs.iter().find(|d| f.parent() != Some(d.as_path()));
                         if let Some(d) = other {
@@ -2920,7 +3010,7 @@ mod tests {
             }
             trusted_rounds += usize::from(trusted);
         }
-        eprintln!("{rounds} rounds, {changes} changes, {trusted_rounds} trusted, {fallbacks} fell back to a full walk");
+        eprintln!("{rounds} rounds, {changes} changes, {trusted_rounds} trusted, {fallbacks} fell back to a full walk, {} looked twice at some folders", rescued.get());
         assert!(trusted_rounds * 3 > rounds, "the watcher vouched too rarely");
         drop(open);
         // The watcher still writes there until the test program ends.
