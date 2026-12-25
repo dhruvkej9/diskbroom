@@ -288,4 +288,8 @@ GitHub runners with 4 processors, 1.0.3 against 1.0.5, medians:
 | Watcher, memory (RSS) | 3.8 MB | 3.9 MB | 3.6 MB | 3.7 MB |
 | Watcher, time to answer a scan | 2.3 ms | 2.4 ms | 1.9 ms | 2.3 ms |
 
-A scan makes the watcher write its list once, 0.7 MB in this test. The numbers of the small files make the saved scan about a tenth larger.
+A scan makes the watcher write its list once, 0.7 MB in this test. The numbers of the small files make the saved scan 2% larger, 56.2 MB instead of 54.9 MB for 2.2 million files.
+
+Two servers in use, "Scan all" pressed 20 times, from the request to the answer: 0.27 s in the middle on both, 0.53 s and 0.41 s at the 95th percentile. The scan alone took 0.23 s and 0.17 s.
+
+More threads were tried for full scans with a cold disk cache on ARM64: 4, 8, 16 and 32 all took 32 s, because the disk allows only so many reads, and with a warm cache 16 took 25% longer than 4. It stays at 4.
