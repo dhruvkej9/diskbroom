@@ -256,11 +256,11 @@ impl Cleaner {
 }
 
 pub fn run(req: Request, emit: impl Fn(&Value)) {
-    // Each level of folders keeps two files open, and the usual limit of 1024 ends at about 500 levels.
+    // Each level of folders keeps a file open, and the usual limit is 1024.
     // shortcut: about 4,000 levels, delete without open parents if deeper trees turn up.
     let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) } == 0 {
-        l.rlim_cur = l.rlim_cur.max(l.rlim_max.min(8192));
+        l.rlim_cur = l.rlim_cur.max(l.rlim_max.min(4096));
         unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &l) };
     }
     let mounts = system::mounts();

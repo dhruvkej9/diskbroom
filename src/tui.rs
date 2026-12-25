@@ -607,7 +607,12 @@ impl App {
             self.data += 1;
         }
         let key = (id, rev);
-        if key.1.is_empty() || self.loaded.as_ref().is_some_and(|l| l.key == key) || self.loading.as_ref() == Some(&key) {
+        if key.1.is_empty() {
+            // An answer about the server that was open before must not appear here.
+            self.loading = None;
+            return;
+        }
+        if self.loaded.as_ref().is_some_and(|l| l.key == key) || self.loading.as_ref() == Some(&key) {
             return;
         }
         self.loading = Some(key.clone());
@@ -2306,6 +2311,23 @@ mod tests {
         assert_eq!(a.loaded.as_ref().unwrap().key.1, "r2");
         a.load();
         assert!(a.popup.is_none() && a.loading.is_none() && a.basket.len() == 1);
+    }
+
+    #[test]
+    fn a_late_scan_does_not_appear_under_a_server_without_one() {
+        let (mut a, _rx) = app();
+        let l = a.loaded.take().unwrap();
+        a.basket.clear();
+        a.state["servers"].as_array_mut().unwrap().push(json!({"id": "c", "name": "new", "status": {"phase": "idle"}, "summary": null}));
+        a.load();
+        assert_eq!(a.loading, Some(l.key.clone()));
+        a.server = 1;
+        a.load();
+        a.take(Msg::Loaded(l.key.clone(), Ok(l)));
+        assert!(a.loaded.is_none() && a.basket.is_empty());
+        a.server = 0;
+        a.load();
+        assert!(a.loading.is_some());
     }
 
     #[test]

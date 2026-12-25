@@ -257,6 +257,16 @@ def cleaning(hub, sid):
     held.communicate(b"\n", timeout=5)
     sh("umount", real(work + "/disk/in"))
 
+    at = os.open(real(work), os.O_RDONLY)
+    for _ in range(3500):
+        os.mkdir("d", dir_fd=at)
+        at, up = os.open("d", os.O_RDONLY, dir_fd=at), at
+        os.close(up)
+    os.close(at)
+    hub.scan(sid)
+    r = hub.clean(sid, ("custom", work + "/d", 0))
+    check("a folder 3,500 levels deep can go", r == [None] and not os.path.exists(real(work + "/d")), r)
+
     kept = work + "/kept/node_modules"
     check("keeping works", hub.api(f"servers/{sid}/keep", {"rule": "dev-node-modules", "path": kept, "on": True})[0] == 200)
     for name, path in {"it": kept, "its folder": work + "/kept", "something in it": kept + "/a"}.items():
