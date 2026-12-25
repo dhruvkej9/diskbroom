@@ -34,7 +34,8 @@ flowchart LR
 
 An item is selected at 60 points on a calm disk, 50 from 70% full and 40 above 85%. Items up to 25 points below are listed without being selected.
 
-- A **Check first** item is only preselected after its owner cleaned that kind before, whatever its score.
+- A **Check first** item is never preselected, whatever its score and however often that kind was cleaned.
+- The page names smart pick as a part of the safe items. The totals above it come from `smart::totals`, and from the same rule in `app.js`: blocked, kept and removed things do not count, and something inside a folder that can go counts once.
 - The age limit adapts too: logs 30 days (7 when the disk is almost full), chats 90 days (30 when almost full), other working files 30 days.
 - `unknown` adds what no rule knows: the topmost folders and files above 50 MB that nobody opened for 30 days. They are never preselected. System paths and homes are left out through `rules::protected`.
 - The forecast is a straight line through the scans since the last cleanup. It needs three scans over at least one day.

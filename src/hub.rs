@@ -13,7 +13,6 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::io::{Error, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::net::SocketAddr;
@@ -163,23 +162,16 @@ struct DiskSum {
     inodes_used: u64,
 }
 /// Totals for the server list, and the bytes of each rule for the history.
-fn summarize(raw: &str) -> Option<(Value, Value)> {
+fn summarize(raw: &str, keep: &[String]) -> Option<(Value, Value)> {
     let s: ScanFile = serde_json::from_str(raw).ok()?;
-    let (mut safe, mut review) = (0, 0);
-    let mut cats: BTreeMap<&str, u64> = BTreeMap::new();
-    for g in &s.groups {
-        // Age-based groups count what is older than 30 days, the choice the page starts with.
-        let sum: u64 = g.items.iter().filter(|i| i.blocked.is_none()).map(|i| i.older.map_or(i.size, |o| o[1])).sum();
-        *(if g.safe { &mut safe } else { &mut review }) += sum;
-        *cats.entry(&g.cat).or_default() += sum;
-    }
+    let sum = smart::totals(&s.groups, keep);
     let sizes = json!(smart::sizes(&s.groups));
     let summary = json!({
         "host": s.host, "os": s.os, "root": s.root, "time": s.time, "ms": s.ms, "files": s.files, "quick": s.quick,
         "why": s.why, "again": s.again, "total_ms": s.total_ms.unwrap_or(s.ms),
         // Names this result. Two scans can end in the same second.
         "rev": random_hex().ok()?,
-        "disks": s.disks, "safe": safe, "review": review, "cats": cats,
+        "disks": s.disks, "safe": sum.safe, "review": sum.all - sum.safe, "cats": sum.cats,
     });
     Some((summary, sizes))
 }
@@ -290,7 +282,7 @@ impl Hub {
         })
         .await?;
         let result = result.replacen('{', &format!("{{\"total_ms\":{},", begun.elapsed().as_millis()), 1);
-        let (summary, groups) = summarize(&result).ok_or("The server sent an incomplete scan.")?;
+        let (summary, groups) = summarize(&result, &self.keep(&s.id).unwrap_or_default()).ok_or("The server sent an incomplete scan.")?;
         save(&self.scan_path(&s.id), result.as_bytes()).map_err(|e| format!("could not save the scan: {e}"))?;
         let used: u64 = summary["disks"].as_array().into_iter().flatten().filter_map(|d| d["used"].as_u64()).sum();
         let total: u64 = summary["disks"].as_array().into_iter().flatten().filter_map(|d| d["total"].as_u64()).sum();
@@ -494,7 +486,13 @@ async fn state(State(hub): State<App>) -> Json<Value> {
             })
         })
         .collect();
-    Json(json!({"version": env!("CARGO_PKG_VERSION"), "login": hub.cfg.login, "seq": seq, "servers": servers}))
+    Json(json!({"version": env!("CARGO_PKG_VERSION"), "login": hub.cfg.login, "seq": seq, "update": crate::update::state(), "servers": servers}))
+}
+
+/// For the updater and other programs on this machine. It needs no login and tells nothing about the servers.
+async fn healthz(State(hub): State<App>) -> Json<Value> {
+    let busy = hub.list.lock().unwrap().iter().any(|e| e.job.is_some());
+    Json(json!({"version": crate::update::version(), "busy": busy}))
 }
 
 /// Long-poll endpoint: returns immediately when hub state changed since `since`, or after 25s.
@@ -732,6 +730,14 @@ async fn keep(State(hub): State<App>, UrlPath(id): UrlPath<String>, Json(k): Jso
     }
     save(&hub.keep_path(&id), json!(list).to_string().as_bytes())?;
     entry.plan = None;
+    // The totals leave out what is kept. It is still the same scan, so its name stays.
+    if let Some((new, _)) = std::fs::read_to_string(hub.scan_path(&id)).ok().and_then(|t| summarize(&t, &list))
+        && let Some(s) = &mut entry.summary
+    {
+        for k in ["safe", "review", "cats"] {
+            s[k] = new[k].clone();
+        }
+    }
     drop(servers);
     hub.notify();
     Ok(Json(json!({"keep": list})))
@@ -860,7 +866,7 @@ fn load(cfg: Config) -> Result<App, Error> {
     let list: Vec<Entry> = servers
         .into_iter()
         .map(|server| Entry {
-            summary: std::fs::read_to_string(hub.scan_path(&server.id)).ok().and_then(|t| Some(summarize(&t)?.0)),
+            summary: std::fs::read_to_string(hub.scan_path(&server.id)).ok().and_then(|t| Some(summarize(&t, &hub.keep(&server.id).unwrap_or_default())?.0)),
             status: Status { phase: "idle", error: shut.contains(&server.id).then(|| SHUT.into()), ..Default::default() },
             gone: hub.cut_short(&server.id),
             server,
@@ -956,6 +962,7 @@ pub fn serve(cfg: Config, ready: Option<std::sync::mpsc::Sender<SocketAddr>>) ->
             .route("/app.js", get(|h: HeaderMap| async move { asset(&h, "text/javascript; charset=utf-8", include_str!("../ui/app.js")) }))
             .route("/style.css", get(|h: HeaderMap| async move { asset(&h, "text/css; charset=utf-8", include_str!("../ui/style.css")) }))
             .route("/icon.svg", get(|h: HeaderMap| async move { asset(&h, "image/svg+xml", include_str!("../ui/icon.svg")) }))
+            .route("/healthz", get(healthz))
             .route("/api/login", post(login).layer(DefaultBodyLimit::max(4 << 10)))
             .route("/api/logout", post(logout))
             .route("/api/state", get(state))
@@ -1012,11 +1019,11 @@ mod tests {
         let raw = r#"{"t":"result","host":"h","os":"o","root":true,"time":1,"ms":2,"files":3,"trees":[{"n":"/"}],"disks":[],
           "groups":[{"id":"a","title":"","cat":"ai","safe":false,"items":[{"path":"/a","size":10,"older":[9,5,1]}]},
                     {"id":"b","title":"","cat":"dev","safe":true,"items":[{"path":"/b","size":7},{"path":"/c","size":100,"blocked":"in use"}]}]}"#;
-        let (s, sizes) = summarize(raw).unwrap();
+        let (s, sizes) = summarize(raw, &[]).unwrap();
         assert_eq!((s["safe"].as_u64(), s["review"].as_u64()), (Some(7), Some(5)));
         assert_eq!(s["cats"]["ai"], 5);
         assert_eq!(sizes, json!({"a": 10, "b": 7}));
-        assert!(summarize("{").is_none());
+        assert!(summarize("{", &[]).is_none());
     }
 
     #[test]

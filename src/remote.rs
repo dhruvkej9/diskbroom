@@ -11,7 +11,6 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 pub const ASKPASS_ENV: &str = "DISKBROOM_ASKPASS";
-const RELEASES: &str = "https://github.com/dhruvkej9/diskbroom/releases/download";
 const CANNOT_RUN: &str = "The agent was copied but cannot run there. Is the home folder mounted noexec?";
 const NEED_AGENT: i32 = 97;
 
@@ -99,23 +98,20 @@ impl Agents {
             return Ok(path);
         }
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        let base = format!("{RELEASES}/v{}", env!("CARGO_PKG_VERSION"));
-        let name = format!("diskbroom-linux-{arch}");
-        let tmp = self.dir.join(format!(".{arch}.part"));
-        let sums = Command::new("curl").args(["-fsSL", "--max-time", "60", &format!("{base}/SHA256SUMS")]).output().await;
-        let sums = sums.map_err(|e| format!("curl: {e}"))?;
-        let ok = Command::new("curl").args(["-fsSL", "--max-time", "300", "-o"]).arg(&tmp).arg(format!("{base}/{name}")).status().await;
-        if !sums.status.success() || !ok.is_ok_and(|s| s.success()) {
-            return Err(format!("Could not download the {arch} agent from {base}"));
-        }
-        let sums = String::from_utf8_lossy(&sums.stdout);
-        let want = sums.lines().find_map(|l| l.strip_suffix(name.as_str()).map(|h| h.trim().to_string()));
-        if want.is_none() || want != hash_file(&tmp) {
-            return Err(format!("The downloaded {arch} agent does not match its checksum"));
-        }
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+        let (arch, tmp, to) = (arch.to_string(), self.dir.join(format!(".{arch}.part")), path.clone());
+        // The agent runs as root over there, so it is checked like an update of this program.
+        let get = move || {
+            crate::update::download(concat!("v", env!("CARGO_PKG_VERSION")), &arch, &tmp)?;
+            std::fs::rename(&tmp, &to).map_err(|e| e.to_string())
+        };
+        tokio::task::spawn_blocking(get).await.map_err(|e| e.to_string())?.map_err(|e| format!("No agent for this server's CPU: {e}"))?;
         Ok(path)
     }
+}
+
+/// This program. After an update of the file, the running one is only reachable through its process.
+pub fn own_exe() -> PathBuf {
+    std::env::current_exe().ok().filter(|p| p.exists()).unwrap_or_else(|| format!("/proc/{}/exe", std::process::id()).into())
 }
 
 /// Where the open connection to a server waits. The name changes with the login, so a changed login is really tried.
@@ -176,7 +172,7 @@ fn ssh(s: &Server, data: &Path, script: &str) -> Result<(Command, Option<std::fs
         c.args(["-o", "BatchMode=yes"]);
     } else {
         c.args(["-o", "NumberOfPasswordPrompts=1"]);
-        c.env("SSH_ASKPASS", std::env::current_exe().unwrap_or_default());
+        c.env("SSH_ASKPASS", own_exe());
         c.env("SSH_ASKPASS_REQUIRE", "force").env("DISPLAY", ":0").env(ASKPASS_ENV, &s.secret);
     }
     c.arg("--").arg(&s.host).arg(format!("exec sh -c '{script}'"));
@@ -223,9 +219,8 @@ pub async fn run(
 ) -> Result<(), String> {
     for attempt in 0..2 {
         let (mut c, _key) = if s.auth == Auth::Local {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let mut c = Command::new("sh");
-            c.arg("-c").arg(launch(s, action)).env("a", exe);
+            c.arg("-c").arg(launch(s, action)).env("a", own_exe());
             (c, None)
         } else {
             ssh(s, data, &script(s, agents, action))?

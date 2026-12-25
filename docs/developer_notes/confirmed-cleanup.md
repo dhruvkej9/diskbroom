@@ -28,10 +28,12 @@ sequenceDiagram
 
 The question in the web page holds exactly what it lists: items, age limits, server and `rev`. It closes when a newer scan arrives or another server is opened. Things picked by hand then have to be picked again: the scan has no check for them, and another file can have the same path. Suggestions stay picked, with their new sizes. The button is switched off before the request leaves. Without an answer the question closes too, because nobody knows if the cleanup started.
 
+Paths that have to be checked first are open in the question, and its button works only after a tick that they were looked at. The terminal screen lists each of them too.
+
 A link to a disk that is not part of the scan says "Mount unavailable" and offers the disks that are there. It shows no rows, so nothing can be picked under a wrong path.
 
 | Test | What it covers |
 |---|---|
-| `tests/page.sh` | The real page in Chrome with an invented service: 31 checks on incomplete scans, old links, scans in the same second, slow answers, two taps, lost answers |
+| `tests/page.sh` | The real page in Chrome with an invented service: 51 checks on the totals, what is selected and what is not, small and wide screens, incomplete scans, old links, scans in the same second, slow answers, two taps, lost answers |
 | `two_people` in `tests/e2e.py` | The real service: older or missing `rev`, a kept item, a running scan, six requests at once, one sent again |
 | `a_scan_in_the_same_second_is_loaded_and_ends_an_open_question` in `src/tui.rs` | The terminal screen |

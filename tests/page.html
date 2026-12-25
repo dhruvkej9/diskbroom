@@ -7,7 +7,7 @@
 /* An invented hub with one server. `result` is its scan, `posts` holds the cleanups that were asked for. */
 const calls = [], posts = [];
 let summary = { time: 123, rev: 'r1', host: 'h', os: 'o', root: true, ms: 1, files: 1, disks: [{ mount: '/', total: 100, used: 50, avail: 50 }], safe: 0, review: 0, cats: {}, total_ms: 3301, quick: false, why: 'the watcher is not running' };
-let refuse = '';
+let refuse = '', picks = [];
 let trees = [{ n: '/', s: 100, f: 3, a: 1, m: 1, c: [{ n: 'home', s: 90, f: 2, a: 1, m: 1, c: [] }] }], total = 100, groups = [], big = [], slow = null, seq = 1, closed = {};
 const result = () => ({ time: summary.time, trees, total, groups, top: big, ghosts: [], kinds: [], ages: { total, older: [0, 0, 0, 0] }, disks: summary.disks, ...closed });
 window.fetch = async (url, o = {}) => {
@@ -18,7 +18,7 @@ window.fetch = async (url, o = {}) => {
   if (path.endsWith('/scan') && o.method === 'POST') return path.includes(refuse || '?') ? answer({ error: 'This server is already busy.' }, 409) : answer({});
   if (path.endsWith('/scan')) { const v = result(); if (slow) await slow; return answer(v); }
   if (path.endsWith('/history')) return answer([]);
-  if (path.endsWith('/plan')) return answer({ keep: [], picks: [], growing: [], tools: [], kept: [] });
+  if (path.endsWith('/plan')) return answer({ keep: [], picks, level: 'calm', growing: [], tools: [], kept: [] });
   if (path.endsWith('/folder')) return answer({ ...closed, node: { n: 'x', s: 1, f: 1, a: 1, m: 1, c: [] }, ages: { total: 1, older: [0, 0, 0, 0] }, kinds: [], top: [] });
   if (path.endsWith('/clean')) return new Promise((yes, no) => posts.push({ path, body: JSON.parse(o.body), yes: (v, s) => yes(answer(v, s)), no }));
   return answer({});
@@ -36,7 +36,7 @@ const asks = () => calls.filter(c => /\/(scan|history|plan)$/.test(c)).length, l
 const missing = () => app.textContent.includes('Mount unavailable') && !$('main input[type=checkbox], .map, .cell, .sun, .charts, main select').length;
 const files = n => Array.from({ length: n }, (_, i) => ({ g: CUSTOM, it: { path: `/fixture/file-${i + 1}`, size: 10 } }));
 const pickFiles = n => { ui.picked.clear(); for (const { g, it } of files(n)) pick(g, it, true); drawBar(); $('#bar .kill')[0].click(); };
-const remove = () => $('dialog[open] .kill')[0];
+const remove = () => { const seen = $('dialog[open] .seen input')[0]; if (seen && !seen.checked) seen.click(); return $('dialog[open] .kill')[0]; };
 
 async function tests() {
   await until(() => scan);
@@ -113,15 +113,52 @@ async function tests() {
   check('a scan without root says what is missing and why', /not complete.*3 folders.*\/, \/data.*last used.*sudo/.test(note()), note());
   await go('#/a/folders/%2F/home'); await until(() => /in here/.test(note()));
   check('so does a close look', /3 folders in here could not be read/.test(note()), note());
+  const G = 1e9, item = (path, size, more) => ({ path, size, last: 1, ...more }), text = q => $(q).map(x => x.textContent).join(' ');
+  groups = [
+    { id: 'dev-caches', cat: 'dev', title: 'Caches', why: 'w', safe: true, items: [item('/c', 1.5 * G), item('/w/target', .4 * G), item('/busy', 7 * G, { blocked: 'in use' })] },
+    { id: 'sys-apt', cat: 'system', title: 'APT', why: 'w', safe: true, how: 'command', items: [item('', .07 * G)] },
+    { id: 'ai-worktrees', cat: 'ai', title: 'Trees', why: 'w', safe: false, how: 'delete', items: [item('/w', 13 * G), item('/v', .9 * G)] },
+    { id: 'home-loose', cat: 'system', title: 'Loose files', why: 'w', safe: false, items: [item('/home/u/a.png', .4 * G)] }];
+  picks = [{ rule: 'dev-caches', cat: 'dev', title: 'Caches', safe: true, path: '/c', days: 0, size: 16.6e6, on: true, reasons: ['r'] }];
+  await newer('u3'); await go('#/a/files');
+  const bar = () => document.getElementById('bar'), chosen = () => selection().map(p => p.it.path || p.g.id).sort().join();
+  check('safe and check first stand on top and add up, nested and blocked things left out', text('[data-way=safe] .num') === '1.97 GB' && text('[data-way=check] .num') === '13.9 GB' && text('.hero') === '15.9 GB', text('.ways'));
+  check('smart pick is named as a part of it', /Smart pick, 16\.6 MB, is the part/.test(app.textContent));
+  check('nothing is selected at first, and the bar says so', !bar().hidden && !ui.picked.size && /^0 BNothing selected of 15\.9 GBChoose items$/.test(bar().textContent), bar().textContent);
+  check('its button can be read', getComputedStyle($('#bar .btn')[0]).color !== getComputedStyle($('#bar .btn')[0]).backgroundColor);
+  const tall = Math.max(...$('.ways .btn').map(b => b.getBoundingClientRect().bottom + scrollY));
+  check('both ways are above the lists', tall < $('.tabs')[0].getBoundingClientRect().top + scrollY, tall);
+  $('[data-k=waysafe]')[0].click();
+  check('select safe takes what is safe and nothing else', chosen() === '/c,/w/target,sys-apt' && /^1\.97 GB3 items selectedClearReview$/.test(bar().textContent), [chosen(), bar().textContent]);
+  $('#bar .kill')[0].click();
+  check('safe things need no extra tick, and each path is in the question', !$('dialog[open] .kill')[0].disabled && !$('.seen').length && /\/c.*\/w\/target/.test(text('dialog[open]')), text('dialog[open]'));
+  $('dialog[open] .btn')[0].click(); $('[data-k=waysafe]')[0].click();
+  check('a second tap takes them out again', !ui.picked.size && bar().textContent.startsWith('0 B'), chosen());
+  $('[data-k=waycheck]')[0].click(); await wait(50);
+  check('see paths opens the list and selects nothing', view.tab === 'clean' && !ui.picked.size && /\/w.*\/v/.test(text('#check + .panel .items')) && document.activeElement.id === 'check', text('#check + .panel'));
+  check('the lists come before crowded folders', $('.sect').map(x => x.id).slice(0, 2).join() === 'safe,check' && /13\.9 GB|14\.3 GB/.test(text('#check')), text('.sect'));
+  pick(scan.groups[2], scan.groups[2].items[0], true); pick(scan.groups[0], scan.groups[0].items[1], true); drawBar();
+  check('something inside a chosen folder counts once', /^13\.0 GB1 item selected, 1 to check first/.test(bar().textContent), bar().textContent);
+  $('#bar .kill')[0].click(); const sent = posts.length; $('dialog[open] .kill')[0].click(); await wait(30);
+  check('what has to be checked cannot be deleted before its paths were looked at', posts.length === sent && $('dialog[open] .kill')[0].disabled && $('dialog[open] details')[0].open && /\/w/.test(text('dialog[open] .mono')), text('dialog[open]'));
+  $('.seen input')[0].click(); check('the tick allows it', !$('dialog[open] .kill')[0].disabled); $('dialog[open] .btn')[0].click();
+  groups = [groups[0], groups[1], { ...groups[2], items: [item('/w', 13 * G, { blocked: 'has uncommitted changes' }), item('/new', G)] }]; await newer('u4');
+  check('after a new scan blocked and new things are not selected', chosen() === '/w/target', chosen());
+  for (const w of [360, 390, 1280]) {
+    const f = Object.assign(document.createElement('div'), { style: `width:${w}px` }); document.body.append(f);
+    f.append(app.querySelector('.ways').cloneNode(true)); const li = [...f.querySelectorAll('li')];
+    check(`both ways fit ${w} px`, li.every(x => x.scrollWidth <= w), li.map(x => x.scrollWidth)); f.remove();
+  }
+  ui.picked.clear(); picks = [];
   groups = [{ id: 'dev-caches', cat: 'dev', title: 'Caches', why: 'w', safe: true, items: [{ path: '/c', size: 5, last: 1, blocked: 'a service may use this' }, { path: '/o', size: 5, older: [5, 5, 5], last: 1, blocked: 'a service may use this' }] }];
-  await newer('u3'); await go('#/a/clean'); $('main .ghead .open')[0]?.click(); await wait(50);
+  ui.open.clear(); await newer('u5'); await go('#/a/clean'); $('main .ghead .open')[0]?.click(); await wait(50);
   check('what a service may use cannot be picked, and the reason is there', $('main .items input:disabled').length === 2 && $('main .ghead input:disabled').length === 1 && (app.textContent.match(/Kept: a service may use this/g) || []).length === 2, app.textContent.slice(0, 900));
 }
 const errors = [];
 addEventListener('error', e => errors.push(e.message)); addEventListener('unhandledrejection', e => errors.push(String(e.reason)));
 tests().catch(e => lines.push('FAILED ' + e.stack)).then(() => {
   check('no error on the page', !errors.length, errors);
-  const good = lines.length === 34 && lines.every(l => l.startsWith('ok '));
+  const good = lines.length === 51 && lines.every(l => l.startsWith('ok '));
   document.body.replaceChildren(Object.assign(document.createElement('pre'), { textContent: ['', 'RESULT', ...lines, good ? 'all passed' : `not passed (${lines.length} checks)`, 'END', ''].join('\n') }));
 });
 </script>

@@ -20,11 +20,12 @@ flowchart LR
 | `src/hub.rs` | HTTP API, login, server list, job state |
 | `src/remote.rs` | Builds the `ssh` command, copies the agent, explains errors |
 | `src/vault.rs` | Encrypts saved passwords and private keys |
+| `src/update.rs` | Updates of the installed program, `diskbroom status` |
 | `src/smart.rs` | Suggestions, growth and forecast |
 | `src/tui.rs` | Terminal screen |
 | `src/scan.rs` | Walks the disks and builds the result |
 | `src/cache.rs` | Remembers quiet folders, so the next scan is quick |
-| `src/watch.rs` | Optional: notes which folders change, so a quick scan can skip the rest |
+| `src/watch.rs` | Notes which folders change, so a quick scan can skip the rest |
 | `src/ids.rs` | Fast sets of file numbers, and which name of a file counts |
 | `src/pool.rs` | Memory for short scans, by thread |
 | `src/rules.rs` | All cleanup rules and the protected paths |

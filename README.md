@@ -10,13 +10,13 @@
 
 </div>
 
-![The clean up page: 46.6 GB can go, split into safe items and items to check first](docs/img/clean.png)
+![The clean up page: what can go, split into safe items and items to check first](docs/img/clean.png)
 
 Coding agents leave worktrees, transcripts, old versions, browsers and model files everywhere. Package managers and Docker add the rest. diskbroom scans your servers over SSH, names what each pile is, says if it is safe to remove, and removes what you pick.
 
 - **Learns how you use each server.** Smart pick suggests what fits: how full the disk is, which tools are in use, what you cleaned or skipped before.
 - **Web page and terminal screen** on the same data.
-- **One binary, about 2.5 MB.** No database, no runtime, nothing to install on the servers you manage.
+- **One binary, about 3.5 MB.** No database, no runtime, nothing to install on the servers you manage.
 - **Any SSH login.** SSH config aliases, agents, keys, passwords, jump hosts and Tailscale SSH.
 - **Light.** The service uses about 4 MB of memory. A scan runs at the lowest CPU and disk priority.
 - **Works on phones, tablets and desktops**, in light and dark.
@@ -25,21 +25,61 @@ Coding agents leave worktrees, transcripts, old versions, browsers and model fil
 
 ## Install
 
-On Ubuntu, x86_64 or arm64:
+Paste this on an Ubuntu machine, x86_64 or arm64:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/dhruvkej9/diskbroom/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/dhruvkej9/diskbroom/main/install.sh | bash
 ```
 
-The installer checks the download, starts a systemd service on `127.0.0.1:7373` and prints your access token. Run it again to update.
+That is all. It asks nothing, except maybe your sudo password. Then:
 
-Open it from your other devices with Tailscale:
+1. Run `diskbroom token` and copy the token.
+2. Open `http://127.0.0.1:7373` and paste it. From your other devices, with Tailscale: `sudo tailscale serve --bg --https=7373 http://127.0.0.1:7373`
+3. Press **Scan**. Nothing is deleted until you look at a list and confirm.
+
+To clean other machines too, press **Add server**. Machines from your SSH config (with its `Include` files) and your tailnet are listed for one-tap adding. You can also paste an SSH config from another computer. The page connects as the user who ran the installer, so if `ssh myserver` works for that user, it works here.
+
+**What you get**
+
+| Default | Why | Leave it out |
+|---|---|---|
+| Web page on `127.0.0.1` only, with a login | Nobody else can reach it until you decide so | `--listen ADDR` |
+| [Folder watcher](docs/developer_notes/incremental-scan.md) | Quick scans take well under a second, also on big servers | `--no-watcher` |
+| Automatic updates to stable releases | Fixes arrive without work | `--no-auto-update` |
+
+Options go after `| bash -s --`. `diskbroom status` shows what runs and what the last update did.
+
+### Updates
+
+Every 6 hours a systemd timer asks GitHub for a newer stable release. The installed program does the update itself: no script is downloaded. It checks an Ed25519 signature and the checksum, waits for a running scan or cleanup, swaps the program in one step and restarts the services. If they do not work after that, the old version comes back and the bad one is skipped. The page, the terminal screen and `diskbroom status` say what happened.
 
 ```sh
-sudo tailscale serve --bg --https=7373 http://127.0.0.1:7373
+sudo diskbroom update        # now
+sudo diskbroom update off    # no automatic updates, "on" brings them back
 ```
 
-Then press **Add server**. Machines from your SSH config (with its `Include` files) and your tailnet are listed for one-tap adding. You can also paste an SSH config from another computer. The page connects as the user who ran the installer, so if `ssh myserver` works for that user, it works here.
+The page sends its own version to the servers it scans, so they need no update. [How it works](docs/developer_notes/updates-and-install.md).
+
+**You have a version before 1.1?** Run the install command above once. It adds the watcher and automatic updates. Your servers, saved logins, token, settings and changed service files stay.
+
+<details>
+<summary>For AI agents and scripts</summary>
+
+Needs root or passwordless sudo, systemd, curl and access to github.com. It never waits for input without a terminal, can be run again at any time, and ends with 0 only when the page answers.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/dhruvkej9/diskbroom/main/install.sh | bash
+diskbroom status                             # ends with 0 when everything installed works
+curl -fsS http://127.0.0.1:7373/healthz      # {"busy":false,"version":"1.1.0"}, needs no login
+```
+
+- `diskbroom token` prints a secret. Do not run it in a log or a chat; tell the person to run it. The installer does not print it.
+- Do not start a cleanup for somebody. Scans only read.
+- A server that is only scanned from elsewhere: `| bash -s -- --no-web` installs watcher and updates without a page. This is optional.
+- A fixed version: `| DISKBROOM_VERSION=v1.1.0 bash`. It gets no automatic updates.
+- Check a download by hand: `gh attestation verify diskbroom-linux-x86_64 -R dhruvkej9/diskbroom` shows the commit and the workflow that built it.
+
+</details>
 
 <details>
 <summary>Behind a reverse proxy, Cloudflare Tunnel, or without systemd</summary>
@@ -49,7 +89,7 @@ Any HTTPS proxy in front of `127.0.0.1:7373` works with the normal token login.
 If the proxy already signs people in (Cloudflare Access, Authelia, oauth2-proxy), turn off the second login:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/dhruvkej9/diskbroom/main/install.sh | sh -s -- --no-login --public-host disk.example.com
+curl -fsSL https://raw.githubusercontent.com/dhruvkej9/diskbroom/main/install.sh | bash -s -- --no-login --public-host disk.example.com
 ```
 
 `--no-login` only starts on a loopback address and only answers for the host names you list. With Cloudflare Tunnel, also let the tunnel check the Access token:
@@ -61,11 +101,11 @@ curl -fsSL https://raw.githubusercontent.com/dhruvkej9/diskbroom/main/install.sh
     access: { required: true, teamName: your-team, audTag: ["your-application-aud"] }
 ```
 
-Without systemd, download a binary from [Releases](https://github.com/dhruvkej9/diskbroom/releases) and run `diskbroom`. `diskbroom --help` lists the options.
-
-Uninstall: `curl -fsSL https://raw.githubusercontent.com/dhruvkej9/diskbroom/main/install.sh | sh -s -- --uninstall`
+Without systemd, download a binary from [Releases](https://github.com/dhruvkej9/diskbroom/releases) and run `diskbroom`. `diskbroom --help` lists the options. Such a copy does not update itself.
 
 </details>
+
+Uninstall, with timer and watcher; settings stay: `curl -fsSL https://raw.githubusercontent.com/dhruvkej9/diskbroom/main/install.sh | bash -s -- --uninstall`
 
 ## In the terminal
 
@@ -103,7 +143,7 @@ Each suggestion has a score and says why it is there:
 | Growing back | A cache that refilled within a week ranks lower, because cleaning it gains little |
 | **Keep** | One click, and that path is never suggested or deleted on this server. Paths with the word `important`, `keep` or `precious` in a name are not suggested either |
 
-It also shows how fast the disk fills and when it will be full. Everything is computed on your machine with fixed rules. No data leaves it and no AI service is involved. Items marked **Check first** are only preselected once you have cleaned that kind yourself.
+It also shows how fast the disk fills and when it will be full. Everything is computed on your machine with fixed rules. No data leaves it and no AI service is involved. Items marked **Check first** are never selected for you.
 
 ## What it finds
 
@@ -133,6 +173,7 @@ Linux reuses the space you free. Windows only gets it back when the virtual disk
 ## How it stays safe
 
 - A scan only reads, and leaves even the access dates alone. Nothing is deleted until you select it and confirm.
+- What has to be checked first is listed path by path, and **Delete** only works after you tick that you looked.
 - **Safe** means the data comes back by itself or has no further use. Everything else is marked **Check first**.
 - The server checks every item again right before deleting. Paths that no longer match their rule are refused, and so are files and folders that changed or became a symlink since the scan.
 - Files and projects used by a running program, a systemd service or a cron job are left alone. If a service or cron file cannot be read, nothing is cleaned. That is why cleaning needs root or sudo.
@@ -188,7 +229,7 @@ Real servers in use, version 1.0.0, with the watcher and incremental mode:
 
 With a cold cache the disk decides: version 0.4 needed 173 s for 2.2 million files on a cloud disk.
 
-A quick scan reuses what the last one knew about folders that did not change. The page always opens the last scan at once, in about 15 ms. When the saved data is over a day old, or when you ask for it, the scan reads everything again. A small old file that grows without its folder changing is only noticed then. On a big server, the optional `sudo diskbroom agent watch` service lets the kernel report changed folders, which catches those files too ([details](docs/developer_notes/quick-scan-and-last-use.md)). The quick scans above ran with it and with [incremental mode](docs/developer_notes/incremental-scan.md).
+A quick scan reuses what the last one knew about folders that did not change. The page always opens the last scan at once, in about 15 ms. When the saved data is over a day old, or when you ask for it, the scan reads everything again. A small old file that grows without its folder changing is only noticed then. The watcher, which the installer sets up, lets the kernel report changed folders and catches those files too ([details](docs/developer_notes/quick-scan-and-last-use.md)). The quick scans above ran with it and with [incremental mode](docs/developer_notes/incremental-scan.md).
 
 The web service used 3.7 MB, of which 0.5 MB is its own data and the rest is the program file. The terminal screen used 4.2 MB and no measurable CPU time while idle.
 

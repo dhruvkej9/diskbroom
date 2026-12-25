@@ -1,7 +1,7 @@
 name: ci
 on:
   push:
-    branches: [main]
+    branches: [main, "ci/**"]
     tags: ["v*"]
   pull_request:
 
@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy --target ${{ matrix.arch }}-unknown-linux-musl
       - run: sudo apt-get install -y -qq musl-tools shellcheck strace
-      - run: shellcheck install.sh tests/watcher.sh tests/page.sh && node --check ui/app.js
+      - run: shellcheck install.sh tests/watcher.sh tests/page.sh tests/install.sh && node --check ui/app.js
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       # Static linking lets one file run on every Ubuntu release, whatever its glibc.
@@ -39,6 +39,12 @@ jobs:
       - if: matrix.arch == 'x86_64'
         run: tests/page.sh
         timeout-minutes: 2
+      # Last of the tests that use this machine's systemd: it removes everything again.
+      - name: installation, updates, bad releases, no network and removal, also from 1.0.5
+        run: |
+          curl -fsSL -o /tmp/before https://github.com/dhruvkej9/diskbroom/releases/download/v1.0.5/diskbroom-linux-${{ matrix.arch }}
+          tests/install.sh ./diskbroom-linux-${{ matrix.arch }} /tmp/before | tee install.txt && [ "$(tail -1 install.txt)" = "all passed" ]
+        timeout-minutes: 10
       - name: random changes under a real watcher
         run: |
           sudo mkdir /mnt/fuzz && sudo mount -t tmpfs tmpfs /mnt/fuzz
@@ -60,8 +66,12 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-24.04
+    # Holds the signing key and is open to version tags only.
+    environment: release
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -70,6 +80,21 @@ jobs:
           merge-multiple: true
       - run: test "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" = "$GITHUB_REF_NAME"
       - run: cd out && sha256sum diskbroom-linux-* > SHA256SUMS && cat SHA256SUMS
+      # What updates and the installer trust: version, commit and checksums under one signature.
+      - name: sign the release
+        run: |
+          cd out
+          { echo "diskbroom $GITHUB_REF_NAME"; echo "commit $GITHUB_SHA"; echo "run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"; cat SHA256SUMS; } > RELEASE
+          openssl pkeyutl -sign -inkey <(printf '%s\n' "$KEY") -rawin -in RELEASE -out RELEASE.sig
+          sed -n "/BEGIN PUBLIC/,/END PUBLIC/p" ../install.sh | sed "s/^key='//; s/'\$//" > ../public.pem
+          openssl pkeyutl -verify -pubin -inkey ../public.pem -rawin -in RELEASE -sigfile RELEASE.sig
+          cat RELEASE
+        env:
+          KEY: ${{ secrets.RELEASE_KEY }}
+      # GitHub's own proof of which commit and workflow built the files: gh attestation verify FILE -R dhruvkej9/diskbroom
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: out/diskbroom-linux-*
       - run: gh release create "$GITHUB_REF_NAME" out/* --title "$GITHUB_REF_NAME" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

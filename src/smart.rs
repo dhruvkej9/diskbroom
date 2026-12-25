@@ -183,6 +183,33 @@ pub fn is_kept(keep: &[String], rule: &str, path: &str) -> bool {
     keep.iter().any(|k| *k == key || !path.is_empty() && k.starts_with('/') && (inside(path, k) || inside(k, path)))
 }
 
+/// What a cleanup could free: the safe part, all of it, and all of it by category.
+pub struct Totals<'a> {
+    pub safe: u64,
+    pub all: u64,
+    pub cats: BTreeMap<&'a str, u64>,
+}
+
+/// Adds up what can be picked. Blocked and kept things do not count, and something inside a folder that would go as a
+/// whole counts once. The page has the same rule in `totals` of app.js.
+pub fn totals<'a>(groups: &'a [Group], keep: &[String]) -> Totals<'a> {
+    // Age-based groups count what is older than 30 days, the choice the page starts with.
+    let free: Vec<(&Group, &Item, u64)> = groups.iter().flat_map(|g| g.items.iter().map(move |i| (g, i, i.older.map_or(i.size, |o| o[1]))))
+        .filter(|(g, i, v)| *v > 0 && i.blocked.is_none() && !is_kept(keep, &g.id, &i.path)).collect();
+    let once = |safe_only: bool| {
+        let list: Vec<_> = free.iter().filter(|(g, ..)| g.safe || !safe_only).collect();
+        let whole: HashSet<&str> = list.iter().filter(|(_, i, _)| i.older.is_none() && !i.path.is_empty()).map(|(_, i, _)| i.path.as_str()).collect();
+        let mut seen = HashSet::new();
+        list.into_iter().filter(move |(_, i, _)| {
+            !i.path.match_indices('/').any(|(n, _)| n > 0 && whole.contains(&i.path[..n]))
+                && (i.path.is_empty() || seen.insert(i.path.as_str()))
+        })
+    };
+    let mut cats: BTreeMap<&str, u64> = BTreeMap::new();
+    once(false).for_each(|(g, _, v)| *cats.entry(&g.cat).or_default() += v);
+    Totals { safe: once(true).map(|x| x.2).sum(), all: cats.values().sum(), cats }
+}
+
 #[derive(Default)]
 struct Habit {
     cleaned: u32,
@@ -420,9 +447,8 @@ pub fn plan(scan: &Scan, history: &[Value], keep: Vec<String>) -> Plan {
                     days,
                     size,
                     score,
-                    // Things that may not come back are only selected once the owner has cleaned that kind before.
-                    // Each app is its own choice.
-                    on: score >= limit && (g.safe || g.id != "sys-apps" && habit.is_some_and(|h| h.cleaned > 0)),
+                    // What may not come back is never selected for anybody, however often that kind was cleaned.
+                    on: score >= limit && g.safe,
                     reasons,
                 });
             }
@@ -540,7 +566,9 @@ mod tests {
         assert!(score(&taught, "dev-node-modules") > score(&fresh, "dev-node-modules"));
         assert!(score(&taught, "dev-caches") < score(&fresh, "dev-caches"));
         assert_eq!(taught.cleanups, 3);
-        assert_eq!((on(&fresh), on(&taught)), (vec!["/home/u/.cache/uv"], vec!["/home/u/.cache/uv", "/home/u/old/node_modules"]));
+        // Even a kind that was cleaned three times is only suggested, not selected, when it has to be checked first.
+        assert_eq!((on(&fresh), on(&taught)), (vec!["/home/u/.cache/uv"], vec!["/home/u/.cache/uv"]));
+        assert!(taught.picks.iter().all(|p| p.safe || !p.on));
     }
 
     #[test]
@@ -577,6 +605,19 @@ mod tests {
         };
         assert!(why(false).contains("last used") && why(false).contains("looks unused"));
         assert!(why(true).contains("last changed") && !why(true).contains("unused"));
+    }
+
+    #[test]
+    fn totals_count_each_thing_once_and_nothing_that_stays() {
+        let groups: Vec<Group> = serde_json::from_value(json!([
+            {"id": "a", "cat": "ai", "title": "", "safe": false, "items": [{"path": "/w", "size": 100}, {"path": "/chats", "size": 50, "older": [9, 5, 1]}]},
+            {"id": "b", "cat": "dev", "title": "", "safe": true, "items": [{"path": "/w/target", "size": 40}, {"path": "/w/target/x", "size": 3}, {"path": "/wide", "size": 7},
+                {"path": "/k/in", "size": 1000}, {"path": "/busy", "size": 2000, "blocked": "in use"}, {"path": "", "size": 10}]},
+        ])).unwrap();
+        let t = totals(&groups, &["/k".into()]);
+        assert_eq!((t.safe, t.all), (57, 122));
+        assert_eq!((t.cats["ai"], t.cats["dev"]), (105, 17));
+        assert_eq!(totals(&groups, &["/k".into(), "rule:b".into()]).safe, 47);
     }
 
     #[test]

@@ -695,8 +695,8 @@ fn unix_now() -> u64 {
 pub fn probe_all_cached(fresh: bool) -> HashMap<&'static str, Value> {
     let root = unsafe { libc::geteuid() } == 0;
     let (out, stale) = probe_all_cached_at(&probe_cache_path(), fresh, unix_now(), root, probe_all);
-    if stale && let Ok(exe) = std::env::current_exe() {
-        let mut c = Command::new(exe);
+    if stale {
+        let mut c = Command::new(crate::remote::own_exe());
         c.args(["agent", "probes"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         // In a session of its own it outlives the connection of this scan.
         // SAFETY: setsid may be called between fork and exec.

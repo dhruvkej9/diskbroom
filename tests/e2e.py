@@ -304,6 +304,17 @@ def cleaning(hub, sid):
     r = hub.clean(sid, ("custom", work + "/d", 0))
     check("a folder 3,500 levels deep can go", r == [None] and not os.path.exists(real(work + "/d")), r)
 
+    can = lambda: (lambda m: m["safe"] + m["review"])(hub.server()["summary"])
+    items = [(g["id"], i) for g in hub.scan(sid)["groups"] for i in g["items"] if i["path"] and not i.get("blocked") and not i.get("older")]
+    alone = [(r, i) for r, i in items if not any(o is not i and (o["path"] + "/").startswith(i["path"] + "/") or (i["path"] + "/").startswith(o["path"] + "/") and o is not i for _, o in items)]
+    before, (rule, i) = can(), alone[0]
+    hub.api(f"servers/{sid}/keep", {"rule": rule, "path": i["path"], "on": True})
+    less = can()
+    hub.api(f"servers/{sid}/keep", {"rule": rule, "path": i["path"], "on": False})
+    check("what is always kept does not count in the list of servers", before - less == i["size"] and can() == before, (before, less, can(), i))
+    status, _, text = hub.raw("GET", "/healthz")
+    check("health needs no login and names no server", status == 200 and set(json.loads(text)) == {"version", "busy"}, text)
+
     kept = work + "/kept/node_modules"
     check("keeping works", hub.api(f"servers/{sid}/keep", {"rule": "dev-node-modules", "path": kept, "on": True})[0] == 200)
     for name, path in {"it": kept, "its folder": work + "/kept", "something in it": kept + "/a"}.items():

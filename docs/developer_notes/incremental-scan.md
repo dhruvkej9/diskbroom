@@ -4,7 +4,7 @@ A quick scan already skips folders that did not change, but it still asks the di
 
 Incremental mode takes small live files from the cache too, when the watcher can vouch for them.
 
-It is **off by default**. Turn it on for a machine with a file next to the cache (`DISKBROOM_INCREMENTAL=1` or `=0` overrides it):
+install.sh turns it on together with the watcher. The program alone leaves it **off**. The switch is a file next to the cache (`DISKBROOM_INCREMENTAL=1` or `=0` overrides it):
 
 ```sh
 sudo touch /var/cache/diskbroom/incremental

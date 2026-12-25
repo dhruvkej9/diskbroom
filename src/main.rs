@@ -9,6 +9,7 @@ mod scan;
 mod smart;
 mod system;
 mod tui;
+mod update;
 mod vault;
 mod watch;
 
@@ -29,6 +30,9 @@ diskbroom - see what fills your servers' disks and clean it from a web page or t
     --public-host NAME     host name that proxy uses (repeatable), needed with --no-login
   diskbroom tui            the same in this terminal
   diskbroom token          print the access token
+  diskbroom status         what runs, and the last update; ends with 1 if something is broken
+  diskbroom update         install the newest release now (needs root)
+  diskbroom update on|off  automatic updates (needs root)
   diskbroom agent scan     scan this machine, JSON to stdout
   diskbroom agent scan full  the same, but reads every file again
   diskbroom agent watch    remember which folders change, for faster quick scans (needs root)
@@ -114,6 +118,8 @@ fn main() {
         let mut value = || it.next().cloned().unwrap_or_else(|| fail(&format!("{a} needs a value")));
         match a.as_str() {
             "agent" => return agent(&args[1..]),
+            "update" => return update::run(&args[1..]).unwrap_or_else(|e| fail(&format!("diskbroom: {e}"))),
+            "status" => std::process::exit(!update::status() as i32),
             "serve" => {}
             "tui" => screen = true,
             "token" => show_token = true,
@@ -121,7 +127,7 @@ fn main() {
             "--data" => cfg.data = value().into(),
             "--no-login" => cfg.login = false,
             "--public-host" => cfg.hosts.push(value()),
-            "-V" | "--version" => return println!("diskbroom {}", env!("CARGO_PKG_VERSION")),
+            "-V" | "--version" => return println!("diskbroom {}", update::version()),
             "-h" | "--help" => return print!("{HELP}"),
             _ => fail(&format!("unknown option {a}\n\n{HELP}")),
         }

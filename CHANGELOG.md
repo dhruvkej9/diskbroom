@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.1.0
+
+- **Automatic updates.** A timer installs new stable releases, also for the watcher. The installed program checks an Ed25519 signature and the checksum, waits for a running scan or cleanup, and brings the old version back when the new one does not work. `sudo diskbroom update off` stops it, `diskbroom status` shows it, and so does the page.
+- **One install command without questions or options.** It sets up the page on the local address with a login, the watcher with incremental mode, and automatic updates. **From an older version, run it once.** Settings, servers, token and changed services stay. It no longer prints the token: `diskbroom token` does.
+- The clean up page starts with what can go: the safe part with **Select safe**, and what to check first with **See paths**. Smart pick is shown as a part of it. The bar with the selection is always there, also at zero.
+- What has to be checked first is never selected for you any more, not even after you cleaned that kind before. Its paths are open in the question, and **Delete** works only after a tick.
+- Fixed: the totals counted something inside a folder that can go twice, and the list of servers counted what you always keep.
+- The lists of what to clean come before the folders with many files.
+- The agent for the other CPU type is checked by its signature too.
+- Releases carry GitHub's build attestation.
+- Fixed: a hub that still ran after its program file was replaced could not scan its own machine.
+
 ## 1.0.5
 
 - Fixed: the watcher wrote its whole list of changes to the disk up to four times a second while anything changed, 183 MB in 65 s in a test with 30,000 changed files. It keeps them in memory now and writes once per scan. In the same test it wrote nothing, and used a third of the processor time.

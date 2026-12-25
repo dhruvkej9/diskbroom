@@ -1522,7 +1522,7 @@ impl App {
             let w = (area.width as usize).saturating_sub(width(&text) + width(&mount)).min(60);
             lines.push(Line::from([vec![Span::styled(mount, DIM)], meter(pct, w), vec![text.into()]].concat()));
             let (safe, check) = (m["safe"].as_u64().unwrap_or(0), m["review"].as_u64().unwrap_or(0));
-            lines.push(Line::from(vec!["You can free ".into(), size(safe + check).bold().fg(ACCENT), Span::styled(format!(", {} of it is safe", size(safe)), DIM)]));
+            lines.push(Line::from(vec!["You can free ".into(), size(safe + check).bold().fg(ACCENT), Span::styled(format!(": {} safe (a selects it), {} to check first", size(safe), size(check)), DIM)]));
         }
         let top = area.height.min(lines.len() as u16);
         f.render_widget(Text::from(std::mem::take(&mut lines)), area);
@@ -1809,7 +1809,14 @@ impl App {
                     ("s", "scan this server, or stop the scan"), ("f", "full scan, reads every file again"), ("S", "scan every server"), ("n", "add a server"), ("R", "take this server off the list"), ("q", "quit"), ("ctrl+z", "back to the shell, fg returns"), ("shift ↑ ↓", "select a range"), ("ctrl+a", "select the whole list"), ("/", "filter the list"), ("o", "folders by size or number of files"),
                     ("mouse", "click, drag over boxes, right click selects"),
                 ];
-                ("Keys", keys.iter().map(|(k, t)| Line::from(vec![Span::styled(format!("{k:<15}"), Style::new().fg(ACCENT).bold()), Span::raw(*t)])).collect(), 58)
+                let mut l: Vec<Line> = keys.iter().map(|(k, t)| Line::from(vec![Span::styled(format!("{k:<15}"), Style::new().fg(ACCENT).bold()), Span::raw(*t)])).collect();
+                let auto = match self.state["update"]["auto"].as_bool() {
+                    Some(true) => "automatic, stop: diskbroom update off",
+                    Some(false) => "off, start: diskbroom update on",
+                    None => "not set up, see the README",
+                };
+                l.push(Line::from(vec![Span::styled(format!("{:<15}", "updates"), DIM), auto.into()]));
+                ("Keys", l, 58)
             }
             Popup::Leave => ("Leave now?", {
                 ends = vec![("y leave", KeyCode::Char('y')), ("esc stay", KeyCode::Esc)];
@@ -1844,6 +1851,10 @@ impl App {
                     let extra = if days > 0 { format!(", older than {days} days") } else if n > 1 { format!(", {n} items") } else { String::new() };
                     let name = if n == 1 && !path.is_empty() { fit(&format!("{t}  {path}"), room.saturating_sub(extra.len())) } else { tail(t, room.saturating_sub(extra.len())) };
                     l.push(Line::from(vec![format!("{:>8}  ", size(v)).bold(), Span::styled(if safe { "safe  " } else { "check " }, if safe { GOOD } else { WARN }), name.into(), Span::styled(extra, DIM)]));
+                    // What may not come back is named one by one.
+                    if !safe && n > 1 {
+                        l.extend(sel.iter().filter(|p| p.title == t && p.days == days).map(|p| Line::styled(format!("{:>8}  {:6}{}", "", "", fit(&p.path, room)), DIM)));
+                    }
                 }
                 ends = vec![("y delete", KeyCode::Char('y')), ("esc go back", KeyCode::Esc)];
                 ("Clean up", l, 92)
