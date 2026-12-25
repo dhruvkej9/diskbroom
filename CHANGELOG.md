@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.3
+
+- Scans of folders in which new sparse files lie between ordinary ones wait less too: up to 512 files in a row share one wait. Only the files without blocks are asked again.
+
 ## 1.1.2
 
 - Scans wait less in folders with many new sparse files or files that are just being written. Such files have no blocks yet, so each was asked about again after 0.2 ms. Now up to 64 in a row share one wait. Every file is still asked again.

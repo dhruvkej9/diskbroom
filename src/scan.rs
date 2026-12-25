@@ -36,6 +36,8 @@ const CROWD: u64 = 3000;
 const FEW: usize = 2000;
 /// Folders below this level are only counted. JSON readers stop at 128 levels and a folder takes two.
 const DEEPEST: u32 = 48;
+/// How many files in a row can share one wait for their blocks.
+const RETRY_BATCH: usize = 512;
 /// Buffer size for getdents64 per worker thread.
 const DENT_BUF: usize = 64 << 10;
 /// A path can hold 2,000 nested folders. Only the part that is used takes memory.
@@ -1133,25 +1135,27 @@ impl Ctx<'_> {
         m.is_file() && m.blocks == 0 && m.size >= 4096 && m.touched() > self.now - 60
     }
 
-    /// Asks a second time about the first of `entries`, which had the answer `first`, and about those right after it that
-    /// may lack blocks too: up to 64 share one wait. The answer about the one that ends the row comes last, as it was.
-    /// None stands for a file that is gone. `names` holds the name of each entry with a NUL after it.
+    /// A run of regular files shares one wait even if only some need a retry.
+    /// Keep the first answer for ordinary files. Stop after the first missing or
+    /// non-regular entry and return that answer too, preserving iteration order.
     #[cold]
     #[inline(never)]
     fn ask_again(&self, dirfd: libc::c_int, names: &[u8], entries: &[(u64, usize, usize)], first: Stat) -> Vec<Option<Stat>> {
         let ask = |e: &(u64, usize, usize)| fstatat_raw(dirfd, names[e.1..].as_ptr().cast());
-        let (mut all, mut row) = (vec![Some(first)], 1);
-        while row < 64 && let Some(e) = entries.get(row) {
+        let mut all = Vec::with_capacity(entries.len().min(16));
+        all.push(Some(first));
+        for e in entries.iter().take(RETRY_BATCH).skip(1) {
             let m = ask(e);
             all.push(m);
-            if !m.is_some_and(|m| self.may_lack_blocks(&m)) {
+            if !m.is_some_and(|m| m.is_file()) {
                 break;
             }
-            row += 1;
         }
         std::thread::sleep(Duration::from_micros(200));
-        for (e, m) in entries.iter().zip(&mut all).take(row) {
-            *m = ask(e).or(*m);
+        for (e, m) in entries.iter().zip(&mut all) {
+            if m.is_some_and(|m| self.may_lack_blocks(&m)) {
+                *m = ask(e).or(*m);
+            }
         }
         all
     }
@@ -2633,7 +2637,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("diskbroom-sparse-{}", std::process::id()));
         let matcher = Matcher::new(vec![]);
         let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-        for n in [1, 63, 64, 65, 129, 500] {
+        for n in [1, 63, 64, 65, 129, 500, 511, 512, 513, 1025] {
             for mixed in [false, true] {
                 let _ = fs::remove_dir_all(&root);
                 fs::create_dir_all(&root).unwrap();
@@ -2661,9 +2665,9 @@ mod tests {
                             at += 1;
                             continue;
                         }
-                        let row = w.entries[at..].iter().take_while(|e| ctx.may_lack_blocks(&ask(e))).count();
+                        let row = w.entries[at..].iter().take_while(|e| ask(e).is_file()).count();
                         let got = ctx.ask_again(fd.as_raw_fd(), &w.dent_buf, &w.entries[at..], first);
-                        assert_eq!(got.len(), if row >= 64 { 64 } else { (row + 1).min(w.entries.len() - at) }, "{row} of {n}");
+                        assert_eq!(got.len(), if row >= RETRY_BATCH { RETRY_BATCH } else { (row + 1).min(w.entries.len() - at) }, "{row} of {n}");
                         assert!(got.iter().zip(&w.entries[at..]).all(|(m, e)| m.unwrap().ino == e.0));
                         at += got.len();
                     }
