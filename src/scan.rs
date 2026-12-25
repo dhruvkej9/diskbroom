@@ -990,15 +990,9 @@ impl Ctx<'_> {
         // To open the folder pays off from the third file on.
         let dirfd = if f.live.iter().filter(|l| ask(l)).nth(2).is_some() { Some(open_dir(dir).ok()?) } else { None };
         // A scan that takes totals of several folders saves nothing.
-        let raw = if f.parent == parent || whole.is_some() {
-            Cow::Borrowed(raw)
-        } else {
-            f.parent = parent;
-            f.calm = cache::calm_of(raw)?;
-            let mut moved = Vec::new();
-            f.encode_into(&mut moved);
-            Cow::Owned(moved)
-        };
+        let saves = whole.is_none();
+        let mut outdated = f.parent != parent;
+        f.parent = parent;
         sum.add(&Sum::from(&f));
         for (k, v) in kinds.iter_mut().zip(f.kinds) {
             *k += v;
@@ -1024,7 +1018,7 @@ impl Ctx<'_> {
             }
         }
         let mut subs = Vec::with_capacity(f.subs.len());
-        for s in f.subs {
+        for s in &mut f.subs {
             if s.name.is_empty() {
                 continue;
             }
@@ -1038,10 +1032,22 @@ impl Ctx<'_> {
             } else {
                 let path = dir.join(os_name);
                 if let Some(cm) = lstat_path(&path) && cm.is_dir() {
+                    // The list of names in a subfolder can grow, and only this record says how large it is.
+                    if s.ino == cm.ino && s.own != cm.own_bytes() {
+                        (s.own, outdated) = (cm.own_bytes(), true);
+                    }
                     subs.push(SubEntry { name: os_name.into(), ino: cm.ino, own: cm.own_bytes(), meta: Some(cm), same: cm.ino == s.ino });
                 }
             }
         }
+        let raw = if outdated && saves {
+            f.calm = cache::calm_of(raw)?;
+            let mut anew = Vec::new();
+            f.encode_into(&mut anew);
+            Cow::Owned(anew)
+        } else {
+            Cow::Borrowed(raw)
+        };
         Some(Recalled { subs, raw, own })
     }
 

@@ -153,17 +153,19 @@ stop; truncate -s 700000 "$home/mix/d/in/f3"; touch -d "200 days ago" "$home/mix
 same "a small file there that grew without a watcher"
 mv "$home/.cache/pip/moved" "$home/mix/a"; mv "$home/mix/was-cache" "$home/.cache/pip/a"; scan full > /dev/null
 
-# The other names of these files lie in folders that look unchanged.
-scan full > /dev/null; mkdir -p "$home/names/deep"; cp -al "$home/.vscode-server/bin/old" "$home/names/deep/a"
+# The other names of these files lie in folders that look unchanged. All of them stay below 1 MB: in larger folders the
+# name that is met first gets the size, and with several threads that is not always the same one.
+for d in calm calm2; do mkdir "$home/$d"; for i in $(seq 40); do echo "$i" > "$home/$d/f$i"; done; find "$home/$d" -exec touch -d "200 days ago" {} +; done
+sleep 3; scan full > /dev/null; mkdir -p "$home/names/deep"; cp -al "$home/calm" "$home/names/deep/a"
 close "a close look at files with a second name" /data/home
 [ "$(scan | jq '.again // 0')" -gt 0 ] || { echo "FAILED: nothing was looked for"; exit 1; }
 same "files with a second name" quick
-scan full > /dev/null; cp -al "$home/.vscode-server/bin/new" "$home/names/gone"; rm -r "$home/names/gone"
+scan full > /dev/null; cp -al "$home/calm2" "$home/names/gone"; rm -r "$home/names/gone"
 again=$(scan | jq '.again // 0'); [ "$again" -gt 0 ] || { echo "FAILED: the second look was not needed"; exit 1; }
 [ "$(scan | jq .again)" = null ] || { echo "FAILED: every scan looks twice"; exit 1; }
 same "a second name that came and went" quick
-grow "$home/.vscode-server/bin/new/f7"; same "one of these files that grew after that" quick
-scan full > /dev/null; cp -al "$home/.vscode-server/bin/old" "$home/names/deep/b"
+grow "$home/calm2/f7"; same "one of these files that grew after that" quick
+scan full > /dev/null; cp -al "$home/calm" "$home/names/deep/b"
 rm "$root/var/cache/diskbroom/incremental"; scan > /dev/null; touch "$root/var/cache/diskbroom/incremental"
 same "a scan in normal mode in between"
 truncate -s 500000 "$home/names/map"; touch -d "200 days ago" "$home/names/map"; sync "$home/names"
@@ -182,6 +184,12 @@ kill -STOP "$pid"; files "$root/data/flood2" 0 19900; grow_all f5; kill -CONT "$
 same "old files that grew among lost events"
 [ "$(session)" != "$before" ] || { echo "FAILED: lost events went unnoticed"; exit 1; }
 same "the scan after lost events" quick
+
+# A folder with more names gets larger itself. Its size is in the record of the folder around it, which did not change.
+sleep 3; scan full > /dev/null
+for i in $(seq 5000); do : > "$root/data/d$((i % 19 * 100))/names$i"; done; scan > /dev/null
+same "folders that grew by their own list of names" quick
+rm "$root/data"/*/names*
 
 # The list of changes stays in memory until a scan asks for it.
 written() { sync -f "$state"; awk '/^write_bytes/ {print $2}' "/proc/$pid/io"; }

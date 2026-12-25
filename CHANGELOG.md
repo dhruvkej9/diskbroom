@@ -1,14 +1,16 @@
 # Changelog
 
-## 1.0.4
+## 1.0.5
 
 - Fixed: the watcher wrote its whole list of changes to the disk up to four times a second while anything changed, 183 MB in 65 s in a test with 30,000 changed files. It keeps them in memory now and writes once per scan. In the same test it wrote nothing, and used a third of the processor time.
 - Fixed: a quick scan read the whole disk again when a program had made linked copies of old files, as `cp -al` and package managers do, even after they were deleted. It now finds the few folders that hold these files and reads only them: 1.1 s instead of 29 s on ARM64 and 1.8 s instead of 64 s on x86-64 with a cold disk cache, for 2,000 such files.
 - A quick scan does not wait for Docker, APT and snap any more. It shows their last answers, says how old they are and asks again in the background. It still waits after a cleanup with one of them, and in a full scan that was asked for.
+- Fixed: a folder that got so many new names that its own list grew, usually by 4 KB, could count with its old size until the next full scan.
 - Every scan says whether it was quick or full, why everything was read, and how long it took from the request to the answer, with the time to connect. The page, the terminal screen and the history show it. Before, a scan that had to start over reported only its second part.
 - "Scan all" goes on with the other servers when one refuses, and running scans show their time.
 - A connection to a server stays open for ten minutes instead of one.
 - The first scan after the update reads everything once.
+- There is no release 1.0.4. A test found the fault above before it was built.
 
 ## 1.0.3
 

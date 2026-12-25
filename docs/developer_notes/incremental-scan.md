@@ -273,11 +273,11 @@ The watcher used about a seventh of the processor time in this test. Whole progr
 
 The watcher asks for single writes only when incremental mode is on as it starts. Restart it after turning the mode on or off. A scan does not trust single files when its watcher runs without them.
 
-### What 1.0.4 changed
+### What 1.0.5 changed
 
-GitHub runners with 4 processors, 1.0.3 against 1.0.4, medians:
+GitHub runners with 4 processors, 1.0.3 against 1.0.5, medians:
 
-| | x86-64, 1.0.3 | x86-64, 1.0.4 | ARM64, 1.0.3 | ARM64, 1.0.4 |
+| | x86-64, 1.0.3 | x86-64, 1.0.5 | ARM64, 1.0.3 | ARM64, 1.0.5 |
 |---|---|---|---|---|
 | Quick scan, nothing special | 22.8 ms | 24.2 ms | 9.2 ms | 9.3 ms |
 | Quick scan, answers of Docker and APT over 5 minutes old | 445 ms | 55 ms | 493 ms | 22 ms |
