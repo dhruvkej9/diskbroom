@@ -48,8 +48,9 @@ flowchart LR
 |---|---|
 | Watcher runs, folder not in the list | Takes it from the cache |
 | Folder in the list | Reads all of it again |
-| No watcher, or the lock is free | Compares dates |
-| Watcher started again, events lost or over 250,000 changed folders | New session. The older cache counts by its dates only |
+| There never was a watcher | Compares dates |
+| The watcher ended or does not answer | Reads everything |
+| Watcher started again, events lost or over 250,000 changed folders | New session. The next scan reads everything |
 | Disk the watcher does not cover | Compares dates |
 
 - It needs root and Linux 5.17 or newer. Only one can run per machine.

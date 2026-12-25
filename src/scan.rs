@@ -1127,7 +1127,7 @@ impl Ctx<'_> {
 
         at.home = home;
         // A file open for writing can grow while its folder and the watcher stay quiet.
-        let recalled = if listed || self.trust && self.writing.contains(&(dev, ino)) {
+        let recalled = if listed || self.writing.contains(&(dev, ino)) {
             None
         } else {
             self.recall(
@@ -1432,6 +1432,33 @@ pub fn incremental() -> bool {
     }
 }
 
+/// What a scan may take over from the one before it.
+struct Known {
+    old: Option<cache::Old>,
+    dirty: Option<watch::DirtySet>,
+    watch_id: u64,
+    flushed: bool,
+}
+
+impl Known {
+    /// Without `old`, everything is read from the disk. With no watcher, then or now, only dates are compared.
+    /// Everything is read when a watcher should have followed the changes since
+    /// the last scan and did not, all of them or up to now: a small old file that grew in that time shows nowhere else.
+    fn load(now: i64, trust: bool, full: bool) -> Known {
+        let watch_path = watch::state_path();
+        let old = if full { None } else { cache::Old::load(&cache::path(), (now - DAY) as u64) };
+        let watch_id = watch::DirtySet::active_session(&watch_path);
+        // Changes still on their way to the list would be missed. A busy machine can need more than one try.
+        let flushed = watch_id != 0 && (0..3).any(|_| watch::flush_now(&watch_path));
+        // Without incremental mode every change of the session counts, as it always did.
+        let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id, if trust { o.stamp } else { 0 }));
+        let follows = |o: &cache::Old| if dirty.is_some() { flushed } else { o.watch_id == 0 && watch_id == 0 };
+        // A clock that was ahead must not make a scan last longer than a day.
+        let old = old.filter(|o| o.full <= now as u64 && follows(o));
+        Known { dirty: dirty.filter(|_| old.is_some()), old, watch_id, flushed }
+    }
+}
+
 /// Reads only what changed when a full scan from the last day is there, unless `full` is asked for.
 pub fn run(threads: usize, full: bool, emit: impl Fn(&Out<'_>) + Sync) {
     run_with(threads, full, full, incremental(), &emit);
@@ -1448,17 +1475,14 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
     let used: u64 = disks.iter().map(|d| d.used).sum();
     let cache_path = cache::path();
     let watch_path = watch::state_path();
-    let old = if full { None } else { cache::Old::load(&cache_path, (now - DAY) as u64) };
-    let watch_id = watch::DirtySet::active_session(&watch_path);
-    // Changes still on their way to the list would be missed.
-    let flushed = watch_id != 0 && watch::flush_now(&watch_path);
-    // Without incremental mode every change of the session counts, as it always did.
-    let dirty = old.as_ref().and_then(|o| watch::DirtySet::load(&watch_path, o.watch_id, if trust { o.stamp } else { 0 }));
+    let Known { old, dirty, watch_id, flushed } = Known::load(now, trust, full);
     let details = trust;
     let trust = trust && flushed && dirty.as_ref().is_some_and(watch::DirtySet::every_write);
     // A walk of everything has seen all changes saved so far, so the next scan needs only later ones.
     let stamp = match &dirty {
-        Some(d) => d.stamp,
+        Some(d) if trust => d.stamp,
+        // This scan does not look at every change, so the next one in incremental mode has to.
+        Some(_) => old.as_ref().map_or(0, |o| o.stamp),
         None if flushed => watch::DirtySet::load(&watch_path, watch_id, 0).map_or(0, |d| d.stamp),
         None => 0,
     };
@@ -1489,7 +1513,7 @@ fn run_with(threads: usize, walk_all: bool, fresh: bool, trust: bool, emit: &(im
         uppers: if trust { system::overlay_uppers() } else { vec![] },
         writing_files: early.as_ref().map(|o| o.writing.clone()).unwrap_or_default(),
         met: Mutex::default(),
-                stirred: None,
+        stirred: None,
     };
     if keep && ctx.trust && let (Some(old), Some(dirty)) = (&ctx.old, &ctx.dirty) {
         let inside = ctx.mounts.iter().map(Path::new).chain(ctx.uppers.iter().map(PathBuf::as_path));
@@ -1638,7 +1662,14 @@ pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Out<'_>) + Sync) -> Re
     let start = Instant::now();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let matcher = Matcher::new(vec![]);
-    let old = cache::Old::load(&cache::path(), (now - DAY) as u64);
+    let exact = incremental();
+    let Known { mut old, dirty, .. } = Known::load(now, exact, false);
+    // A file with a new name somewhere else can have its other names in folders that look unchanged.
+    if exact && dirty.as_ref().is_some_and(|d| d.alone(d.stamp).next().is_some()) {
+        old = None;
+    }
+    // The watcher does not hear of writes to mapped files.
+    let writing = if exact && old.is_some() { system::OpenFiles::load(true).writing_dirs } else { IdSet::default() };
     let ctx = Ctx {
         now,
         matcher: &matcher,
@@ -1652,15 +1683,15 @@ pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Out<'_>) + Sync) -> Re
         links: Links::default(),
         detail: 2,
         old,
-        dirty: None,
+        dirty,
         new: Mutex::default(),
         trust: false,
         details: false,
-        writing: IdSet::default(),
+        writing,
         writing_files: IdSet::default(),
         uppers: vec![],
         met: Mutex::default(),
-                stirred: None,
+        stirred: None,
     };
     let in_git = path.components().any(|c| c.as_os_str() == ".git");
     // A deep tree needs more stack than the main thread has.

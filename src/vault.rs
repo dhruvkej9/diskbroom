@@ -70,8 +70,8 @@ impl Vault {
                 let new = hex(&random::<32>()?);
                 match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
                     Ok(mut f) => {
-                        f.write_all(new.as_bytes())?;
-                        f.sync_all()?;
+                        // Half a key would stop every later start.
+                        f.write_all(new.as_bytes()).and_then(|_| f.sync_all()).inspect_err(|_| drop(std::fs::remove_file(path)))?;
                         std::fs::File::open(dir)?.sync_all()?;
                         new
                     }

@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.1
+
+- Fixed: a small file with an old date that grew while the watcher was restarted, not running, or had lost events could keep its old size for up to a day, in totals and in cleanup suggestions. The next scan now reads everything, and the one after that is quick again.
+- Fixed: a close look at a folder could show the old size of such a file even while the watcher ran. It also handles files that got a second name and files written through a memory mapping.
+- Fixed: a scan in normal mode between two in incremental mode could hide a change from the second. A clock that was ahead can no longer make a saved scan last for longer than a day.
+- Fixed: a program that has a file mapped whose name is not valid text lost the protection of its other mapped files.
+- A cleanup is refused when a newer scan exists or when somebody else kept one of its items after it was picked. A running scan goes on then. Two taps on "Delete" send one request.
+- The question before a cleanup lists every path. It closes when a newer scan arrives.
+- Nothing can be marked "always keep" while a cleanup runs, because it may already be gone.
+- Fixed: two scans that end in the same second no longer show the result of the first.
+- Fixed: a saved link to a disk that is no longer mounted showed the folders of another disk under its path.
+- Fixed: a history that a full disk cut in the middle of a letter counted as empty. A first start on a full disk no longer blocks the next one.
+- Folders up to about 4,000 levels deep can be deleted. Before, it ended at about 500.
+- The first scan after the update reads everything once. Other programs that use `/api/servers/{id}/clean` have to send the `rev` of the scan they saw.
+
 ## 1.0.0
 
 Scans:

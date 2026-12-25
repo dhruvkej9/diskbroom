@@ -171,9 +171,9 @@ impl Dir {
         self.open(name, libc::O_RDONLY | libc::O_DIRECTORY).map(Dir)
     }
 
-    fn read(&self, name: &CStr, buf: &mut String) -> bool {
+    fn read(&self, name: &CStr, buf: &mut Vec<u8>) -> bool {
         buf.clear();
-        self.open(name, libc::O_RDONLY).is_some_and(|f| std::fs::File::from(f).read_to_string(buf).is_ok())
+        self.open(name, libc::O_RDONLY).is_some_and(|f| std::fs::File::from(f).read_to_end(buf).is_ok())
     }
 
     fn link<'b>(&self, name: &CStr, buf: &'b mut [u8]) -> Option<&'b Path> {
@@ -269,11 +269,12 @@ impl OpenFiles {
     /// What these processes hold.
     fn of<'p>(pids: impl Iterator<Item = &'p String>, writing: bool) -> Self {
         let mut o = OpenFiles::default();
-        let mut buf = String::with_capacity(16 << 10);
+        // Bytes, because a file can have a name that is no valid text.
+        let mut buf = Vec::with_capacity(16 << 10);
         let mut path = vec![0; 8 << 10];
         for pid in pids {
             let Ok(dir) = std::fs::File::open(Path::new("/proc").join(pid)).map(|f| Dir(f.into())) else { continue };
-            let name = if dir.read(c"comm", &mut buf) { buf.trim().to_string() } else { String::new() };
+            let name = if dir.read(c"comm", &mut buf) { String::from_utf8_lossy(&buf).trim().to_string() } else { String::new() };
             let name_id = o.intern(name.clone());
 
             let mut program = false;
@@ -290,16 +291,16 @@ impl OpenFiles {
                 continue;
             }
             if has_line {
-                for a in buf.split('\0').filter(|a| a.starts_with('/') && a.len() < 400 && !a.contains([' ', '\n'])) {
-                    o.paths.entry(plain(a)).or_insert(name_id);
+                for a in buf.split(|&b| b == 0).filter(|a| a.starts_with(b"/") && a.len() < 400 && !a.iter().any(|b| b" \n".contains(b))) {
+                    o.paths.entry(plain(OsStr::from_bytes(a))).or_insert(name_id);
                 }
             }
             // Loaded libraries show up here, not among the open files.
             if dir.read(c"maps", &mut buf) {
-                let mut last = "";
-                for line in buf.lines() {
-                    let Some(i) = line.find('/') else { continue };
-                    let (head, path) = line.split_at(i);
+                let mut last = OsStr::new("");
+                for line in buf.split(|&b| b == b'\n') {
+                    let Some(i) = line.iter().position(|&b| b == b'/') else { continue };
+                    let (head, path) = (std::str::from_utf8(&line[..i]).unwrap_or(""), OsStr::from_bytes(&line[i..]));
                     // address, permissions, offset, device as major:minor in hex, file number
                     let mut f = head.split_ascii_whitespace().skip(1);
                     if writing
@@ -313,7 +314,7 @@ impl OpenFiles {
                         }
                     }
                     // A library has several lines in a row.
-                    if path != last && !o.paths.contains_key(OsStr::new(path)) {
+                    if path != last && !o.paths.contains_key(path) {
                         o.paths.insert(path.into(), name_id);
                     }
                     last = path;
@@ -683,6 +684,27 @@ mod tests {
         for p in ["/a/b", "/a/b-c/x/y", "/a/b-", "/sr", "/swa", "/z"] {
             assert_eq!(o.user_of(Path::new(p)), None, "{p}");
         }
+    }
+
+    #[test]
+    fn a_mapped_file_with_an_odd_name_hides_no_other() {
+        let d = std::env::temp_dir().join(format!("diskbroom-maps-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let odd = d.join(OsStr::from_bytes(b"odd\xff"));
+        let files = [odd, d.join("plain")];
+        // The kernel lists them by address. One before and one after shows that neither ends the list.
+        let maps: Vec<_> = files.iter().chain(&files).map(|p| {
+            std::fs::write(p, [0; 4096]).unwrap();
+            let f = std::fs::OpenOptions::new().read(true).write(true).open(p).unwrap();
+            unsafe { libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, f.as_raw_fd(), 0) }
+        }).collect();
+        let o = OpenFiles::of([std::process::id().to_string()].iter(), true);
+        for p in &files {
+            let m = std::fs::metadata(p).unwrap();
+            assert!(o.user_of(p).is_some() && o.writing.contains(&(m.dev(), m.ino())), "{p:?}");
+        }
+        maps.into_iter().for_each(|m| assert_eq!(unsafe { libc::munmap(m, 4096) }, 0));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

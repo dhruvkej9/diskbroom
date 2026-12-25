@@ -1,0 +1,99 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>page test</title>
+<link rel="stylesheet" href="../ui/style.css">
+<div id="app"></div><div id="bar" hidden></div><div id="toast"></div><div id="tip" hidden></div>
+<script>
+/* An invented hub with one server. `result` is its scan, `posts` holds the cleanups that were asked for. */
+const calls = [], posts = [];
+let summary = { time: 123, rev: 'r1', host: 'h', os: 'o', root: true, ms: 1, files: 1, disks: [{ mount: '/', total: 100, used: 50, avail: 50 }], safe: 0, review: 0, cats: {} };
+let trees = [{ n: '/', s: 100, f: 3, a: 1, m: 1, c: [{ n: 'home', s: 90, f: 2, a: 1, m: 1, c: [] }] }], total = 100, slow = null, seq = 1;
+const result = () => ({ time: summary.time, trees, total, groups: [], top: [], ghosts: [], kinds: [], ages: { total, older: [0, 0, 0, 0] }, disks: summary.disks });
+window.fetch = async (url, o = {}) => {
+  const path = url.replace(/^\/api\//, ''), answer = (v, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'content-type': 'application/json' } });
+  calls.push(path);
+  if (path === 'state') return answer({ version: 't', seq, servers: ['a', 'ab'].map(id => ({ id, name: id, host: id, auth: 'local', status: { phase: 'idle' }, summary, gone: [] })) });
+  if (path.startsWith('events')) return new Promise((_, no) => o.signal?.addEventListener('abort', () => no(new Error('ended'))));
+  if (path.endsWith('/scan')) { const v = result(); if (slow) await slow; return answer(v); }
+  if (path.endsWith('/history')) return answer([]);
+  if (path.endsWith('/plan')) return answer({ keep: [], picks: [], growing: [] });
+  if (path.endsWith('/folder')) return answer({ node: { n: 'x', s: 1, f: 1, a: 1, m: 1, c: [] }, ages: { total: 1, older: [0, 0, 0, 0] }, kinds: [], top: [] });
+  if (path.endsWith('/clean')) return new Promise((yes, no) => posts.push({ path, body: JSON.parse(o.body), yes: (v, s) => yes(answer(v, s)), no }));
+  return answer({});
+};
+location.hash = '#/a/folders/%2Fremoved';
+</script>
+<script src="../ui/app.js"></script>
+<script>
+const lines = [], wait = ms => new Promise(r => setTimeout(r, ms)), $ = q => [...document.querySelectorAll(q)];
+const check = (name, ok, more) => lines.push(ok ? `ok ${name}` : `FAILED ${name}: ${JSON.stringify(more)}`);
+const until = async f => { for (let i = 0; i < 100 && !f(); i++) await wait(20); return f(); };
+const go = async hash => { location.hash = hash; await wait(50); };
+const newer = async rev => { summary = { ...summary, rev }; await refresh(); };
+const asks = () => calls.filter(c => /\/(scan|history|plan)$/.test(c)).length, looksAsked = () => calls.filter(c => c.endsWith('/folder')).length;
+const missing = () => app.textContent.includes('Mount unavailable') && !$('main input[type=checkbox], .map, .cell, .sun, .charts, main select').length;
+const files = n => Array.from({ length: n }, (_, i) => ({ g: CUSTOM, it: { path: `/fixture/file-${i + 1}`, size: 10 } }));
+const pickFiles = n => { ui.picked.clear(); for (const { g, it } of files(n)) pick(g, it, true); drawBar(); $('#bar .kill')[0].click(); };
+const remove = () => $('dialog[open] .kill')[0];
+
+async function tests() {
+  await until(() => scan);
+  check('an old link to a missing disk shows no rows', missing(), app.textContent.slice(0, 300));
+  await go('#/a/charts/%2Fremoved/home'); await wait(400);
+  check('nor charts, nor a look at the server', missing() && !looksAsked(), looksAsked());
+  await go('#/a/folders/%2F');
+  check('a disk that is there has rows with its own paths', $('main .rows input').map(x => x.getAttribute('aria-label')).join() === 'Select /home', app.textContent.slice(0, 300));
+  window.history.back(); await wait(100); check("going back to the old link", missing(), location.hash);
+  render(); check('drawn again', missing());
+  await go('#/a/folders/%2Fremoved'); $('main .note button')[0]?.click(); await wait(50);
+  check('one tap leads to a disk that is there', location.hash === '#/a/folders/%2F' && $('main .rows input').length === 1, location.hash);
+  trees = [...trees, { n: '/disk', s: 5, f: 1, a: 1, m: 1, c: [{ n: 'x', s: 5, f: 1, a: 1, m: 1 }] }]; await newer('r2');
+  await go('#/a/folders/%2Fdisk');
+  const there = $('main .rows input').length;
+  trees = trees.slice(0, 1); await newer('r3');
+  check('a disk that is unmounted while it is open', there === 1 && missing(), there);
+  const all = trees; trees = []; await newer('r4'); await go('#/a/folders');
+  check('a scan without disks', missing());
+  await go('#/a/charts'); check('and its charts', missing());
+  trees = all; await newer('r5'); await go('#/a/folders/%2F');
+
+  let before = asks(); total = 200; await newer('r6');
+  check('a scan in the same second is fetched', scan.total === 200 && asks() > before, scan.total);
+  await wait(200); before = asks(); await refresh(); await refresh(); await wait(100);
+  check('the same scan is fetched once', asks() === before, asks() - before);
+  looks.set('/home', {}); await newer('r7');
+  check('close looks end with their scan', !looks.size);
+  let free; slow = new Promise(r => free = r); total = 300; summary = { ...summary, rev: 'r8' };
+  const late = refresh(); await wait(50); slow = null; total = 400; await newer('r9'); free(); await late; await wait(50);
+  check('a slow answer about an older scan changes nothing', scan.total === 400 && loaded.get('a').scan.total === 400, scan.total);
+  delete summary.rev; summary = { ...summary, time: 124 }; total = 500; await refresh();
+  check('a hub without names of scans goes by the time', scan.total === 500, scan.total);
+  check('servers whose ids begin alike stay apart', typeof drawnFor !== 'undefined' && drawnFor({ id: 'a' }) && !drawnFor({ id: 'ab' }));
+
+  await newer('s1'); pickFiles(21);
+  check('the question names every path', $('dialog[open] .mono > div').length === 21 && /All 21 paths/.test($('dialog[open]')[0].textContent), $('dialog[open] .mono > div').length);
+  ui.picked.clear();
+  remove().click(); remove().click(); await wait(50);
+  check('two taps send one cleanup, with what was shown', posts.length === 1 && posts[0].body.rev === 's1' && posts[0].body.items.length === 21 && posts[0].body.items.every((x, i) => x.path === `/fixture/file-${i + 1}` && x.rule === 'custom' && x.days === 0), posts.map(p => p.body));
+  posts[0].yes({ error: 'There is a newer scan.' }, 409); await wait(50);
+  check('a refused cleanup closes the question and says why', !$('dialog[open]').length && document.getElementById('toast').textContent.includes('newer scan'), document.getElementById('toast').textContent);
+  pickFiles(2); remove().click(); await wait(20); posts[1].no(new Error('timeout')); await wait(50);
+  check('no answer closes it too', posts.length === 2 && !$('dialog[open]').length, posts.length);
+  pickFiles(2); const old = remove(); await newer('s2');
+  old.click(); await wait(50);
+  check('a newer scan ends the question', !$('dialog[open]').length && posts.length === 2, posts.length);
+  pickFiles(2); summary = { ...summary, rev: 's3' }; state.servers[0].summary = summary; remove().click(); await wait(50);
+  check('also when its result is still on the way', !$('dialog[open]').length && posts.length === 2, posts.length);
+  await refresh(); pickFiles(2); await go('#/ab/folders');
+  check('another server ends the question', !$('dialog[open]').length && posts.length === 2, posts.length);
+  await go('#/a/folders'); await wait(100); pickFiles(3); remove().click(); await wait(20); posts[2].yes({}); await wait(50);
+  check('a new question after that works', posts[2].body.rev === 's3' && posts[2].body.items.length === 3 && !$('dialog[open]').length && !ui.picked.size, posts[2]?.body);
+}
+const errors = [];
+addEventListener('error', e => errors.push(e.message)); addEventListener('unhandledrejection', e => errors.push(String(e.reason)));
+tests().catch(e => lines.push('FAILED ' + e.stack)).then(() => {
+  check('no error on the page', !errors.length, errors);
+  const good = lines.length === 24 && lines.every(l => l.startsWith('ok '));
+  document.body.replaceChildren(Object.assign(document.createElement('pre'), { textContent: ['', 'RESULT', ...lines, good ? 'all passed' : `not passed (${lines.length} checks)`, 'END', ''].join('\n') }));
+});
+</script>

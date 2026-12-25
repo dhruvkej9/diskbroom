@@ -1,5 +1,5 @@
 //! Remembers which folders changed, through fanotify, so a quick scan can skip all others without asking the disk.
-//! Needs root. Without a live watcher a quick scan compares folder dates as usual.
+//! Needs root. Where one never ran, a quick scan compares folder dates.
 
 use crate::ids::IdMap;
 use crate::{cache, scan, system};
@@ -513,7 +513,7 @@ fn drain_events(
                             // It is deleted already, and the folder around it is reported.
                             Err(e) if e.raw_os_error() == Some(libc::ESTALE) => {}
                             Err(e) => {
-                                eprintln!("diskbroom: a change could not be looked up, the next scan compares dates: {e}");
+                                eprintln!("diskbroom: a change could not be looked up, the next scan reads everything: {e}");
                                 *lost = true;
                             }
                         }
@@ -536,7 +536,7 @@ fn drain_events(
 }
 
 /// Watches every disk, or only the one that holds `only`. Starts anew when a disk comes or goes: nobody saw what
-/// happened to a disk while it was not mounted, and the new session makes the next scan compare dates.
+/// happened to a disk while it was not mounted, and the new session makes the next scan read everything.
 fn keep_watching(state: &Path, only: Option<&Path>) -> Result<(), String> {
     loop {
         run_loop(state, only)?;
@@ -620,7 +620,7 @@ fn run_loop(state: &Path, only: Option<&Path>) -> Result<(), String> {
     let mut pause = false;
 
     loop {
-        // Events were lost, or there are too many to keep. A new session makes the next scan compare dates instead.
+        // Events were lost, or there are too many to keep. A new session makes the next scan read everything.
         let mut lost = false;
         let timeout_ms = if pause { PAUSE } else if pending_flush { FLUSH.as_millis() as libc::c_int } else { -1 };
         let mut pfds = [

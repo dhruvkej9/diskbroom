@@ -4,7 +4,7 @@
 Checks login, saved data, scans, what a cleanup removes and what it refuses, a killed service, damaged files and a full
 disk. Needs root and a static binary. Nothing outside its own temporary folder is touched.
 """
-import http.client, json, os, shutil, signal, subprocess, sys, tempfile, time
+import http.client, json, os, shutil, signal, subprocess, sys, tempfile, threading, time
 
 ROOT, failed = "", []
 HOME = "/home/u"
@@ -105,10 +105,13 @@ class Hub:
         assert not s["status"]["error"], s
         return self.api(f"servers/{sid}/scan")[1]
 
+    def rev(self, sid):
+        return (next(s for s in self.api("state")[1]["servers"] if s["id"] == sid)["summary"] or {}).get("rev")
+
     def clean(self, sid, *items):
         """Cleans and returns what the history says about each item, in order."""
         items = [{"rule": r, "path": p, "days": d} for r, p, d in items]
-        status, v = self.api(f"servers/{sid}/clean", {"items": items})
+        status, v = self.api(f"servers/{sid}/clean", {"items": items, "rev": self.rev(sid)})
         if status != 200:
             return [v["error"]]
         self.idle(sid)
@@ -262,6 +265,47 @@ def cleaning(hub, sid):
     check("letting go works", hub.api(f"servers/{sid}/keep", {"rule": "", "path": kept, "on": False})[1]["keep"] == [] and not any(hub.clean(sid, ("dev-node-modules", kept, 0))))
 
 
+def two_people(hub, sid):
+    """One confirms a selection while another one changes what it was based on."""
+    path = HOME + "/work/two/fixture.bin"
+    put(path, b"\1" * (2 << 20))
+    for i in range(2000):
+        put(f"{HOME}/work/two/many/{i % 50}/{i}")
+    clean = lambda rev, p=path: hub.api(f"servers/{sid}/clean", {"items": [{"rule": "custom", "path": p, "days": 0}], "rev": rev})
+    cleanups = lambda: len([h for h in hub.api(f"servers/{sid}/history")[1] if h["t"] == "clean"])
+    revs, times = [], []
+    for _ in range(4):
+        hub.scan(sid)
+        revs.append(hub.rev(sid))
+        times.append(next(s for s in hub.api("state")[1]["servers"] if s["id"] == sid)["summary"]["time"])
+    check(f"every scan has a name of its own (4 scans in {len(set(times))} different seconds)", len(set(revs)) == 4 and hub.rev(sid) == revs[-1], revs)
+    before = cleanups()
+    for name, rev in {"an older scan": revs[0], "no scan": None, "a strange scan": 5}.items():
+        status, v = clean(rev)
+        check(f"a selection from {name} is refused", status == 409 and "newer scan" in v["error"], (status, v))
+    hub.api(f"servers/{sid}/scan", {"full": True})
+    status = clean(revs[0])[0]
+    now = hub.idle(sid)
+    check("and it does not stop a running scan", status == 409 and not now["status"]["error"] and now["summary"]["rev"] not in revs, (status, now["status"]))
+    seen = hub.rev(sid)
+    hub.api(f"servers/{sid}/keep", {"rule": "", "path": path, "on": True})
+    hub.api(f"servers/{sid}/scan", {"full": True})
+    status, v = clean(seen)
+    now = hub.idle(sid)
+    check("what somebody else keeps meanwhile stays, and the scan goes on", status >= 400 and not now["status"]["error"] and now["summary"]["rev"] != seen, (status, v))
+    hub.api(f"servers/{sid}/keep", {"rule": "", "path": path, "on": False})
+    check("none of these started a cleanup", cleanups() == before and os.path.getsize(real(path)) == 2 << 20 and hub.server()["status"]["phase"] == "idle")
+    rev, got = hub.rev(sid), []
+    both = [threading.Thread(target=lambda: got.append(clean(rev)[0])) for _ in range(6)]
+    for t in both:
+        t.start()
+    for t in both:
+        t.join()
+    hub.idle(sid)
+    check("the same question sent six times runs once", sorted(got) == [200] + [409] * 5 and cleanups() == before + 1 and not os.path.exists(real(path)), got)
+    check("sent again after a lost answer it is refused", clean(rev)[0] == 409 and cleanups() == before + 1)
+
+
 def killed(hub, sid):
     """Many small items, so that the service can be killed among them."""
     big = [f"{HOME}/work/many/d{i}" for i in range(300)]
@@ -270,7 +314,9 @@ def killed(hub, sid):
             put(f"{d}/{j}", b"")
     # What is newer than the scan is refused.
     hub.scan(sid)
-    hub.api(f"servers/{sid}/clean", {"items": [{"rule": "custom", "path": d} for d in big]})
+    hub.api(f"servers/{sid}/clean", {"items": [{"rule": "custom", "path": d} for d in big], "rev": hub.rev(sid)})
+    status, v = hub.api(f"servers/{sid}/keep", {"rule": "", "path": big[-1], "on": True})
+    check("nothing can be kept while a cleanup runs", status == 409, v)
     end = time.time() + 20
     while os.path.exists(real(big[20])) and time.time() < end:
         time.sleep(0.001)
@@ -292,15 +338,17 @@ def damaged(hub, sid):
     open(files[names[2]], "w").write('{"t":"result","files":')
     with open(files[names[3]], "a") as f:
         f.write('{"t":"clean","ti')
+    with open(files[names[3]], "ab") as f:
+        f.write(b"\xc3")
     open(files[names[4]], "w").write("[")
     hub = Hub()
     check("a damaged scan counts as none", hub.server()["summary"] is None)
-    status, v = hub.api(f"servers/{sid}/clean", {"items": [{"rule": "custom", "path": HOME + "/work/was.bin"}]})
-    check("a damaged list of kept things stops cleanups", status >= 400 and os.path.exists(real(HOME + "/work/was.bin")), v)
-    os.remove(files[names[4]])
     before = len(hub.api(f"servers/{sid}/history")[1])
     hub.scan(sid)
     check("history goes on after a torn line", len(hub.api(f"servers/{sid}/history")[1]) == before + 1)
+    r = hub.clean(sid, ("custom", HOME + "/work/was.bin", 0))
+    check("a damaged list of kept things stops cleanups", "is damaged" in (r[0] or "") and os.path.exists(real(HOME + "/work/was.bin")), r)
+    os.remove(files[names[4]])
     hub.stop()
     open(files["token"], "w").close()
     hub = Hub()
@@ -317,6 +365,8 @@ def full_disk():
     os.makedirs(real("/small"), exist_ok=True)
     sh("mount", "-t", "tmpfs", "-o", "size=1M", "tmpfs", real("/small"))
     hub = Hub(data="/small/d")
+    put(HOME + "/work/last.bin", b"\1" * (2 << 20))
+    hub.scan(hub.server()["id"])
     before = open(real("/small/d/servers.json")).read()
     with open(real("/small/filler"), "wb", 0) as f:
         try:
@@ -329,8 +379,7 @@ def full_disk():
     check("a full disk: a new server is refused in words", status == 500 and "could not save" in v["error"], v)
     check("a full disk: it is not shown as saved", len(hub.api("state")[1]["servers"]) == 1)
     check("a full disk: removing a server is undone", hub.api(f"servers/{sid}", method="DELETE")[0] == 500 and len(hub.api("state")[1]["servers"]) == 1)
-    put(HOME + "/work/last.bin", b"\1" * (2 << 20))
-    check("a full disk: cleaning still works", hub.api(f"servers/{sid}/clean", {"items": [{"rule": "custom", "path": HOME + "/work/last.bin"}]})[0] == 200 and "could not save" in (hub.idle(sid)["status"]["error"] or "") and not os.path.exists(real(HOME + "/work/last.bin")), hub.server()["status"])
+    check("a full disk: cleaning still works", hub.api(f"servers/{sid}/clean", {"items": [{"rule": "custom", "path": HOME + "/work/last.bin"}], "rev": hub.rev(sid)})[0] == 200 and "could not save" in (hub.idle(sid)["status"]["error"] or "") and not os.path.exists(real(HOME + "/work/last.bin")), hub.server()["status"])
     os.remove(real("/small/filler"))
     check("a full disk: the old list is whole", open(real("/small/d/servers.json")).read() == before and not [n for n in os.listdir(real("/small/d")) if n.endswith(".tmp")], os.listdir(real("/small/d")))
     hub.scan(sid)
@@ -357,6 +406,7 @@ def inside(binary):
     secrets(hub)
     no_login("/data/open")
     cleaning(hub, sid)
+    two_people(hub, sid)
     hub = killed(hub, sid)
     damaged(hub, sid)
     full_disk()

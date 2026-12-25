@@ -281,8 +281,11 @@ struct Tree {
     c: Option<Vec<Tree>>,
 }
 
+/// A server and the name of its scan result.
+type Key = (String, String);
+
 struct Loaded {
-    key: (String, u64),
+    key: Key,
     scan: Scan,
     plan: Value,
     history: Vec<Value>,
@@ -294,8 +297,8 @@ enum Msg {
     Loaded(Result<Box<Loaded>, String>),
     /// Suggestions of one server, by its id.
     Plan(String, Value),
-    /// A close look at one folder: server id, path, content.
-    Look(String, String, Result<Vec<Tree>, String>),
+    /// A close look at one folder: the scan it belongs to, path, content.
+    Look(Key, String, Result<Vec<Tree>, String>),
     Hosts(Vec<Value>),
     /// The id of a new server.
     Added(Result<String, String>),
@@ -431,7 +434,7 @@ struct App {
     state: Value,
     server: usize,
     loaded: Option<Box<Loaded>>,
-    loading: Option<(String, u64)>,
+    loading: Option<Key>,
     tab: usize,
     cursor: [usize; 6],
     offset: usize,
@@ -582,7 +585,9 @@ impl App {
 
     /// Fetches the full scan when a newer one exists.
     fn load(&mut self) {
-        let (id, time) = (self.id(), self.current()["summary"]["time"].as_u64().unwrap_or(0));
+        let (id, summary) = (self.id(), &self.current()["summary"]);
+        // A hub before 1.0.1 only tells the time.
+        let rev = summary["rev"].as_str().map_or_else(|| summary["time"].as_u64().map_or(String::new(), |t| t.to_string()), Into::into);
         if self.loaded.as_ref().is_some_and(|l| l.key.0 != id) {
             (self.loaded, self.at, self.cursor, self.offset) = (None, vec![], [0; 6], 0);
             self.basket.clear();
@@ -601,8 +606,8 @@ impl App {
             self.gone = gone;
             self.data += 1;
         }
-        let key = (id, time);
-        if time == 0 || self.loaded.as_ref().is_some_and(|l| l.key == key) || self.loading.as_ref() == Some(&key) {
+        let key = (id, rev);
+        if key.1.is_empty() || self.loaded.as_ref().is_some_and(|l| l.key == key) || self.loading.as_ref() == Some(&key) {
             return;
         }
         self.loading = Some(key.clone());
@@ -631,8 +636,8 @@ impl App {
                 }
             }
             Msg::Input(_) => {}
-            // The same path exists on other servers too.
-            Msg::Look(id, ..) if id != self.id() => {}
+            // The same path exists on other servers too, and an older scan may have seen it differently.
+            Msg::Look(key, ..) if self.loaded.as_ref().is_none_or(|l| l.key != key) => {}
             Msg::Look(_, path, r) => {
                 if self.looking.as_ref() == Some(&path) {
                     self.looking = None;
@@ -691,6 +696,12 @@ impl App {
                         // A new scan of the same server keeps what was selected by hand.
                         let again = self.loaded.replace(l).is_some();
                         self.looks.clear();
+                        self.looking = None;
+                        // The question was about the older scan.
+                        if matches!(self.popup, Some(Popup::Confirm)) {
+                            self.popup = None;
+                            self.say("There is a newer scan. Look at the selection again.", false);
+                        }
                         self.keep();
                         if again { self.refresh_basket() } else { self.pick_smart() }
                         // The open folder can be gone. What the scan left out is read again.
@@ -961,15 +972,15 @@ impl App {
             error: Option<String>,
         }
         self.looking = Some(path.clone());
-        let id = self.id();
+        let Some(key) = self.loaded.as_ref().map(|l| l.key.clone()) else { return };
         self.data += 1;
         self.spawn(move |c| {
             let run = || {
-                let raw = c.call(&format!("servers/{id}/folder"), Some(&json!({"path": path})))?;
+                let raw = c.call(&format!("servers/{}/folder", key.0), Some(&json!({"path": path})))?;
                 let f: Found = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
                 f.node.and_then(|n| n.c).ok_or(f.error.unwrap_or_default())
             };
-            Msg::Look(id.clone(), path.clone(), run())
+            Msg::Look(key.clone(), path.clone(), run())
         });
     }
 
@@ -1228,7 +1239,7 @@ impl App {
                 if yes && !self.basket.is_empty() {
                     let items: Vec<Value> = without_nested(&self.basket).iter().map(|p| json!({"rule": p.rule, "path": p.path, "days": p.days})).collect();
                     self.cleaning = Some((self.id(), now()));
-                    self.post(format!("servers/{}/clean", self.id()), json!({"items": items}), "Cleaning started.");
+                    self.post(format!("servers/{}/clean", self.id()), json!({"items": items, "rev": self.loaded.as_ref().map(|l| &l.key.1)}), "Cleaning started.");
                     self.basket.clear();
                 }
                 self.popup = None;
@@ -2088,7 +2099,7 @@ mod tests {
             "trees": [{"n": "/", "s": 100, "c": [{"n": "home", "s": 90, "m": t, "a": 1, "c": [{"n": "ü\u{1b}[31m文件", "s": 9, "c": []}]}, {"n": "f", "s": 3}]}]});
         let pick = json!({"rule": "dev-caches", "cat": "dev", "path": "/home/u/.npm", "title": "Caches", "safe": true, "days": 0, "size": 5_000_000, "on": true, "reasons": ["large"]});
         let history = vec![json!({"t": "scan", "time": t - 9999, "used": 80_000_000_000u64}), json!({"t": "clean", "time": t - 99, "freed": 5, "items": [1]}), json!({"t": "scan", "time": t, "used": 90_000_000_000u64})];
-        let loaded = Loaded { key: ("a".into(), t), scan: serde_json::from_value(scan).unwrap(), plan: json!({"picks": [pick], "keep": [], "growing": []}), history };
+        let loaded = Loaded { key: ("a".into(), t.to_string()), scan: serde_json::from_value(scan).unwrap(), plan: json!({"picks": [pick], "keep": [], "growing": []}), history };
         app.take(Msg::Loaded(Ok(Box::new(loaded))));
         (app, rx)
     }
@@ -2262,9 +2273,27 @@ mod tests {
     #[test]
     fn answers_about_another_server_change_nothing() {
         let (mut a, _rx) = app();
-        a.take(Msg::Look("b".into(), "/home".into(), Ok(vec![])));
+        a.take(Msg::Look(("b".into(), a.loaded.as_ref().unwrap().key.1.clone()), "/home".into(), Ok(vec![])));
+        a.take(Msg::Look(("a".into(), "older".into()), "/home".into(), Ok(vec![])));
         a.take(Msg::Plan("b".into(), json!({"picks": [], "keep": ["/home/u/.npm"]})));
         assert!(a.looks.is_empty() && a.kept.is_empty() && a.basket.len() == 1);
+    }
+
+    #[test]
+    fn a_scan_in_the_same_second_is_loaded_and_ends_an_open_question() {
+        let (mut a, _rx) = app();
+        a.load();
+        assert!(a.loading.is_none());
+        press(&mut a, "c");
+        assert!(matches!(a.popup, Some(Popup::Confirm)));
+        a.state["servers"][0]["summary"]["rev"] = json!("r2");
+        a.load();
+        assert_eq!(a.loading, Some(("a".into(), "r2".into())));
+        let mut l = app().0.loaded.take().unwrap();
+        l.key.1 = "r2".into();
+        a.take(Msg::Loaded(Ok(l)));
+        a.load();
+        assert!(a.popup.is_none() && a.loading.is_none() && a.basket.len() == 1);
     }
 
     #[test]

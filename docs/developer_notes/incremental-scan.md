@@ -72,17 +72,34 @@ flowchart TD
 | Moved file with several names | The event names the moved file (`FAN_REPORT_TARGET_FID`) |
 | Written through a name that is gone | The watcher checks that the file is where the event says |
 | Writes in containers | Files in the upper folders of overlay mounts are always asked about |
-| Events lost, or over 250,000 changes | New session: the scan compares dates |
-| Watcher restarted or not running | The session does not match: the scan compares dates |
+| Events lost, or over 250,000 changes | New session: the next scan reads everything |
+| Watcher restarted, not running or without an answer | The session does not match or cannot be trusted: the next scan reads everything |
+| A close look at one folder | Follows the same rules, also for files with several names and mapped files |
+| A scan in normal mode in between | It does not look at every change, so the next scan in incremental mode does |
+| The clock was ahead during a scan | A saved scan with a date in the future is not used |
 | A change while the watcher answers a scan | It takes the question first and reads the events after |
 | Damaged cache file | Each record has a check. A bad record is read from the disk, a bad header means a full scan |
-| Disk unmounted, mounted, or swapped for another | New session: the scan compares dates (see below) |
+| Disk unmounted, mounted, or swapped for another | New session: the next scan reads everything (see below) |
 
 Known limits:
 
 - Opening a file only to read it is not reported, so the "used" date of a small file can be up to a day old, until the next full scan. Quick scans always had this limit for older files.
-- A scan that compares dates (see the table) misses a file with an older date that grew in place while nobody watched. That lasts until the file changes again or the next full scan, at most a day.
+- On a machine that never ran a watcher, and on a disk that the watcher cannot cover, a scan compares dates. It misses a small file with an older date that grew in place, until the file changes again or the next full scan, at most a day.
 - ext4 reports too few blocks, often 0, for a new file in the instant in which it writes it to the disk. `du` sees the same. A scan asks a second time when a new file seems to have no blocks, which leaves very little of this. What is left lasts until the file changes or the next full scan.
+
+## When the watcher lost track
+
+```mermaid
+flowchart TD
+  A[Saved scan, less than a day old] --> B{Same watcher session as now, and it answered?}
+  B -->|yes| C[Quick scan: only what changed]
+  B -->|no| D{Did a watcher run then, or does one run now?}
+  D -->|yes| E[Read everything, save it under the new session]
+  D -->|no| F[Compare dates]
+  E --> C
+```
+
+Only one scan pays for it: the next one is quick again. The rule is in `Known::load` in `src/scan.rs`.
 
 ## Disks that come and go
 
@@ -98,10 +115,10 @@ sequenceDiagram
   W->>W: start a new session, watch the disks that are there now
   S->>W: anything changed since session A?
   W-->>S: this is session B
-  S->>S: compare the dates of all folders
+  S->>S: read everything
 ```
 
-A disk can be changed on another computer and come back. The new session makes the next scan compare folder dates instead of trusting the list of changes. An `umount` in the very moment of a lookup can still say "busy". Trying again helps.
+A disk can be changed on another computer and come back. The new session makes the next scan read everything. Dates of folders are not enough: a file that grew in place leaves them as they were. An `umount` in the very moment of a lookup can still say "busy". Trying again helps.
 
 ## Proof
 
@@ -116,7 +133,7 @@ The `fuzz` workflow runs it with 1,600 seeds of 150 rounds: 400 each on tmpfs, e
 
 It found seven faults while this was built: a stale record after a change through another name, a name that came and went between two scans, writes through a deleted name, moves of a file with several names, a watcher that answered a scan before it read the newest events, a file that stayed unheard after a scan because the watcher stopped listening to it a moment before, and a session that ended for no reason when ext4 gave the number of a deleted file to a new one.
 
-`tests/watcher.sh` covers what random changes cannot: unmounting, swapped disks, lost events, a watcher that is killed, damaged caches and a program that writes during the scan. It uses two small disk images in a view of the system of its own. Both tests run on every change to the code, on x86-64 and ARM64, and count as failed when they did not run.
+`tests/watcher.sh` covers what random changes cannot: unmounting, swapped disks, lost events, a watcher that is killed, small old files that grow while no watcher runs, damaged caches and a program that writes during the scan. It uses two small disk images in a view of the system of its own. Both tests run on every change to the code, on x86-64 and ARM64, and count as failed when they did not run.
 
 ## Cost
 

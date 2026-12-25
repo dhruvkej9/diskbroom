@@ -143,13 +143,16 @@ async function refresh() {
 }
 /* A full scan is fetched once and kept, so changing servers needs no wait. */
 const loaded = new Map();
-const keyFor = sv => sv?.summary ? sv.id + sv.summary.time : '';
+/* The server and its scan result. A hub before 1.0.1 only tells the time of the scan. */
+const keyFor = sv => sv?.summary ? `${sv.id} ${sv.summary.rev ?? sv.summary.time}` : '';
+const drawnFor = sv => scanKey.startsWith(sv.id + ' ');
 async function fetchScan(sv) {
   const key = keyFor(sv), old = loaded.get(sv.id);
   if (old?.key === key) return old;
   const [scan, history, plan] = await Promise.all(['scan', 'history', 'plan'].map(x => api(`servers/${sv.id}/${x}`)));
   const got = { key, scan, history, plan };
-  loaded.set(sv.id, got);
+  /* A slow answer must not replace that of a newer scan. */
+  if (keyFor(state.servers.find(x => x.id === sv.id)) === key) loaded.set(sv.id, got);
   return got;
 }
 /* Shows the old result until the new one is here. A failed request is tried again by the next refresh. */
@@ -158,11 +161,14 @@ async function loadScan() {
   if (key === scanKey) return;
   const got = key ? await fetchScan(sv) : { scan: null, plan: null, history: [] };
   if (keyFor(current()) !== key) return;
-  if (!scan || !sv || !scanKey.startsWith(sv.id)) { ui.open.clear(); ui.at = []; ui.cat = null; ui.find = ''; }
-  const same = scan && sv && scanKey.startsWith(sv.id), before = [...ui.picked.values()];
+  if (!scan || !sv || !drawnFor(sv)) { ui.open.clear(); ui.at = []; ui.cat = null; ui.find = ''; }
+  const same = scan && sv && drawnFor(sv), before = [...ui.picked.values()];
   ui.picked.clear();
   if (!same) ui.smart.clear();
   ({ scan, history, plan } = got); scanKey = key; looks.clear();
+  /* An open question was about the older scan. */
+  const asked = document.querySelector('dialog.clean[open]');
+  if (asked) { asked.close(); toast('There is a newer scan. Look at the selection again.'); }
   /* A selection made while a scan was running stays. */
   if (same) for (const { g, it } of before) {
     const group = g.id === 'custom' ? g : scan.groups.find(x => x.id === g.id), item = g.id === 'custom' ? it : group?.items.find(x => x.path === it.path);
@@ -317,7 +323,7 @@ const CUSTOM = { id: 'custom', cat: 'custom', title: 'Picked by hand', safe: fal
 function drawBar() {
   const sel = selection(), total = sel.reduce((a, p) => a + value(p.it), 0), sv = current();
   const cleaning = sv?.status.phase === 'clean';
-  bar.hidden = !sel.length || !scan || !sv || !scanKey.startsWith(sv.id);
+  bar.hidden = !sel.length || !scan || !sv || !drawnFor(sv);
   bar.replaceChildren(
     h('div', { className: 'grow' }, h('b', { className: 'big' }, size(total)), h('div', { className: 'small' }, `${sel.length} ${sel.length === 1 ? 'item' : 'items'} selected`)),
     h('button', { className: 'btn flat', onclick: () => { ui.picked.clear(); render(); } }, 'Clear'),
@@ -328,20 +334,30 @@ const bytesOf = p => p.v ?? value(p.it), daysOf = p => p.days ?? (p.it.older ? u
 function confirmClean(sel, total) {
   const groups = new Map();
   for (const p of sel) { const g = groups.get(p.g.id) || { g: p.g, n: 0, v: 0, days: daysOf(p) }; g.n++; g.v += bytesOf(p); groups.set(p.g.id, g); }
-  const risky = [...groups.values()].some(x => !x.g.safe), sv = current();
+  const risky = [...groups.values()].some(x => !x.g.safe), sv = current(), rev = sv.summary?.rev, key = scanKey;
+  /* Exactly what is listed here is sent, whatever happens to the page meanwhile. */
+  const items = sel.map(p => ({ rule: p.g.id, path: p.it.path, days: daysOf(p) })), fresh = () => keyFor(current()) === key && scanKey === key;
+  if (!fresh()) return toast('There is a newer scan. Look at the selection again.');
+  const paths = x => sel.filter(p => p.g.id === x.g.id && p.it.path).map(p => h('div', {}, p.it.path, x.g.id === 'custom' && inUse(p.it.path)));
   dialog(close => [
     h('h2', {}, `Free ${size(total)} on ${sv.name}?`),
     h('p', { className: 'dim' }, 'This deletes for good. There is no trash to restore from.'),
     h('ul', { className: 'sum' }, [...groups.values()].sort((a, b) => b.v - a.v).map(x => h('li', {},
       h('span', { className: 'grow' }, x.g.title, h('span', { className: 'dim small' }, x.days ? ` · older than ${x.days} days` : x.n > 1 ? ` · ${x.n} items` : '',
-        x.g.id === 'custom' && h('div', { className: 'mono' }, sel.filter(p => p.g.id === 'custom').slice(0, 20).map(p => h('div', {}, p.it.path, inUse(p.it.path)))))),
+        paths(x).length > 0 && h('details', { open: x.g.id === 'custom' }, h('summary', {}, x.n > 1 ? `All ${x.n} paths` : 'Path'), h('div', { className: 'mono' }, paths(x))))),
       x.g.safe ? null : tag(false), h('span', { className: 'num' }, size(x.v))))),
     risky && h('div', { className: 'note warn' }, 'Items marked “Check first” may not come back by themselves. Go back if you are unsure about one.'),
     h('div', { className: 'btns' }, h('button', { className: 'btn', onclick: close }, 'Go back'),
-      h('button', { className: 'btn kill', onclick: attempt(async () => {
-        await api(`servers/${sv.id}/clean`, { items: sel.map(p => ({ rule: p.g.id, path: p.it.path, days: daysOf(p) })) });
-        ui.picked.clear(); ui.smart.clear(); close(); toast('Cleaning started'); refresh();
-      }) }, `Delete ${size(total)}`))]);
+      h('button', { className: 'btn kill', onclick: async e => {
+        const button = e.currentTarget;
+        if (button.disabled) return;
+        button.disabled = true;
+        if (!fresh()) { close(); return toast('There is a newer scan. Look at the selection again.'); }
+        /* Without an answer nobody knows if the cleanup started, so the question is not left open to be sent again. */
+        try { await api(`servers/${sv.id}/clean`, { items, rev }); } catch (x) { close(); toast(x.message); return refresh(); }
+        if (view.id === sv.id) { ui.picked.clear(); ui.smart.clear(); }
+        close(); toast('Cleaning started'); refresh();
+      } }, `Delete ${size(total)}`))]).classList.add('clean');
 }
 function dialog(build) {
   const d = h('dialog', { onclose: () => d.remove() });
@@ -462,7 +478,7 @@ function flags(m) {
 
 const TABS = { clean: 'Clean up', folders: 'Folders', files: 'Big files', charts: 'Charts', log: 'History' };
 function serverPage(sv) {
-  const busy = sv.status.phase !== 'idle', m = sv.summary, ready = scan && scanKey.startsWith(sv.id);
+  const busy = sv.status.phase !== 'idle', m = sv.summary, ready = scan && drawnFor(sv);
   const last = ready && history.at(-1)?.t === 'scan' && history.at(-2)?.t === 'clean' ? history.at(-2) : null;
   return [
     h('div', { className: 'head' },
@@ -641,15 +657,18 @@ const amount = v => ui.unit === 'f' ? `${count(v)} ${v === 1 ? 'file' : 'files'}
 const show = c => amount(of(c));
 const switcher = (label, key, options) => h('div', { className: 'seg', role: 'group', 'aria-label': label }, options.map(([k, t]) => h('button', { type: 'button', 'data-k': key + k, 'aria-pressed': String(ui[key] === k), onclick: () => { ui[key] = k; if (key === 'by') localStorage.by = k; render(); } }, t)));
 let looking = null;
-const spot = () => ui.at.length ? ui.at : [scan.trees[0].n];
+const spot = () => ui.at.length ? ui.at : [scan.trees[0]?.n ?? '/'];
 const pathOf = at => at.length === 1 ? at[0] : (at[0] === '/' ? '' : at[0]) + '/' + at.slice(1).join('/');
 function here() {
   const at = spot(), path = pathOf(at);
-  let node = scan.trees.find(t => t.n === at[0]) || scan.trees[0];
+  const join = n => (path === '/' ? '' : path) + '/' + n;
+  let node = scan.trees.find(t => t.n === at[0]);
+  /* An old link can name a disk that is no longer mounted. Nothing of another disk may appear under its path. */
+  if (!node) return { at, path, node: null, look: { error: 'Mount unavailable' }, kids: [], join, lost: true };
   for (let i = 1; i < at.length; i++) node = looks.get(pathOf(at.slice(0, i + 1)))?.node || node?.c?.find(c => c.c && c.n === at[i]);
-  const look = looks.get(path), kids = (node?.c || []).filter(c => !isGone((path === '/' ? '' : path) + '/' + c.n)).sort((a, b) => of(b) - of(a));
+  const look = looks.get(path), kids = (node?.c || []).filter(c => !isGone(join(c.n))).sort((a, b) => of(b) - of(a));
   if (at.length > 1 && !look) lookAt(path);
-  return { at, path, node, look, kids, join: n => (path === '/' ? '' : path) + '/' + n };
+  return { at, path, node, look, kids, join };
 }
 function lookAt(path) {
   const id = view.id, key = scanKey;
@@ -681,14 +700,15 @@ function goTo(text, tab) {
   if (!text.trim().startsWith('/') || !root) return toast('Type a full path, such as /home');
   enter([root, ...path.slice(root === '/' ? 1 : root.length + 1).split('/').filter(Boolean)], tab);
 }
-function placeBar({ at, node, look }) {
+function placeBar({ at, node, look, lost }) {
   const input = h('input', { className: 'find', name: 'path', placeholder: 'Go to any folder, such as /var/log', 'aria-label': 'Folder path', autocomplete: 'off', autocapitalize: 'off', spellcheck: false });
   return [
     h('form', { className: 'tools', onsubmit: e => { e.preventDefault(); goTo(input.value); } },
-      scan.trees.length > 1 && h('label', {}, 'Disk ', h('select', { className: 'find', onchange: e => enter([e.target.value]) }, scan.trees.map(t => h('option', { value: t.n, selected: t.n === at[0] }, `${t.n} (${size(t.s)})`)))),
+      !lost && scan.trees.length > 1 && h('label', {}, 'Disk ', h('select', { className: 'find', onchange: e => enter([e.target.value]) }, scan.trees.map(t => h('option', { value: t.n, selected: t.n === at[0] }, `${t.n} (${size(t.s)})`)))),
       input, h('button', { className: 'btn' }, 'Open'), switcher('Measure by', 'unit', [['s', 'Size'], ['f', 'Number of files']]), at.length > 1 && h('button', { type: 'button', className: 'btn', 'data-k': 'up', onclick: () => enter(at.slice(0, -1)) }, 'Up one level')),
     h('div', { className: 'crumbs', role: 'navigation', 'aria-label': 'Folder path' }, at.map((n, i) => [i > 1 || (i === 1 && at[0] !== '/') ? '/' : '', h('button', { onclick: () => enter(at.slice(0, i + 1)) }, n)]), node && h('span', { className: 'dim', style: { marginLeft: 'auto' } }, `${size(node.s)}, ${count(node.f)} files`)),
-    look?.error ? h('div', { className: 'note warn' }, look.error, ' ', h('button', { className: 'btn small', onclick: () => { looks.delete(pathOf(at)); render(); } }, 'Try again'))
+    lost ? h('div', { className: 'note warn' }, `${look.error}: ${at[0]} is not part of the last scan. `, scan.trees.map(t => h('button', { className: 'btn small', 'data-k': 'disk' + t.n, onclick: () => enter([t.n]) }, `Open ${t.n}`)))
+      : look?.error ? h('div', { className: 'note warn' }, look.error, ' ', h('button', { className: 'btn small', onclick: () => { looks.delete(pathOf(at)); render(); } }, 'Try again'))
       : at.length > 1 && !look && h('p', { className: 'dim small', role: 'status' }, 'Reading every item in this folder')];
 }
 function folderTab() {
@@ -767,6 +787,7 @@ function sunburst(parts, total, at) {
 }
 function chartsTab() {
   const place = here(), { at, node, look, kids } = place;
+  if (place.lost) return placeBar(place);
   const top = at.length === 1, data = top ? scan : look?.error ? null : look, scans = history.filter(x => x.t === 'scan');
   const wait = () => h('p', { className: 'dim' }, look?.error ? 'Not available' : 'Reading');
   const total = node ? of(node) : 0, parts = kids.filter(c => of(c) > 0).slice(0, 14).map((c, i) => ({ name: c.n, v: of(c), color: HUES[i] || REST, c }));
@@ -884,7 +905,7 @@ function loginPage() {
 
 theme();
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', theme);
-addEventListener('hashchange', () => { const before = view?.id; render(); if (view.id !== before) { scrollTo(0, 0); refresh(); } });
+addEventListener('hashchange', () => { const before = view?.id; render(); if (view.id !== before) { document.querySelector('dialog.clean[open]')?.close(); scrollTo(0, 0); refresh(); } });
 let resizeRaf = 0;
 addEventListener('resize', () => { cancelAnimationFrame(resizeRaf); resizeRaf = requestAnimationFrame(() => { if (view?.tab === 'folders' && scan) drawMap(); if (view?.tab === 'charts' && scan) render(); }); });
 document.addEventListener('visibilitychange', () => { if (document.hidden) stopWatch(); else refresh(); });

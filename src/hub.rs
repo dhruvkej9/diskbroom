@@ -164,6 +164,8 @@ fn summarize(raw: &str) -> Option<(Value, Value)> {
     let sizes = json!(smart::sizes(&s.groups));
     let summary = json!({
         "host": s.host, "os": s.os, "root": s.root, "time": s.time, "ms": s.ms, "files": s.files, "quick": s.quick,
+        // Names this result. Two scans can end in the same second.
+        "rev": random_hex().ok()?,
         "disks": s.disks, "safe": safe, "review": review, "cats": cats,
     });
     Some((summary, sizes))
@@ -203,7 +205,9 @@ impl Hub {
         self.cfg.data.join("scans").join(format!("{id}.cleaning"))
     }
     fn history(&self, id: &str) -> Vec<Value> {
-        let text = std::fs::read_to_string(self.history_path(id)).unwrap_or_default();
+        // A full disk can cut a line inside a letter.
+        let text = std::fs::read(self.history_path(id)).unwrap_or_default();
+        let text = String::from_utf8_lossy(&text);
         let mut v: Vec<Value> = text.lines().rev().filter_map(|l| serde_json::from_str(l).ok()).take(300).collect();
         v.reverse();
         v
@@ -233,7 +237,8 @@ impl Hub {
     /// Moves a cleanup that ended together with the hub to the history. Returns what it removed.
     fn cut_short(&self, id: &str) -> Vec<String> {
         let path = self.cleaning_path(id);
-        let Ok(text) = std::fs::read_to_string(&path) else { return vec![] };
+        let Ok(text) = std::fs::read(&path) else { return vec![] };
+        let text = String::from_utf8_lossy(&text);
         let items: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
         let time = std::fs::metadata(&path).map_or(0, |m| m.mtime());
         let freed: u64 = items.iter().filter_map(|i| i["freed"].as_u64()).sum();
@@ -317,10 +322,22 @@ impl Hub {
         r
     }
 
-    fn start(self: &App, id: &str, mut items: Option<Value>, full: bool) -> Result<(), Fail> {
+    /// Starts a scan, or a cleanup with the items somebody confirmed and the `rev` of the scan they saw.
+    fn start(self: &App, id: &str, mut clean: Option<Value>, full: bool) -> Result<(), Fail> {
         let hub = self.clone();
         let mut list = self.list.lock().unwrap();
         let e = list.iter_mut().find(|e| e.server.id == id).ok_or(Fail(StatusCode::NOT_FOUND, "unknown server".into()))?;
+        // Checked before anything changes, and under the lock that a new scan and a new "always keep" need too.
+        if let Some(c) = &clean {
+            if c["rev"].as_str().is_none_or(|r| e.summary.as_ref().is_none_or(|s| s["rev"] != r)) {
+                return Err(Fail(StatusCode::CONFLICT, "There is a newer scan. Look at the selection again.".into()));
+            }
+            let (kept, text) = (self.keep(id)?, |i: &Value, k: &str| i[k].as_str().unwrap_or("").to_string());
+            if let Some(i) = c["items"].as_array().into_iter().flatten().find(|i| smart::is_kept(&kept, &text(i, "rule"), &text(i, "path"))) {
+                return Err(bad(format!("You marked this as always keep: {}", smart::keep_key(&text(i, "rule"), &text(i, "path")))));
+            }
+        }
+        let mut items = clean.as_mut().map(|c| c["items"].take());
         // A cleanup does not wait for a scan. A new scan follows it anyway.
         if e.status.phase == "scan" && items.is_some() && let Some(j) = e.job.take() {
             j.abort();
@@ -338,7 +355,13 @@ impl Hub {
             let mut r = Ok(());
             if let Some(items) = items {
                 r = hub.clean(&s, &items).await;
-                hub.with(&s.id, |e| e.status = Status { phase: "scan", note: "Connecting".into(), ..Default::default() });
+                hub.with(&s.id, |e| {
+                    e.status = Status { phase: "scan", note: "Connecting".into(), ..Default::default() };
+                    // A question that was answered counts once, also when its answer got lost and it is sent again.
+                    if let (Some(s), Ok(rev)) = (&mut e.summary, random_hex()) {
+                        s["rev"] = rev.into();
+                    }
+                });
                 hub.notify();
             }
             let scan = hub.scan(&s, full).await;
@@ -601,12 +624,7 @@ async fn clean(State(hub): State<App>, UrlPath(id): UrlPath<String>, Json(v): Js
     if v["items"].as_array().is_none_or(|a| a.is_empty()) {
         return Err(bad("Nothing selected."));
     }
-    let kept = hub.keep(&id)?;
-    let text = |i: &Value, k: &str| i[k].as_str().unwrap_or("").to_string();
-    if let Some(i) = v["items"].as_array().into_iter().flatten().find(|i| smart::is_kept(&kept, &text(i, "rule"), &text(i, "path"))) {
-        return Err(bad(format!("You marked this as always keep: {}", smart::keep_key(&text(i, "rule"), &text(i, "path")))));
-    }
-    hub.start(&id, Some(v["items"].clone()), false)?;
+    hub.start(&id, Some(v), false)?;
     Ok(Json(json!({})))
 }
 
@@ -687,6 +705,10 @@ async fn keep(State(hub): State<App>, UrlPath(id): UrlPath<String>, Json(k): Jso
     let Some(entry) = servers.iter_mut().find(|e| e.server.id == id) else {
         return Err(Fail(StatusCode::NOT_FOUND, "unknown server".into()));
     };
+    // The running cleanup may already be at this item, so nothing can be promised.
+    if entry.status.phase == "clean" {
+        return Err(Fail(StatusCode::CONFLICT, "A cleanup is running. Try again when it is done.".into()));
+    }
     let (key, mut list) = (smart::keep_key(&k.rule, &k.path), hub.keep(&id)?);
     list.retain(|x| *x != key);
     if k.on {

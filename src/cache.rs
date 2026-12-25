@@ -1,11 +1,11 @@
 //! Remembers folders that did not change, so the next scan can skip their files.
-//! Zero-copy mmap sorted binary format (dbcache7): instant startup, low RAM, raw passthrough for unchanged folders.
+//! Zero-copy mmap sorted binary format (dbcache8): instant startup, low RAM, raw passthrough for unchanged folders.
 
 use std::io::{BufWriter, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"dbcache7";
+const MAGIC: &[u8; 8] = b"dbcache8";
 const END: &[u8; 8] = b"complete";
 const HEADER_LEN: usize = 36; // MAGIC (8) + full (8) + watch_id (8) + stamp (8) + check (4)
 const FOOTER_LEN: usize = 24; // index check (4) + index_offset (8) + count (4) + END (8)
