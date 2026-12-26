@@ -42,7 +42,7 @@ diskbroom - see what fills your servers' disks and clean it from a web page or t
 /// Streams any Serializable JSON object directly to stdout (one line per object, zero intermediate DOM).
 fn emit<T: serde::Serialize + ?Sized>(v: &T) {
     let stdout = std::io::stdout();
-    let mut out = BufWriter::with_capacity(64 << 10, stdout.lock());
+    let mut out = BufWriter::with_capacity(8 << 10, stdout.lock());
     if serde_json::to_writer(&mut out, v).is_err() || out.write_all(b"\n").is_err() || out.flush().is_err() {
         std::process::exit(1);
     }

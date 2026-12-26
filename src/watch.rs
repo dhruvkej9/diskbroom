@@ -325,11 +325,13 @@ pub struct DirtySet {
 impl DirtySet {
     /// Returns the live watcher's current session ID (0 if no live watcher is running).
     pub fn active_session(path: &Path) -> u64 {
-        let Ok(data) = std::fs::read(path) else { return 0 };
-        if data.len() < HEADER_LEN || &data[0..8] != MAGIC {
+        use std::io::Read;
+        let Ok(mut f) = std::fs::File::open(path) else { return 0 };
+        let mut head = [0u8; HEADER_LEN];
+        if f.read_exact(&mut head).is_err() || &head[0..8] != MAGIC {
             return 0;
         }
-        if alive(path) { u64::from_le_bytes(data[8..16].try_into().unwrap()) } else { 0 }
+        if alive(path) { u64::from_le_bytes(head[8..16].try_into().unwrap()) } else { 0 }
     }
 
     /// Loads the list if a live watcher matches `cache_watch_id`. With `since`, changes up to that save count as seen.

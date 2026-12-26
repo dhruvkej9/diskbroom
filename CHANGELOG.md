@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.5
+
+- Opening a folder on a server with a saved scan takes about 10-15% less time and CPU for small folders, and a few percent less for large ones. Names are used right where the saved scan is mapped, and only the parts of `/proc` that say which files are being written are read.
+- A scan without saved data needs about 0.1 to 0.25 MB less memory. Results are the same.
+
 ## 1.1.4
 
 - A scan needs less memory in a folder with very many subfolders: 6.9 MB instead of 8.7 MB for 30,000 empty ones. Results are the same.

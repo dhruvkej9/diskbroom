@@ -1,7 +1,7 @@
 //! Walks a disk once and collects everything the UI shows. Low memory: files are never kept, only totals.
 //! Uses raw Linux openat/getdents64/fstatat syscalls, mmap folder cache, and optional fanotify dirty tracking.
 
-use crate::cache::{self, Folder, Link, Live, Sub};
+use crate::cache::{self, Folder, FolderRef, Link, Live, Sub};
 use crate::ids::{Hash, IdMap, IdSet, Links};
 use crate::pool;
 use crate::rules::{How, Matcher, RULES, Rule};
@@ -111,16 +111,39 @@ impl Stat {
 }
 
 #[inline]
-fn lstat_cstr(cpath: &CString) -> Option<Stat> {
+fn lstat_raw(cptr: *const libc::c_char) -> Option<Stat> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let r = unsafe { libc::lstat(cpath.as_ptr(), &mut st) };
+    let r = unsafe { libc::lstat(cptr, &mut st) };
     (r == 0).then(|| Stat::from_libc(&st))
 }
 
 #[inline]
 fn lstat_path(path: &Path) -> Option<Stat> {
-    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
-    lstat_cstr(&cpath)
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() < 512 && !bytes.contains(&0) {
+        let mut buf = [0u8; 512];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        return lstat_raw(buf.as_ptr().cast());
+    }
+    let cpath = CString::new(bytes).ok()?;
+    lstat_raw(cpath.as_ptr())
+}
+
+#[inline]
+fn lstat_join(dir: &Path, name: &[u8]) -> Option<Stat> {
+    let db = dir.as_os_str().as_bytes();
+    let sep = usize::from(!db.ends_with(b"/"));
+    let total = db.len() + sep + name.len();
+    if total < 512 && !db.contains(&0) && !name.contains(&0) {
+        let mut buf = [0u8; 512];
+        buf[..db.len()].copy_from_slice(db);
+        if sep == 1 {
+            buf[db.len()] = b'/';
+        }
+        buf[db.len() + sep..total].copy_from_slice(name);
+        return lstat_raw(buf.as_ptr().cast());
+    }
+    lstat_path(&dir.join(OsStr::from_bytes(name)))
 }
 
 #[inline]
@@ -174,6 +197,20 @@ struct Sum {
 
 impl From<&Folder> for Sum {
     fn from(f: &Folder) -> Self {
+        Sum {
+            bytes: f.bytes,
+            files: f.files,
+            older: f.older,
+            newest: f.newest as i64,
+            used: f.used as i64,
+            idle: f.idle,
+            read: f.read,
+        }
+    }
+}
+
+impl From<&FolderRef<'_>> for Sum {
+    fn from(f: &FolderRef<'_>) -> Self {
         Sum {
             bytes: f.bytes,
             files: f.files,
@@ -404,11 +441,13 @@ struct Best {
     full: usize,
     /// From 1 MB on, but with too few files for `list`.
     large: Vec<Node>,
+    /// When non-zero, `large[large_full - 1]` is the worst of the kept `2 * limit` large nodes.
+    large_full: usize,
 }
 
 impl Best {
     fn new(limit: usize) -> Self {
-        Self { limit, list: Vec::new(), full: 0, large: Vec::new() }
+        Self { limit, list: Vec::new(), full: 0, large: Vec::new(), large_full: 0 }
     }
 
     /// Among nodes with as many files, those below 1 MB come first: the larger ones are shown anyway.
@@ -423,10 +462,20 @@ impl Best {
     /// False when the node cannot be shown any more. Most files end here, before any memory is taken for them.
     #[inline]
     fn wants(&self, bytes: u64, files: u64, name: &[u8]) -> bool {
-        if self.full == 0 || bytes >= MB {
+        if self.full == 0 {
             return true;
         }
-        Self::rank(bytes, files, name) < Self::rank_of(&self.list[self.full - 1])
+        if Self::rank(bytes, files, name) < Self::rank_of(&self.list[self.full - 1]) {
+            return true;
+        }
+        if bytes < MB {
+            return false;
+        }
+        if self.large_full == 0 {
+            return true;
+        }
+        let worst = &self.large[self.large_full - 1];
+        (Reverse(bytes), name) < (Reverse(worst.sum.bytes), worst.name.as_bytes())
     }
 
     #[inline]
@@ -445,9 +494,10 @@ impl Best {
         self.list.select_nth_unstable_by(n - 1, |a, b| Self::rank_of(a).cmp(&Self::rank_of(b)));
         self.full = n;
         self.large.extend(self.list.drain(n..).filter(|k| k.sum.bytes >= MB));
-        if self.large.len() > 2 * n {
+        if self.large.len() >= 2 * n {
             self.large.select_nth_unstable_by(2 * n - 1, by_size);
             self.large.truncate(2 * n);
+            self.large_full = 2 * n;
         }
     }
 
@@ -476,6 +526,7 @@ struct Worker {
     seen: (u64, u64),
     dent_buf: Vec<u8>,
     entries: Vec<(u64, usize, usize)>,
+    retry_buf: Vec<Option<Stat>>,
     hits: Vec<Hit>,
     top: BinaryHeap<Reverse<(u64, i64, PathBuf)>>,
 }
@@ -485,8 +536,9 @@ impl Worker {
         Self {
             kinds: [0; 9],
             seen: (0, 0),
-            dent_buf: vec![0u8; DENT_BUF],
-            entries: Vec::with_capacity(512),
+            dent_buf: Vec::new(),
+            entries: Vec::new(),
+            retry_buf: Vec::new(),
             hits: Vec::new(),
             top: BinaryHeap::new(),
         }
@@ -821,13 +873,18 @@ impl Ctx<'_> {
             nodes.push(Node { name: os_name.to_string_lossy().into(), sum: one.into(), dir: false, kids: vec![] });
         }
         if size >= MB && is_file {
-            let path = dir.join(os_name);
-            if !at.claimed
-                && let Some(rule) = self.matcher.find_known(&path, Some(true)).filter(|r| size >= r.min)
-            {
-                worker.hits.push(Hit { rule, path: path.clone(), dir: false, sum: one });
+            let want_top = worker.top.len() < TOP_FILES || worker.top.peek().is_some_and(|x| x.0.0 < size);
+            if !at.claimed || want_top {
+                let path = dir.join(os_name);
+                if !at.claimed
+                    && let Some(rule) = self.matcher.find_known(&path, Some(true)).filter(|r| size >= r.min)
+                {
+                    worker.hits.push(Hit { rule, path: path.clone(), dir: false, sum: one });
+                }
+                if want_top {
+                    worker.record_top(size, one.used, path);
+                }
             }
-            worker.record_top(size, one.used, path);
         }
         one
     }
@@ -982,6 +1039,51 @@ impl Ctx<'_> {
         } else {
             None
         };
+        // A look at one folder saves nothing, so the names are used right where the cache file is mapped.
+        if self.detail > 0 && !self.trust && whole.is_none() {
+            let (f, raw) = match meta {
+                Some(m) => old.get_ref(m.dev, m.ino, m.mtime, m.ctime)?,
+                None => old.get_unchecked_ref(dev, ino)?,
+            };
+            let dirfd = if f.live_count >= 3 { Some(open_dir(dir).ok()?) } else { None };
+            sum.add(&Sum::from(&f));
+            for (k, v) in kinds.iter_mut().zip(f.kinds) {
+                *k += v;
+            }
+            for l in f.live() {
+                let found = match &dirfd {
+                    Some(fd) => {
+                        if l.name.len() < 256 && !l.name.contains(&0) {
+                            let mut nbuf = [0u8; 256];
+                            nbuf[..l.name.len()].copy_from_slice(l.name);
+                            fstatat_raw(fd.as_raw_fd(), nbuf.as_ptr().cast())
+                        } else {
+                            CString::new(l.name).ok().and_then(|c| fstatat_raw(fd.as_raw_fd(), c.as_ptr()))
+                        }
+                    }
+                    None => lstat_join(dir, l.name),
+                };
+                if let Some(m) = found.filter(|m| !m.is_dir()) {
+                    self.file(dir, l.name, &m, at, sum, kinds, nodes, worker);
+                }
+            }
+            let mut subs = Vec::with_capacity(f.sub_count);
+            for s in f.subs() {
+                if s.name.is_empty() {
+                    continue;
+                }
+                let os_name = OsStr::from_bytes(s.name);
+                if holds_mounts && self.mounts.contains(dir.join(os_name).as_os_str()) {
+                    continue;
+                }
+                if s.ino != 0 && clean(ino) && clean(s.ino) {
+                    subs.push(SubEntry { name: os_name.into(), ino: s.ino, own: s.own, meta: None, same: true });
+                } else if let Some(cm) = lstat_join(dir, s.name) && cm.is_dir() {
+                    subs.push(SubEntry { name: os_name.into(), ino: cm.ino, own: cm.own_bytes(), meta: Some(cm.into()), same: cm.ino == s.ino });
+                }
+            }
+            return Some(Recalled { subs, raw: Cow::Borrowed(raw), own: None });
+        }
         // With its dates at hand they are compared as well: a new folder can get the number of a deleted one.
         let (mut f, raw) = match meta {
             Some(m) => old.get(m.dev, m.ino, m.mtime, m.ctime, whole.is_none())?,
@@ -1107,6 +1209,11 @@ impl Ctx<'_> {
     /// end, less after an error.
     fn next_names(dirfd: libc::c_int, worker: &mut Worker) -> libc::c_long {
         let Worker { dent_buf, entries, .. } = worker;
+        if dent_buf.len() < DENT_BUF {
+            dent_buf.reserve_exact(DENT_BUF - dent_buf.len());
+            // SAFETY: getdents64 writes `0..nread` and only `0..nread` is read below.
+            unsafe { dent_buf.set_len(DENT_BUF) };
+        }
         let nread = unsafe {
             libc::syscall(
                 libc::SYS_getdents64,
@@ -1157,24 +1264,30 @@ impl Ctx<'_> {
     /// non-regular entry and return that answer too, preserving iteration order.
     #[cold]
     #[inline(never)]
-    fn ask_again(&self, dirfd: libc::c_int, names: &[u8], entries: &[(u64, usize, usize)], first: Stat) -> Vec<Option<Stat>> {
+    fn ask_again_into(&self, dirfd: libc::c_int, names: &[u8], entries: &[(u64, usize, usize)], first: Stat, buf: &mut Vec<Option<Stat>>) {
         let ask = |e: &(u64, usize, usize)| fstatat_raw(dirfd, names[e.1..].as_ptr().cast());
-        let mut all = Vec::with_capacity(entries.len().min(16));
-        all.push(Some(first));
+        buf.clear();
+        buf.push(Some(first));
         for e in entries.iter().take(RETRY_BATCH).skip(1) {
             let m = ask(e);
-            all.push(m);
+            buf.push(m);
             if !m.is_some_and(|m| m.is_file()) {
                 break;
             }
         }
         std::thread::sleep(Duration::from_micros(200));
-        for (e, m) in entries.iter().zip(&mut all) {
+        for (e, m) in entries.iter().zip(buf.iter_mut()) {
             if m.is_some_and(|m| self.may_lack_blocks(&m)) {
                 *m = ask(e).or(*m);
             }
         }
-        all
+    }
+
+    #[cfg(test)]
+    fn ask_again(&self, dirfd: libc::c_int, names: &[u8], entries: &[(u64, usize, usize)], first: Stat) -> Vec<Option<Stat>> {
+        let mut buf = Vec::new();
+        self.ask_again_into(dirfd, names, entries, first, &mut buf);
+        buf
     }
 
     /// Totals of `dir`.
@@ -1298,7 +1411,8 @@ impl Ctx<'_> {
                     let start = entries.len() / 4 * (turns.fetch_add(1, Relaxed) % 4);
                     entries.rotate_left(start);
                     // What was asked ahead of its turn, in the order of the names.
-                    let mut ahead = Vec::new().into_iter();
+                    let mut ahead_pos = 0usize;
+                    let mut ahead_len = 0usize;
                     for (i, &(_, name_start, name_len)) in entries.iter().enumerate() {
                         let name_bytes = &dent_buf[name_start..name_start + name_len];
                         let os_name = OsStr::from_bytes(name_bytes);
@@ -1307,17 +1421,22 @@ impl Ctx<'_> {
                         }
                         // d_name in getdents64 is NUL-terminated right inside dent_buf.
                         let cname_ptr = unsafe { dent_buf.as_ptr().add(name_start) as *const libc::c_char };
-                        let cm = match ahead.next() {
-                            Some(known) => known,
-                            None => match fstatat_raw(askfd, cname_ptr) {
+                        let cm = if ahead_pos < ahead_len {
+                            let known = worker.retry_buf[ahead_pos];
+                            ahead_pos += 1;
+                            known
+                        } else {
+                            match fstatat_raw(askfd, cname_ptr) {
                                 Some(m) if self.may_lack_blocks(&m) => {
                                     // A mount point must not be asked about, so nothing is asked ahead beside one.
                                     let end = if holds_mounts { i + 1 } else { entries.len() };
-                                    ahead = self.ask_again(askfd, &dent_buf, &entries[i..end], m).into_iter();
-                                    ahead.next().flatten()
+                                    self.ask_again_into(askfd, &dent_buf, &entries[i..end], m, &mut worker.retry_buf);
+                                    ahead_len = worker.retry_buf.len();
+                                    ahead_pos = 1;
+                                    worker.retry_buf.first().copied().flatten()
                                 }
                                 first => first,
-                            },
+                            }
                         };
                         let Some(cm) = cm else { continue };
                         if cm.is_dir() {
@@ -1406,11 +1525,12 @@ impl Ctx<'_> {
         let apart = AtomicBool::new(whole.is_none());
         let run_subs = |w: &mut Worker, boss: Option<&dyn Boss>| {
             let (mut s, mut out, mut parts) = (Sum::default(), Vec::new(), Vec::new());
+            let mut path = dir.to_path_buf();
             loop {
                 let i = next.fetch_add(1, Relaxed);
                 let Some(sub_ent) = subs.get(i) else { break };
                 self.call_helpers(boss);
-                let path = dir.join(&sub_ent.name);
+                path.push(&sub_ent.name);
                 let rule = if claimed { None } else { self.matcher.find_known(&path, Some(false)) };
                 let child_dev = sub_ent.meta.map_or(dev, |m| m.dev);
                 // Worktrees do not claim: one that must stay can still hold a node_modules that may go.
@@ -1452,9 +1572,10 @@ impl Ctx<'_> {
                     }
                 }
                 if let Some(rule) = rule.filter(|r| sub.bytes >= r.min) {
-                    let hit = Hit { rule, path, dir: true, sum: sub };
+                    let hit = Hit { rule, path: path.clone(), dir: true, sum: sub };
                     if output { out.push(hit) } else { w.hits.push(hit) }
                 }
+                path.pop();
             }
             (s, out, parts)
         };
@@ -1884,7 +2005,7 @@ pub fn folder(threads: usize, path: &Path, emit: impl Fn(&Out<'_>) + Sync) -> Re
         old = None;
     }
     // The watcher does not hear of writes to mapped files.
-    let writing = if exact && old.is_some() { system::OpenFiles::load(true).writing_dirs } else { IdSet::default() };
+    let writing = if exact && old.is_some() { system::OpenFiles::writing_dirs() } else { IdSet::default() };
     let ctx = Ctx {
         now,
         matcher: &matcher,
@@ -3230,5 +3351,35 @@ mod tests {
         // The watcher still writes there until the test program ends.
         let _ = fs::remove_dir_all(&state);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn best_wants_70k_large_250_char_names_matches_exact_sort() {
+        let mut best = Best::new(MAX_KIDS_BELOW); // limit = 40, keeps 2 * 40 = 80 rows
+        let mut all: Vec<Node> = Vec::with_capacity(70_000);
+        // Deterministic pseudo-random order of 70,000 files >= 1 MB with 250-char names (including identical sizes)
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let pad = "a".repeat(238);
+        for i in 0..70_000u64 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let bytes = MB + ((x >> 40) % 64) * 4096;
+            let name = format!("f{i:06}_{pad}.bin");
+            assert_eq!(name.len(), 250);
+            let sum = Sum { bytes, files: 1, ..Default::default() };
+            let node = Node { name: name.into_boxed_str(), sum: sum.into(), dir: false, kids: vec![] };
+            if best.wants(bytes, 1, node.name.as_bytes()) {
+                best.push(Node { name: node.name.clone(), sum: node.sum, dir: false, kids: vec![] });
+            }
+            all.push(node);
+        }
+        let got = best.finish();
+        all.sort_unstable_by(by_size);
+        all.truncate(2 * MAX_KIDS_BELOW);
+        assert_eq!(got.len(), 80);
+        for (a, b) in got.iter().zip(all.iter()) {
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.sum.bytes, b.sum.bytes);
+            assert_eq!(a.sum.files, b.sum.files);
+        }
     }
 }

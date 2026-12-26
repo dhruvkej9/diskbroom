@@ -63,6 +63,19 @@ flowchart TD
 
 Checks: `blocks_survive_the_switch_other_threads_and_ended_threads` runs 20,000 random allocations, frees, reallocs and zeroed allocations before and after the switch on 4 threads for 6 rounds, with blocks freed and resized by other threads than the ones that made them. It checks contents, alignment, that no two live blocks overlap, and that ended threads hand their memory on. The same test passed under Miri with 4 random schedules (`-Zmiri-many-seeds=0..4`, permissive provenance). The leak check is off there, because the pool never gives small blocks back by design.
 
+## A look with saved data
+
+`scan::folder` never writes the cache, so it needs only part of what a scan reads:
+
+| Part | What it does |
+|---|---|
+| `cache::FolderRef` | checks a record like `Folder` does (checksum, then every field), but hands out names from the mapped file without copying them |
+| `OpenFiles::writing_dirs` | reads only writable shared maps and files open for writing. Services, cron jobs and command lines matter for a cleanup, not for a look |
+| `DirtySet::active_session` | reads the header of `watch.state`, not the whole list |
+| `Best::wants` | turns a file from 1 MB on away without taking memory when it cannot be among the largest any more |
+
+Both decoders must accept and refuse the same records: `folder_ref_matches_folder_decode_and_rejects_damage`.
+
 ## Measurements
 
 OCI (arm64, 2 CPUs, warm cache), `bench/suite/folder.sh`, 41 runs per entry, two rounds, median in ms and peak memory of the process:

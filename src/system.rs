@@ -44,6 +44,9 @@ pub struct Disk {
 
 /// mountinfo writes space, tab, newline and backslash as octal.
 fn unescape(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_owned();
+    }
     s.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
 }
 
@@ -55,16 +58,15 @@ fn parse_mounts(text: &str) -> Vec<Mount> {
     text.lines()
         .filter_map(|l| {
             let (a, b) = l.split_once(" - ")?;
-            let a: Vec<&str> = a.split(' ').collect();
-            let b: Vec<&str> = b.split(' ').collect();
-            Some(Mount {
-                path: unescape(a.get(4)?).into(),
-                dev: a.get(2)?.to_string(),
-                whole: *a.get(3)? == "/",
-                noatime: a.get(5)?.split(',').any(|o| o == "noatime"),
-                fs: b.first()?.to_string(),
-                source: b.get(1)?.to_string(),
-            })
+            let mut a = a.split(' ');
+            let dev = a.nth(2)?.to_string();
+            let whole = a.next()? == "/";
+            let path = unescape(a.next()?).into();
+            let noatime = a.next()?.split(',').any(|o| o == "noatime");
+            let mut b = b.split(' ');
+            let fs = b.next()?.to_string();
+            let source = b.next()?.to_string();
+            Some(Mount { path, dev, whole, noatime, fs, source })
         })
         .collect()
 }
@@ -296,6 +298,71 @@ impl OpenFiles {
         let id = self.names.len() as u32;
         self.names.push(name);
         id
+    }
+
+    /// Folders with files currently open for writing (or writable shared mappings).
+    /// Lighter than `load(true)` for single-folder opens: skips services, cron, swap, and path maps.
+    pub fn writing_dirs() -> IdSet {
+        let me = std::process::id().to_string();
+        let pids = std::fs::read_dir("/proc").into_iter().flatten().flatten().map(|p| p.file_name().to_string_lossy().into_owned());
+        let pids: Vec<String> = pids.filter(|p| p.bytes().all(|b| b.is_ascii_digit()) && *p != me).collect();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let next = &AtomicUsize::new(0);
+        let mut out = IdSet::default();
+        std::thread::scope(|s| {
+            let parts: Vec<_> = (0..threads).map(|_| s.spawn(|| Self::writing_dirs_of(std::iter::from_fn(|| pids.get(next.fetch_add(1, Relaxed)))))).collect();
+            for p in parts {
+                out.extend(p.join().unwrap_or_default());
+            }
+        });
+        out
+    }
+
+    fn writing_dirs_of<'p>(pids: impl Iterator<Item = &'p String>) -> IdSet {
+        let mut dirs = IdSet::default();
+        let mut buf = Vec::with_capacity(16 << 10);
+        let mut path = vec![0; 8 << 10];
+        for pid in pids {
+            let Ok(dir) = std::fs::File::open(Path::new("/proc").join(pid)).map(|f| Dir(f.into())) else { continue };
+            // Kernel threads have empty maps and hold no files.
+            if !dir.read(c"maps", &mut buf) || buf.is_empty() {
+                continue;
+            }
+            let mut last = OsStr::new("");
+            for line in buf.split(|&b| b == b'\n') {
+                let Some(i) = line.iter().position(|&b| b == b'/') else { continue };
+                let (head, mpath) = (std::str::from_utf8(&line[..i]).unwrap_or(""), OsStr::from_bytes(&line[i..]));
+                let mut f = head.split_ascii_whitespace().skip(1);
+                if f.next().is_some_and(|p| p.contains('w') && p.ends_with('s'))
+                    && let (Some((ma, mi)), Some(Ok(_ino))) = (f.nth(1).and_then(|d| d.split_once(':')), f.next().map(str::parse::<u64>))
+                    && u32::from_str_radix(ma, 16).is_ok()
+                    && u32::from_str_radix(mi, 16).is_ok()
+                    && mpath != last
+                {
+                    dirs.extend(folder_of(pid, Path::new(mpath)));
+                    last = mpath;
+                }
+            }
+            let Some(fds) = dir.dir(c"fd") else { continue };
+            for f in std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten() {
+                let Ok(fd) = CString::new(f.file_name().into_encoded_bytes()) else { continue };
+                if !fds.stat(&fd, libc::AT_SYMLINK_NOFOLLOW).is_none_or(|l| l.st_mode & 0o200 != 0) {
+                    continue;
+                }
+                let Some(t) = fds.link(&fd, &mut path) else { continue };
+                if !t.as_os_str().as_bytes().starts_with(b"/") {
+                    continue;
+                }
+                let file = fds.stat(&fd, 0);
+                if file.is_some_and(|m| m.st_nlink == 0) && t.as_os_str().as_bytes().ends_with(b" (deleted)") {
+                    continue;
+                }
+                if file.is_none_or(|m| m.st_mode & libc::S_IFMT == libc::S_IFREG) {
+                    dirs.extend(folder_of(pid, t));
+                }
+            }
+        }
+        dirs
     }
 
     /// `writing` also asks which files are open for writing. Only incremental scans need that.
@@ -1121,5 +1188,23 @@ mod tests {
         });
         assert_eq!(calls, 4);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mountinfo_unescapes_spaces_and_excludes_tmpfs_with_space() {
+        let text = "22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw
+23 22 0:45 / /my\\040ram rw,nosuid - tmpfs tmpfs rw
+24 22 8:2 / /my\\040disk rw,noatime - ext4 /dev/sdb1 rw
+";
+        let mounts = parse_mounts(text);
+        assert_eq!(mounts.len(), 3);
+        assert_eq!(mounts[1].path, Path::new("/my ram"));
+        assert_eq!(mounts[1].fs, "tmpfs");
+        assert_eq!(mounts[2].path, Path::new("/my disk"));
+        assert!(mounts[2].noatime);
+        let real_paths: Vec<&Path> = real(&mounts).into_iter().map(|m| m.path.as_path()).collect();
+        assert!(real_paths.contains(&Path::new("/")));
+        assert!(real_paths.contains(&Path::new("/my disk")));
+        assert!(!real_paths.contains(&Path::new("/my ram")));
     }
 }

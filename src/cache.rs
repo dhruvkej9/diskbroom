@@ -268,6 +268,154 @@ impl Folder {
     }
 }
 
+/// Borrowed subfolder entry pointing directly into the mmap'd cache.
+pub struct SubRef<'a> {
+    pub ino: u64,
+    pub own: u64,
+    pub name: &'a [u8],
+}
+
+/// Borrowed live file name pointing directly into the mmap'd cache.
+pub struct LiveRef<'a> {
+    pub name: &'a [u8],
+}
+
+/// Zero-copy view of a validated cache record for read-only folder opens.
+pub struct FolderRef<'a> {
+    pub dev: u64,
+    pub ino: u64,
+    pub mtime: u64,
+    pub ctime: u64,
+    pub bytes: u64,
+    pub files: u64,
+    pub newest: u64,
+    pub used: u64,
+    pub idle: u64,
+    pub read: u64,
+    pub older: [u64; 4],
+    pub kinds: [u64; 9],
+    pub sub_count: usize,
+    subs_bytes: &'a [u8],
+    pub live_count: usize,
+    live_bytes: &'a [u8],
+}
+
+pub struct SubIter<'a> {
+    left: usize,
+    b: &'a [u8],
+}
+
+impl<'a> Iterator for SubIter<'a> {
+    type Item = SubRef<'a>;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        let ino = take(&mut self.b)?;
+        let own = take(&mut self.b)?.checked_mul(512)?;
+        let nlen = take(&mut self.b)? as usize;
+        let (name, rest) = self.b.split_at_checked(nlen)?;
+        self.b = rest;
+        Some(SubRef { ino, own, name })
+    }
+}
+
+pub struct LiveIter<'a> {
+    left: usize,
+    b: &'a [u8],
+}
+
+impl<'a> Iterator for LiveIter<'a> {
+    type Item = LiveRef<'a>;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        let len = take(&mut self.b)? as usize;
+        let (name, rest) = self.b.split_at_checked(len)?;
+        self.b = rest;
+        for _ in 0..7 {
+            take(&mut self.b)?;
+        }
+        Some(LiveRef { name })
+    }
+}
+
+impl<'a> FolderRef<'a> {
+    #[inline]
+    pub fn subs(&self) -> SubIter<'a> {
+        SubIter { left: self.sub_count, b: self.subs_bytes }
+    }
+
+    #[inline]
+    pub fn live(&self) -> LiveIter<'a> {
+        LiveIter { left: self.live_count, b: self.live_bytes }
+    }
+
+    /// Validates checksum and structure without allocating any Vecs.
+    fn decode(raw: &'a [u8]) -> Option<Self> {
+        let (sum, mut b) = raw.split_first_chunk::<4>()?;
+        if check(b) != *sum {
+            return None;
+        }
+        let (dev, ino, len) = (take(&mut b)?, take(&mut b)?, take(&mut b)? as usize);
+        b = b.split_at_checked(len)?.1;
+        let mtime = take(&mut b)?;
+        let ctime = take(&mut b)?;
+        let _parent = take(&mut b)?;
+        let _plain = take(&mut b)?;
+        let files = take(&mut b)?;
+        let bytes = take(&mut b)?.checked_mul(512)?;
+        let newest = take(&mut b)?;
+        let used = take(&mut b)?;
+        let idle = take(&mut b)?;
+        let read = take(&mut b)?;
+        let mut older = [0u64; 4];
+        for o in &mut older {
+            *o = bytes.checked_sub(take(&mut b)?.checked_mul(512)?)?;
+        }
+        let used_kinds = take(&mut b)?;
+        let mut kinds = [0u64; 9];
+        for (i, k) in kinds.iter_mut().enumerate() {
+            if (used_kinds >> i) & 1 == 1 {
+                *k = take(&mut b)?.checked_mul(512)?;
+            }
+        }
+        let sub_count = take(&mut b)? as usize;
+        if sub_count > 1_000_000 {
+            return None;
+        }
+        let subs_start = b;
+        for _ in 0..sub_count {
+            let _ino = take(&mut b)?;
+            let _own = take(&mut b)?.checked_mul(512)?;
+            let nlen = take(&mut b)? as usize;
+            b = b.split_at_checked(nlen)?.1;
+        }
+        let subs_bytes = &subs_start[..subs_start.len() - b.len()];
+        let live_count = take(&mut b)? as usize;
+        let live_start = b;
+        for _ in 0..live_count {
+            let len = take(&mut b)? as usize;
+            b = b.split_at_checked(len)?.1;
+            let (_ino, _mode, _nlink, _blocks) = (take(&mut b)?, u32::try_from(take(&mut b)?).ok()?, take(&mut b)?, take(&mut b)?);
+            let mut time = || take(&mut b).and_then(|v| i64::try_from(v).ok());
+            let (_mtime, _ctime, _atime) = (time()?, time()?, time()?);
+        }
+        let live_bytes = &live_start[..live_start.len() - b.len()];
+        let count = take(&mut b)?;
+        let (links, []) = b.as_chunks::<16>() else { return None };
+        if links.len() as u64 != count {
+            return None;
+        }
+        Some(FolderRef { dev, ino, mtime, ctime, bytes, files, newest, used, idle, read, older, kinds, sub_count, subs_bytes, live_count, live_bytes })
+    }
+}
+
 #[inline]
 fn key(dev: u64, ino: u64) -> u64 {
     dev.rotate_left(40) ^ ino
@@ -456,6 +604,39 @@ impl Old {
     /// Used when the live fanotify watcher guarantees `(dev, ino)` has not changed.
     pub fn get_unchecked(&self, dev: u64, ino: u64, subs: bool) -> Option<(Folder, &[u8])> {
         self.lookup(dev, ino, key(dev, ino), subs)
+    }
+
+    fn lookup_ref(&self, dev: u64, ino: u64, want: u64) -> Option<(FolderRef<'_>, &[u8])> {
+        let data = self.bytes();
+        let mut i = self.first(want);
+        while i < self.count {
+            let (k, off, rlen) = self.index_entry(i);
+            if k != want {
+                break;
+            }
+            let start = off as usize;
+            let end = start.checked_add(rlen as usize)?;
+            if end <= self.index_offset {
+                let raw = &data[start..end];
+                if let Some(f) = FolderRef::decode(raw)
+                    && f.dev == dev
+                    && f.ino == ino
+                {
+                    return Some((f, raw));
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn get_ref(&self, dev: u64, ino: u64, mtime: u64, ctime: u64) -> Option<(FolderRef<'_>, &[u8])> {
+        let (f, raw) = self.lookup_ref(dev, ino, key(dev, ino))?;
+        ((f.mtime, f.ctime) == (mtime, ctime)).then_some((f, raw))
+    }
+
+    pub fn get_unchecked_ref(&self, dev: u64, ino: u64) -> Option<(FolderRef<'_>, &[u8])> {
+        self.lookup_ref(dev, ino, key(dev, ino))
     }
 
     /// Totals of the folder with everything below it, if a scan could vouch for them. With `plain` they are the totals
@@ -652,5 +833,58 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn folder_ref_matches_folder_decode_and_rejects_damage() {
+        let dir = std::env::temp_dir().join(format!("db-cache-ref-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("folders");
+        let mut w = New::create(&path, 123, 0, 0).unwrap();
+        let f = Folder {
+            dev: 7,
+            ino: 99,
+            mtime: 1000,
+            ctime: 2000,
+            parent: 1,
+            plain: true,
+            files: 42,
+            bytes: 8192,
+            newest: 500,
+            used: 600,
+            idle: 3,
+            read: 1,
+            older: [4096, 2048, 1024, 512],
+            kinds: [512, 1024, 0, 0, 2048, 0, 0, 0, 4608],
+            subs: vec![Sub { ino: 101, own: 4096, name: b"alpha".to_vec() }, Sub { ino: 102, own: 8192, name: b"beta".to_vec() }],
+            live: vec![Live { name: b"big.bin".to_vec(), ino: 201, mode: 0o100644, nlink: 1, blocks: 4096, mtime: 10, ctime: 11, atime: 12 }],
+            calm: vec![1, 2, 3],
+            links: vec![Link { ino: 401, touched: 99, blocks: 8, kind: 2 }],
+        };
+        w.add(&f).unwrap();
+        w.finish().unwrap();
+
+        let old = Old::load(&path, 0).unwrap();
+        let (owned, _) = old.get(7, 99, 1000, 2000, true).unwrap();
+        let (borrowed, _) = old.get_ref(7, 99, 1000, 2000).unwrap();
+        assert_eq!(borrowed.bytes, owned.bytes);
+        assert_eq!(borrowed.files, owned.files);
+        assert_eq!(borrowed.older, owned.older);
+        assert_eq!(borrowed.kinds, owned.kinds);
+        let subs: Vec<(u64, u64, &[u8])> = borrowed.subs().map(|s| (s.ino, s.own, s.name)).collect();
+        let exp_subs: Vec<(u64, u64, &[u8])> = owned.subs.iter().map(|s| (s.ino, s.own, s.name.as_slice())).collect();
+        assert_eq!(subs, exp_subs);
+        let live: Vec<&[u8]> = borrowed.live().map(|l| l.name).collect();
+        let exp_live: Vec<&[u8]> = owned.live.iter().map(|l| l.name.as_slice()).collect();
+        assert_eq!(live, exp_live);
+
+        // Flip a byte in the record and ensure FolderRef rejects it
+        let mut raw = std::fs::read(&path).unwrap();
+        raw[HEADER_LEN + 10] ^= 0xff;
+        std::fs::write(&path, &raw).unwrap();
+        let damaged = Old::load(&path, 0).unwrap();
+        assert!(damaged.get_ref(7, 99, 1000, 2000).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
