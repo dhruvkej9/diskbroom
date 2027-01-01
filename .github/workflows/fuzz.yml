@@ -14,9 +14,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { fs: tmpfs, os: ubuntu-24.04, first: 1 }
-          - { fs: ext4, os: ubuntu-24.04, first: 1001 }
-          - { fs: btrfs, os: ubuntu-24.04, first: 2001 }
+          - { fs: tmpfs, os: instabox-medium, first: 1 }
+          - { fs: ext4, os: instabox-medium, first: 1001 }
+          - { fs: btrfs, os: instabox-medium, first: 2001 }
           - { fs: ext4, os: ubuntu-24.04-arm, first: 3001 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
